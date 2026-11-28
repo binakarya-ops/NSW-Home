@@ -901,7 +901,7 @@ static void AheadWork() {
 }
 
 void Preload(Img& img) {
-    if (img.path.empty() || img.fitW <= 0 || img.fitH <= 0) return;
+    if (img.path.empty() || img.jpegOnly || img.fitW <= 0 || img.fitH <= 0) return;
     if (img.generation != generation) {
         img.reset();
         img.generation = generation;
@@ -943,7 +943,7 @@ static bool TakeAhead(Img& img) {
 }
 
 static void Decode(Img& img) {
-    if (img.ahead && TakeAhead(img)) {
+    if (!img.jpegOnly && img.ahead && TakeAhead(img)) {
         img.failed = false;
         return;
     }
@@ -951,7 +951,17 @@ static void Decode(Img& img) {
     ComPtr<IWICBitmapDecoder> dec;
     ComPtr<IWICStream> stream;
     HRESULT hr;
-    if (!img.mem.empty()) {
+    if (img.jpegOnly) {
+        // Someone else's bytes: the JPEG decoder is made by its own class and
+        // given the bytes, so that no other decoder installed on this PC is
+        // ever asked whether it knows them.
+        if (FAILED(wic->CreateStream(&stream))) return;
+        if (!img.mem.empty()) hr = stream->InitializeFromMemory(img.mem.data(), static_cast<DWORD>(img.mem.size()));
+        else hr = stream->InitializeFromFilename(img.path.c_str(), GENERIC_READ);
+        if (FAILED(hr)) return;
+        if (FAILED(CoCreateInstance(CLSID_WICJpegDecoder, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dec)))) return;
+        hr = dec->Initialize(stream.Get(), WICDecodeMetadataCacheOnDemand);
+    } else if (!img.mem.empty()) {
         if (FAILED(wic->CreateStream(&stream))) return;
         if (FAILED(stream->InitializeFromMemory(img.mem.data(), static_cast<DWORD>(img.mem.size())))) return;
         hr = wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &dec);
@@ -964,7 +974,8 @@ static void Decode(Img& img) {
     if (FAILED(dec->GetFrame(0, &frame))) return;
     ComPtr<IWICBitmapSource> src = frame;
     UINT w = 0, h = 0;
-    frame->GetSize(&w, &h);
+    const HRESULT sized = frame->GetSize(&w, &h);
+    if (img.jpegOnly && (FAILED(sized) || w == 0 || w != h || w > static_cast<UINT>(kStrictSide))) return;
     UINT longest = (std::max)(w, h);
     if (img.fitW > 0 && img.fitH > 0) {
         const UINT tw = static_cast<UINT>(img.fitW), th = static_cast<UINT>(img.fitH);
@@ -1064,6 +1075,114 @@ bool ImageSize(Img& img, float& w, float& h) {
     w = sz.width;
     h = sz.height;
     return true;
+}
+
+bool Decoded(const Img& img) {
+    return img.empty() || (img.generation == generation && (img.bmp || img.failed));
+}
+
+// The picture is read, cut, reduced and written with WIC alone, in plain
+// memory: no render target, nothing of the drawing's state.
+static bool ThumbJpeg(IWICImagingFactory* factory, const std::wstring& srcImage, UINT side, int quality, uint32_t matte,
+                      std::vector<uint8_t>& out) {
+    ComPtr<IWICBitmapDecoder> dec;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT w = 0, h = 0;
+    if (FAILED(factory->CreateDecoderFromFilename(srcImage.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+                                                  &dec)) ||
+        FAILED(dec->GetFrame(0, &frame)) || FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 || w > 16384 || h > 16384)
+        return false;
+    // The middle of the picture, as large a square as it holds.
+    ComPtr<IWICBitmapSource> src = frame;
+    const UINT square = (std::min)(w, h);
+    if (w != h) {
+        ComPtr<IWICBitmapClipper> clip;
+        const WICRect rc = {static_cast<INT>((w - square) / 2), static_cast<INT>((h - square) / 2), static_cast<INT>(square),
+                            static_cast<INT>(square)};
+        if (FAILED(factory->CreateBitmapClipper(&clip)) || FAILED(clip->Initialize(frame.Get(), &rc))) return false;
+        src = clip;
+    }
+    // To premultiplied pixels first: the reduction then averages what is seen.
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(factory->CreateFormatConverter(&conv)) ||
+        FAILED(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                WICBitmapPaletteTypeMedianCut)))
+        return false;
+    src = conv;
+    if (square != side) {
+        ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+            FAILED(scaler->Initialize(conv.Get(), side, side, WICBitmapInterpolationModeFant)))
+            return false;
+        src = scaler;
+    }
+    std::vector<uint8_t> px(static_cast<size_t>(side) * side * 4);
+    if (FAILED(src->CopyPixels(nullptr, side * 4, static_cast<UINT>(px.size()), px.data()))) return false;
+    // JPEG has no transparency: over the matte, as three bytes a pixel.
+    const UINT stride = (side * 3 + 3) & ~3u;
+    std::vector<uint8_t> bgr(static_cast<size_t>(stride) * side);
+    const uint32_t back[3] = {matte & 255, (matte >> 8) & 255, (matte >> 16) & 255};
+    for (UINT y = 0; y < side; y++) {
+        const uint8_t* in = &px[static_cast<size_t>(y) * side * 4];
+        uint8_t* to = &bgr[static_cast<size_t>(y) * stride];
+        for (UINT x = 0; x < side; x++, in += 4, to += 3) {
+            const uint32_t rest = 255u - in[3];
+            for (int k = 0; k < 3; k++) to[k] = static_cast<uint8_t>((std::min)(255u, in[k] + (back[k] * rest + 127) / 255));
+        }
+    }
+    ComPtr<IWICBitmap> bitmap;
+    if (FAILED(factory->CreateBitmapFromMemory(side, side, GUID_WICPixelFormat24bppBGR, stride, static_cast<UINT>(bgr.size()),
+                                               bgr.data(), &bitmap)))
+        return false;
+
+    ComPtr<IStream> mem;
+    ComPtr<IWICBitmapEncoder> enc;
+    ComPtr<IWICBitmapFrameEncode> to;
+    ComPtr<IPropertyBag2> bag;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &mem)) ||
+        FAILED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &enc)) ||
+        FAILED(enc->Initialize(mem.Get(), WICBitmapEncoderNoCache)) || FAILED(enc->CreateNewFrame(&to, &bag)))
+        return false;
+    wchar_t nameQuality[] = L"ImageQuality", nameSampling[] = L"JpegYCrCbSubsampling";
+    PROPBAG2 option[2] = {};
+    VARIANT value[2] = {};
+    option[0].pstrName = nameQuality;
+    value[0].vt = VT_R4;
+    value[0].fltVal = static_cast<float>((std::max)(1, (std::min)(100, quality))) / 100.0f;
+    option[1].pstrName = nameSampling;
+    value[1].vt = VT_UI1;
+    value[1].bVal = WICJpegYCrCbSubsampling420;
+    WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+    if (FAILED(bag->Write(2, option, value)) || FAILED(to->Initialize(bag.Get())) || FAILED(to->SetSize(side, side)) ||
+        FAILED(to->SetPixelFormat(&format)) || !IsEqualGUID(format, GUID_WICPixelFormat24bppBGR) ||
+        FAILED(to->WriteSource(bitmap.Get(), nullptr)) || FAILED(to->Commit()) || FAILED(enc->Commit()))
+        return false;
+    STATSTG stat = {};
+    const LARGE_INTEGER start = {};
+    if (FAILED(mem->Stat(&stat, STATFLAG_NONAME)) || stat.cbSize.QuadPart <= 0 || stat.cbSize.QuadPart > (1 << 24) ||
+        FAILED(mem->Seek(start, STREAM_SEEK_SET, nullptr)))
+        return false;
+    out.resize(static_cast<size_t>(stat.cbSize.QuadPart));
+    ULONG got = 0;
+    if (FAILED(mem->Read(out.data(), static_cast<ULONG>(out.size()), &got)) || got != out.size()) return false;
+    return true;
+}
+
+bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t matte, std::vector<uint8_t>& out) {
+    out.clear();
+    if (srcImage.empty() || side < 1 || side > 1024) return false;
+    // An apartment for this call when the thread has none (a worker thread);
+    // a thread that has one already, of whichever kind, keeps it.
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool ok = false;
+    {
+        ComPtr<IWICImagingFactory> factory;
+        ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+             ThumbJpeg(factory.Get(), srcImage, static_cast<UINT>(side), quality, matte, out);
+    }
+    if (SUCCEEDED(apartment)) CoUninitialize();
+    if (!ok) out.clear();
+    return ok;
 }
 
 // MakeAvatar and MakeAvatarFramed: `frame` null = the picture cropped to fill.

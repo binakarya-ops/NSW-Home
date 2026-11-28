@@ -1932,17 +1932,25 @@ void JpegFail(j_common_ptr info) {
     longjmp(reinterpret_cast<JpegError*>(info->err)->jump, 1);
 }
 void JpegQuiet(j_common_ptr, int) {}
+// For someone else's bytes: what the decoder only warns about (data cut
+// short, a mark out of place: it would go on and make the rest up) is an
+// error as well.
+void JpegNoWarnings(j_common_ptr info, int level) {
+    if (level < 0) JpegFail(info);
+}
 
 // JPEG -> a new RGB24 Cairo picture, or null. No C++ objects live across the
-// decoder's error jump.
-cairo_surface_t* DecodeJpeg(const uint8_t* data, size_t size) {
+// decoder's error jump. `strict` (Img::jpegOnly): refused, before anything is
+// decoded, unless the header says square and kStrictSide pixels at most, and
+// refused as well when the decoder has anything to say against the data.
+cairo_surface_t* DecodeJpeg(const uint8_t* data, size_t size, bool strict = false) {
     jpeg_decompress_struct info;
     JpegError err;
     cairo_surface_t* volatile surface = nullptr;
     uint8_t* volatile row = nullptr;
     info.err = jpeg_std_error(&err.base);
     err.base.error_exit = JpegFail;
-    err.base.emit_message = JpegQuiet;
+    err.base.emit_message = strict ? JpegNoWarnings : JpegQuiet;
     if (setjmp(err.jump)) {
         jpeg_destroy_decompress(&info);
         free(row);
@@ -1952,6 +1960,9 @@ cairo_surface_t* DecodeJpeg(const uint8_t* data, size_t size) {
     jpeg_create_decompress(&info);
     jpeg_mem_src(&info, const_cast<unsigned char*>(data), static_cast<unsigned long>(size));
     jpeg_read_header(&info, TRUE);
+    if (strict && (info.image_width == 0 || info.image_width != info.image_height ||
+                   info.image_width > static_cast<JDIMENSION>(kStrictSide)))
+        longjmp(err.jump, 1);
     info.out_color_space = JCS_RGB;
     jpeg_start_decompress(&info);
     const int w = static_cast<int>(info.output_width), h = static_cast<int>(info.output_height);
@@ -2019,6 +2030,105 @@ bool EncodeJpeg(cairo_surface_t* surface, const std::string& file, int quality) 
     jpeg_destroy_compress(&info);
     free(row);
     return fclose(f) == 0;
+}
+
+// The same into memory, for a picture that is sent rather than kept: baseline,
+// a JFIF header, colour at half resolution both ways. Nothing of the drawing
+// is used, so any thread may call it.
+// Where the encoder writes: one block that is made larger as it fills, owned
+// here from start to end (so that an error part-way leaves nothing behind).
+struct JpegMemory {
+    jpeg_destination_mgr pub; // first: the encoder knows this part only
+    unsigned char* data;
+    size_t size, room;
+};
+void JpegMemoryStart(j_compress_ptr info) {
+    JpegMemory* m = reinterpret_cast<JpegMemory*>(info->dest);
+    m->pub.next_output_byte = m->data;
+    m->pub.free_in_buffer = m->room;
+}
+boolean JpegMemoryFull(j_compress_ptr info) {
+    JpegMemory* m = reinterpret_cast<JpegMemory*>(info->dest);
+    unsigned char* larger = static_cast<unsigned char*>(realloc(m->data, m->room * 2));
+    if (!larger) JpegFail(reinterpret_cast<j_common_ptr>(info));
+    m->data = larger;
+    m->pub.next_output_byte = larger + m->room;
+    m->pub.free_in_buffer = m->room;
+    m->room *= 2;
+    return TRUE;
+}
+void JpegMemoryEnd(j_compress_ptr info) {
+    JpegMemory* m = reinterpret_cast<JpegMemory*>(info->dest);
+    m->size = m->room - m->pub.free_in_buffer;
+}
+bool EncodeJpegMemory(cairo_surface_t* surface, int quality, std::vector<uint8_t>& out) {
+    cairo_surface_flush(surface);
+    const int w = cairo_image_surface_get_width(surface), h = cairo_image_surface_get_height(surface);
+    const int stride = cairo_image_surface_get_stride(surface);
+    const uint8_t* pixels = cairo_image_surface_get_data(surface);
+    // Both are set before the error jump's mark and never changed after it;
+    // the block that grows is reached through `mem`.
+    JpegMemory* const mem = static_cast<JpegMemory*>(calloc(1, sizeof(JpegMemory)));
+    uint8_t* const row = static_cast<uint8_t*>(malloc(static_cast<size_t>((std::max)(w, 1)) * 3));
+    if (mem) {
+        mem->room = 16384;
+        mem->data = static_cast<unsigned char*>(malloc(mem->room));
+    }
+    if (!mem || !mem->data || !row || w <= 0 || h <= 0) {
+        if (mem) free(mem->data);
+        free(mem);
+        free(row);
+        return false;
+    }
+    mem->pub.init_destination = JpegMemoryStart;
+    mem->pub.empty_output_buffer = JpegMemoryFull;
+    mem->pub.term_destination = JpegMemoryEnd;
+    jpeg_compress_struct info;
+    JpegError err;
+    info.err = jpeg_std_error(&err.base);
+    err.base.error_exit = JpegFail;
+    err.base.emit_message = JpegQuiet;
+    if (setjmp(err.jump)) {
+        jpeg_destroy_compress(&info);
+        free(mem->data);
+        free(mem);
+        free(row);
+        return false;
+    }
+    jpeg_create_compress(&info);
+    info.dest = &mem->pub;
+    info.image_width = static_cast<JDIMENSION>(w);
+    info.image_height = static_cast<JDIMENSION>(h);
+    info.input_components = 3;
+    info.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&info);
+    jpeg_set_colorspace(&info, JCS_YCbCr);
+    info.comp_info[0].h_samp_factor = info.comp_info[0].v_samp_factor = 2;
+    info.comp_info[1].h_samp_factor = info.comp_info[1].v_samp_factor = 1;
+    info.comp_info[2].h_samp_factor = info.comp_info[2].v_samp_factor = 1;
+    info.write_JFIF_header = TRUE;
+    info.write_Adobe_marker = FALSE;
+    info.optimize_coding = TRUE; // tables made for this picture: fewer bytes, still baseline
+    jpeg_set_quality(&info, (std::max)(1, (std::min)(100, quality)), TRUE);
+    jpeg_start_compress(&info, TRUE);
+    for (int y = 0; y < h; y++) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(pixels + static_cast<size_t>(y) * stride);
+        for (int x = 0; x < w; x++) {
+            row[x * 3] = static_cast<uint8_t>(src[x] >> 16);
+            row[x * 3 + 1] = static_cast<uint8_t>(src[x] >> 8);
+            row[x * 3 + 2] = static_cast<uint8_t>(src[x]);
+        }
+        JSAMPROW rows[1] = {row};
+        jpeg_write_scanlines(&info, rows, 1);
+    }
+    jpeg_finish_compress(&info);
+    jpeg_destroy_compress(&info);
+    const bool ok = mem->size > 0;
+    if (ok) out.assign(mem->data, mem->data + mem->size);
+    free(mem->data);
+    free(mem);
+    free(row);
+    return ok;
 }
 
 struct PngSource {
@@ -2089,7 +2199,11 @@ void Decode(Img& img) {
     const uint8_t* d = bytes->data();
     const size_t n = bytes->size();
     cairo_surface_t* raw = nullptr;
-    if (n >= 8 && !memcmp(d, "\x89PNG\r\n\x1a\n", 8)) {
+    if (img.jpegOnly) {
+        // Someone else's bytes: the JPEG decoder or nothing, and only a
+        // square of kStrictSide pixels at most.
+        if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8) raw = DecodeJpeg(d, n, true);
+    } else if (n >= 8 && !memcmp(d, "\x89PNG\r\n\x1a\n", 8)) {
         PngSource src{d, n, 0};
         raw = cairo_image_surface_create_from_png_stream(PngRead, &src);
     } else if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8) {
@@ -2207,6 +2321,75 @@ bool ImageSize(Img& img, float& w, float& h) {
     w = static_cast<float>(b->w);
     h = static_cast<float>(b->h);
     return true;
+}
+
+bool Decoded(const Img& img) {
+    return img.empty() || (img.generation == generation && (img.bmp || img.failed));
+}
+
+// Read, cut, reduced and written in pictures of its own: nothing of the
+// drawing's state is touched (see gfx.h: any thread may call this).
+bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t matte, std::vector<uint8_t>& out) {
+    out.clear();
+    if (srcImage.empty() || side < 1 || side > 1024) return false;
+    std::vector<uint8_t> bytes;
+    if (!ReadFileBytes(srcImage, bytes)) return false;
+    const uint8_t* d = bytes.data();
+    const size_t n = bytes.size();
+    cairo_surface_t* raw = nullptr;
+    if (n >= 8 && !memcmp(d, "\x89PNG\r\n\x1a\n", 8)) {
+        PngSource src{d, n, 0};
+        raw = cairo_image_surface_create_from_png_stream(PngRead, &src);
+    } else if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8) {
+        raw = DecodeJpeg(d, n);
+    }
+    if (!raw) return false;
+    const int w = cairo_image_surface_get_width(raw), h = cairo_image_surface_get_height(raw);
+    if (cairo_surface_status(raw) != CAIRO_STATUS_SUCCESS || w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+        cairo_surface_destroy(raw);
+        return false;
+    }
+    // The middle of the picture, as large a square as it holds, over the
+    // matte (JPEG has no transparency).
+    const int square = (std::min)(w, h);
+    cairo_surface_t* cut = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, square, square);
+    bool ok = cairo_surface_status(cut) == CAIRO_STATUS_SUCCESS;
+    if (ok) {
+        cairo_t* c = cairo_create(cut);
+        cairo_set_source_rgb(c, ((matte >> 16) & 255) / 255.0, ((matte >> 8) & 255) / 255.0, (matte & 255) / 255.0);
+        cairo_paint(c);
+        cairo_set_source_surface(c, raw, -((w - square) / 2), -((h - square) / 2));
+        cairo_paint(c);
+        ok = cairo_status(c) == CAIRO_STATUS_SUCCESS;
+        cairo_destroy(c);
+    }
+    cairo_surface_destroy(raw);
+    if (ok && square > side) {
+        cairo_surface_t* small = Shrink(cut, side, side);
+        cairo_surface_destroy(cut);
+        cut = small;
+        ok = cut != nullptr;
+    } else if (ok && square < side) {
+        cairo_surface_t* large = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, side, side);
+        ok = cairo_surface_status(large) == CAIRO_STATUS_SUCCESS;
+        if (ok) {
+            cairo_t* c = cairo_create(large);
+            const double k = static_cast<double>(side) / square;
+            cairo_scale(c, k, k);
+            cairo_set_source_surface(c, cut, 0, 0);
+            cairo_pattern_set_extend(cairo_get_source(c), CAIRO_EXTEND_PAD);
+            cairo_pattern_set_filter(cairo_get_source(c), CAIRO_FILTER_BILINEAR);
+            cairo_paint(c);
+            ok = cairo_status(c) == CAIRO_STATUS_SUCCESS;
+            cairo_destroy(c);
+        }
+        cairo_surface_destroy(cut);
+        cut = large;
+    }
+    ok = ok && EncodeJpegMemory(cut, quality, out);
+    if (cut) cairo_surface_destroy(cut);
+    if (!ok) out.clear();
+    return ok;
 }
 
 // MakeAvatar and MakeAvatarFramed: `frame` null = the picture cropped to fill.

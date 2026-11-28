@@ -35,6 +35,11 @@ struct Img {
     // pixel of the target, whenever the box it is given is that size to
     // within half a pixel and nothing turns or enlarges the drawing.
     int fitW = 0, fitH = 0;
+    // For bytes that came from someone else (a friend's profile picture): they
+    // are given to the JPEG decoder alone, never to whichever decoder knows
+    // the format, and the picture is refused (failed) unless it is square
+    // and kStrictSide pixels at most. Decoded where it is drawn, never ahead.
+    bool jpegOnly = false;
     ID2D1Bitmap* bmp = nullptr;
     uint32_t generation = 0;
     bool failed = false;
@@ -42,6 +47,9 @@ struct Img {
     void reset();
     bool empty() const { return path.empty() && mem.empty(); }
 };
+
+// The largest side of a picture decoded with Img::jpegOnly.
+constexpr int kStrictSide = 256;
 
 bool Init();
 // Use this TrueType/OpenType file for all text instead of the system font.
@@ -130,9 +138,25 @@ float TextSpacedWidth(const std::wstring& s, float size, float spacing);
 void Image(Img& img, float x, float y, float w, float h, float opacity = 1.0f, int shape = 0,
            float radius = 0.0f);
 
+// True when Image would draw this picture, or leave it out as one that cannot
+// be read, without decoding anything now. For a page that spreads the first
+// decoding of several pictures over as many frames.
+bool Decoded(const Img& img);
+
 // Writes a 256x256 JPEG profile picture: the given image cropped to fill, or,
 // with no image, a flat colour with a letter on it.
 bool MakeAvatar(const std::wstring& srcImage, Color bg, const std::wstring& initial, const std::wstring& outJpeg);
+
+// A small square JPEG of a picture file, in memory: the middle of the picture
+// cut square, reduced (or enlarged) to `side` pixels, laid over `matte`
+// (0xRRGGBB) where it is transparent, and written as a baseline JPEG with a
+// JFIF header and colour at half resolution both ways, at `quality` (1 to
+// 100). Unlike everything else here it may be called from any thread, at any
+// time, the drawing going on meanwhile: it uses nothing of the drawing's
+// (on Windows a COM apartment and a WIC factory of its own for the call).
+// False, and `out` empty, when the file cannot be read or the picture cannot
+// be made; a port without an encoder always answers false.
+bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t matte, std::vector<uint8_t>& out);
 
 // ---- framing a picture into a square (the profile picture's "Ajustar imagen") ----
 // The picture's size as decoded (pixels after maxSize; on Windows in the

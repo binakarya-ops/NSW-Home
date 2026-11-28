@@ -8344,6 +8344,10 @@ void PcFormat() {
     pchost::Remove(LockPath());
     pchost::RemoveTree(d + L"\\icons");
     pchost::RemoveTree(d + L"\\avatars");
+    // The pictures kept of friends go as well (friends.h: the friends module
+    // makes the folder again when it next keeps one, and fetches again, at
+    // the next start, what a friend it still has is shown with).
+    pchost::RemoveTree(d + L"\\friendpics");
     pchost::MakeDir(d + L"\\icons");
     pchost::MakeDir(d + L"\\avatars");
     pcErrors.clear();

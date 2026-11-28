@@ -28,6 +28,16 @@ bool fListValid = false;
 unsigned fListVersion = 0;
 std::string fListOwner;
 std::vector<friends::Friend> fList;
+// Friends' profile pictures, by the name friends::Friend::pic gives them. The
+// bytes are the ones the friends module holds in memory (friends::PictureOf:
+// whole, and checked there before they were kept); nothing is read from the
+// disk or the network here. They are someone else's bytes all the same, so
+// they are decoded by the strict path alone (Img::jpegOnly: the JPEG decoder,
+// square, gfx::kStrictSide pixels at most), and one that does not decode is
+// the disc. Only one picture is decoded for the first time in any frame
+// (fPicDecodes counts them; FriendsFrame starts the count again).
+std::map<std::string, Img> fPics;
+int fPicDecodes = 0;
 // The request lists: the card under the cursor, the scroll, the request open.
 int fReqSel = 0;
 float fReqScroll = 0;
@@ -96,6 +106,17 @@ const std::vector<friends::Friend>& FriendsOf(int u) {
         fListValid = true;
         fListVersion = v;
         fListOwner = owner;
+        // A picture no friend of this list is shown with any more is let go of.
+        for (auto it = fPics.begin(); it != fPics.end();) {
+            bool shown = false;
+            for (const auto& f : fList) shown = shown || f.pic == it->first;
+            if (shown) {
+                ++it;
+            } else {
+                it->second.reset();
+                it = fPics.erase(it);
+            }
+        }
     }
     return fList;
 }
@@ -180,8 +201,9 @@ std::wstring FriendLineJoined(const friends::Friend& f) {
     return l.online ? l.a + L" " + l.b : l.a + L" · " + l.b;
 }
 
-// No picture travels: someone is the disc of the colour they chose with their
-// initial, or one picked by their code when they use a picture.
+// Someone who is not a friend (yet) is the disc of the colour they chose with
+// their initial, or one picked by their code when they use a picture: no
+// picture goes to whoever only has the code.
 void DrawPersonDisc(const std::string& code, const std::string& nick, int colour, float cx, float cy, float r) {
     int c = colour;
     if (c < 0) {
@@ -190,7 +212,47 @@ void DrawPersonDisc(const std::string& code, const std::string& nick, int colour
     }
     DrawDisc(cx, cy, r, rgb(AvatarColour((std::max)(0, c) % AvatarColours())), InitialOf(NickText(nick)));
 }
+// The picture by that name, ready to be drawn, or null: the module holds no
+// bytes by it, or it would have to be decoded now and another picture already
+// was in this frame (it gets its turn in the next one).
+Img* FriendPicture(const std::string& name) {
+    auto it = fPics.find(name);
+    if (it == fPics.end()) {
+        std::string bytes;
+        if (!friends::PictureOf(name, bytes) || bytes.empty()) return nullptr;
+        Img im;
+        // The module only keeps what passes this; asked again here, so that
+        // no decoder on any system is ever given anything else, whatever
+        // put the bytes there. One that fails stays in the map with no
+        // bytes: it is not looked at again, and is the disc.
+        if (friends::PictureCheck(bytes)) {
+            im.mem.assign(bytes.begin(), bytes.end());
+            im.maxSize = gfx::kStrictSide;
+            im.jpegOnly = true;
+        }
+        it = fPics.emplace(name, std::move(im)).first;
+    }
+    Img& im = it->second;
+    if (im.empty()) return nullptr;
+    if (!gfx::Decoded(im)) {
+        if (fPicDecodes > 0) {
+            Touch();
+            return nullptr;
+        }
+        fPicDecodes++;
+    }
+    return &im;
+}
+// A friend: the picture they show their friends, when the module has it (see
+// fPics), in the place and at the size of the disc; the disc otherwise, and
+// while the picture waits its turn to be decoded.
 void DrawFriendDisc(const friends::Friend& f, float cx, float cy, float r) {
+    if (!f.pic.empty()) {
+        if (Img* im = FriendPicture(f.pic)) {
+            Image(*im, cx - r, cy - r, r * 2, r * 2, 1, 1);
+            if (!im->failed) return;
+        }
+    }
     DrawPersonDisc(f.code, f.st.nick, f.st.colour, cx, cy, r);
 }
 
@@ -1113,6 +1175,7 @@ void FriendsSelf() {
 // Once a frame.
 void FriendsFrame() {
     FriendsEnsure();
+    fPicDecodes = 0;
     static double selfAt = -10;
     static unsigned seen = 0;
     if (now - selfAt >= 1.0 || now < selfAt) {
@@ -1142,6 +1205,13 @@ void FriendsFrame() {
 //   friends-sec       the page with "Lista de amigos" focused
 //   friends-empty     the same with no friends
 //   friends-profile   a friend's profile (friends-profile:<n> for the n-th card)
+//   friends-list-pic  the list, "Prueba A" and "Prueba D" with profile pictures
+//                     (the others as always: "Prueba E" uses a picture and has sent none)
+//   friends-profile-pic      the profile of a friend with a picture (":<n>" as above)
+//   friends-pic-bad   the list, every friend named with a picture that must not be
+//                     shown (a PNG, a JPEG that is not square, one cut short, one
+//                     too large, a name the module holds nothing by): the discs,
+//                     exactly as friends-list. friends-profile-pic-bad: the profile
 //   friends-add       "Añadir un amigo" with the cursor on "Buscar por clave de amigo"
 //                     (sharing off: A brings the consent box; friends-add-on: sharing on;
 //                     friends-add-nf: the search finds nobody; friends-add-net: no connection;
@@ -1163,6 +1233,8 @@ void FriendsFrame() {
 //                     friends-start-on: the user already shares, so nothing is asked
 //                     friends-start:<state>: any other state, armed in the same way,
 //                     e.g. friends-start:setup-done+first for the end of the assistant
+#include "friends_testpics.inc"
+
 bool DebugFriends(const std::wstring& name) {
     if (name.rfind(L"friends-", 0) != 0) return false;
     if (name.size() > 2 && (name.compare(name.size() - 2, 2, L"-2") == 0 || name.compare(name.size() - 3, 3, L"-2l") == 0))
@@ -1200,12 +1272,40 @@ bool DebugFriends(const std::wstring& name) {
         return r;
     };
     const bool empty = name == L"friends-empty";
+    // Pictures: handed to the module under the name their bytes give (as a
+    // fetched one is), and the friend said to be shown with that name.
+    const bool badPics = name.find(L"-pic-bad") != std::wstring::npos;
+    const bool pics = !badPics && (name == L"friends-list-pic" || name.rfind(L"friends-profile-pic", 0) == 0);
+    auto shownWith = [](friends::Friend f, const unsigned char* data, size_t size) {
+        const std::string bytes(reinterpret_cast<const char*>(data), size), hash = friends::PictureHash(bytes);
+        for (unsigned char c : hash) {
+            f.pic += "0123456789abcdef"[c >> 4];
+            f.pic += "0123456789abcdef"[c & 15];
+        }
+        friends::TestSetPicture(f.pic, bytes);
+        return f;
+    };
     if (!empty) {
-        friends::TestAddFriend(owner, fake("100000000001", "Prueba A", 1, friends::Playing, "Aventura de prueba", 40, 306000));
-        friends::TestAddFriend(owner, fake("100000000002", "Prueba B", 2, friends::InMenu, "", 120, 45000));
-        friends::TestAddFriend(owner, fake("100000000003", "Prueba C", 4, friends::SignedOff, "", 3 * 3600, 7300));
-        friends::TestAddFriend(owner, fake("100000000004", "Prueba D", 5, friends::Playing, "Carreras de ejemplo", 23 * 3600, 990));
-        friends::TestAddFriend(owner, fake("100000000005", "Prueba E", -1, friends::InMenu, "", 12 * 86400, 0));
+        friends::Friend a = fake("100000000001", "Prueba A", 1, friends::Playing, "Aventura de prueba", 40, 306000);
+        friends::Friend b = fake("100000000002", "Prueba B", 2, friends::InMenu, "", 120, 45000);
+        friends::Friend c = fake("100000000003", "Prueba C", 4, friends::SignedOff, "", 3 * 3600, 7300);
+        friends::Friend d = fake("100000000004", "Prueba D", 5, friends::Playing, "Carreras de ejemplo", 23 * 3600, 990);
+        friends::Friend e = fake("100000000005", "Prueba E", -1, friends::InMenu, "", 12 * 86400, 0);
+        if (pics) {
+            a = shownWith(a, kTestPicA, sizeof kTestPicA);
+            d = shownWith(d, kTestPicD, sizeof kTestPicD);
+        } else if (badPics) {
+            a = shownWith(a, kTestPicPng, sizeof kTestPicPng);
+            b = shownWith(b, kTestPicWide, sizeof kTestPicWide);
+            c = shownWith(c, kTestPicA, 300); // cut short
+            d = shownWith(d, kTestPicLarge, sizeof kTestPicLarge);
+            e.pic = "00112233445566778899aabbccddeeff"; // nothing held by this name
+        }
+        friends::TestAddFriend(owner, a);
+        friends::TestAddFriend(owner, b);
+        friends::TestAddFriend(owner, c);
+        friends::TestAddFriend(owner, d);
+        friends::TestAddFriend(owner, e);
         friends::Friend fresh = fake("100000000006", "Prueba F", 6, friends::InMenu, "", 0, 0);
         fresh.known = false; // accepted a moment ago: no status read yet
         friends::TestAddFriend(owner, fresh);
@@ -1255,7 +1355,7 @@ bool DebugFriends(const std::wstring& name) {
         for (int i = 0; i < static_cast<int>(rows.size()); i++)
             if (rows[i].label == label) userRow = i;
     };
-    if (name == L"friends-list" || name == L"friends-off") {
+    if (name == L"friends-list" || name == L"friends-off" || name == L"friends-list-pic" || name == L"friends-pic-bad") {
         section("friends", true);
     } else if (name == L"friends-sec" || empty) {
         section("friends", false);
