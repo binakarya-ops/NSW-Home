@@ -41,8 +41,10 @@ Click **More info → Run anyway**. Every release is built from this repository'
 - A PC running Windows 10/11 (Linux, macOS and Android builds also exist, see below).
 - One of the supported emulators, installed by you.
 - **Your own** dumps of games you own, and **your own** console keys and firmware, dumped from
-  your own console. NSW-Home reads them from where you keep them; it never downloads, ships or
-  shares them.
+  your own console. NSW-Home reads them from where you keep them; it never downloads or ships
+  them, and your dumps, keys and firmware are never sent anywhere. The one thing taken out of a
+  dump that can leave your PC is its icon: with friends turned on, small copies of the icons of
+  the games you play go to the friends you accepted (see [Privacy](#privacy)).
 
 Without your firmware, NSW-Home uses its own sounds and a system font. With it, the console's own
 sounds, font and wording are read from your firmware at run time (nothing is copied).
@@ -103,6 +105,18 @@ started. Decompressing a file (with the tool that made it) makes it work everywh
 - 16 languages; English by default.
 - An "identical" mode that shows every row of the console's menus, and a normal mode that shows
   only what works on a PC.
+
+### Controllers and players
+
+When a game starts, NSW-Home puts the emulator's own controller entries in its player order, with
+the controller in your hand as player 1. It never writes a button mapping of its own, so:
+
+- Every controller has to be set up once in the emulator. Xbox (XInput) pads and Joy-Con are only
+  ever moved to their player: one the emulator has no entry for is left for you to set up there.
+- Only a DualSense, a DualShock 4 or a Switch Pro Controller can get an entry without that: a
+  copy of the entry of a similar controller you already set up in that emulator.
+- This is done on Windows. On Linux, macOS and Android nothing is written to the emulator's
+  controller settings: the players are the ones set in the emulator.
 
 ## Building
 
@@ -169,7 +183,10 @@ friend who already received it may still have it. If you turned friends on befor
 existed, nothing of your picture is sent until you are asked once and answer "Share". Your
 friends also receive the pictures of the console games you play (small copies, for the games in
 your play activity), so that they see them next to the games' names; the picture of a PC program
-you added is never sent.
+you added is never sent. These game pictures come from your own dumps. They follow "Share My
+Activity" and have no switch or question of their own: whoever shares what they play shares
+them, also after updating from a version that did not send them, and turning "Share My Activity"
+off stops it.
 
 ## License
 
