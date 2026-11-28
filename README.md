@@ -121,7 +121,7 @@ machine that still struggles, or to look into a drawing fault:
 Settings, users, captures and caches live in `%APPDATA%\NSW-Home` (Windows) or
 `~/.config/NSW-Home` (Linux). Nothing is written to the emulators' folders except the settings
 NSW-Home manages for you, always with a backup of the original file. The profile pictures your
-friends show you are kept in the `friendpics` folder there; resetting NSW-Home from its settings
+friends show you, and the pictures of their games, are kept in the `friendpics` folder there; resetting NSW-Home from its settings
 removes them, and removing a friend removes theirs.
 
 ## Privacy
@@ -136,7 +136,10 @@ only to the friends you accepted, encrypted for them, through the public BitTorr
 sees your IP address. The picture has a switch of its own ("Show My Picture to Friends", under
 "Share My Activity"): turning it off stops sending it and takes it back from the network, but a
 friend who already received it may still have it. If you turned friends on before pictures
-existed, nothing of your picture is sent until you are asked once and answer "Share".
+existed, nothing of your picture is sent until you are asked once and answer "Share". Your
+friends also receive the pictures of the console games you play (small copies, for the games in
+your play activity), so that they see them next to the games' names; the picture of a PC program
+you added is never sent.
 
 ## License
 
