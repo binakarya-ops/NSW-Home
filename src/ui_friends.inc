@@ -10,7 +10,9 @@
 // search pages need a connection to Nintendo), so the layout here is
 // NSW-Home's, built from the page's own parts: the rows and headings of
 // "Ajustes de usuario", the friend list's cards, the disc and name of the
-// picture chooser, the box cursor, the dialogs.
+// picture chooser, the box cursor, the dialogs. A friend's history is laid
+// out as the rows of the user's own, which were measured, each game with its
+// picture (see "the pictures of friends' games" below).
 
 enum class FSub { None, Pad, Found, Profile, Received, Sent, Asker, Asked };
 FSub fSub = FSub::None;
@@ -28,7 +30,8 @@ bool fListValid = false;
 unsigned fListVersion = 0;
 std::string fListOwner;
 std::vector<friends::Friend> fList;
-// Friends' profile pictures, by the name friends::Friend::pic gives them. The
+// Friends' profile pictures, by the name friends::Friend::pic gives them, and
+// the icons of their games, by the name friends::FriendIcon::pic gives. The
 // bytes are the ones the friends module holds in memory (friends::PictureOf:
 // whole, and checked there before they were kept); nothing is read from the
 // disk or the network here. They are someone else's bytes all the same, so
@@ -106,10 +109,15 @@ const std::vector<friends::Friend>& FriendsOf(int u) {
         fListValid = true;
         fListVersion = v;
         fListOwner = owner;
-        // A picture no friend of this list is shown with any more is let go of.
+        // A picture no friend of this list is shown with any more, and an
+        // icon no status of theirs lists any more, is let go of.
         for (auto it = fPics.begin(); it != fPics.end();) {
             bool shown = false;
-            for (const auto& f : fList) shown = shown || f.pic == it->first;
+            for (const auto& f : fList) {
+                shown = shown || f.pic == it->first;
+                // (And the icons of the games their status lists.)
+                for (const auto& icon : f.icons) shown = shown || icon.pic == it->first;
+            }
             if (shown) {
                 ++it;
             } else {
@@ -199,6 +207,9 @@ struct FEncode {
     std::string jpeg;              // the copy, as friends::SetPicture takes it; empty: none
 };
 std::shared_ptr<FEncode> fEncode;
+// The icons of a user's games are being made (FriendsIconsFrame, further
+// down): no profile picture is begun meanwhile, one thread at a time.
+bool fSendBusy = false;
 
 // Whether a picture is one of the ready-made discs (a flat colour with the
 // initial in the middle), told from its pixels: the flag kept with the user
@@ -290,6 +301,7 @@ void FriendsSendFrame() {
             s.given = s.serial;
         }
     }
+    if (fSendBusy) return;
     for (const User& user : cfg.users) {
         FSend& s = fSend[user.id];
         if (!friends::PictureWanted(user.id)) {
@@ -428,6 +440,314 @@ void DrawFriendDisc(const friends::Friend& f, float cx, float cy, float r) {
         }
     }
     DrawPersonDisc(f.code, f.st.nick, f.st.colour, cx, cy, r);
+}
+
+// ---- the pictures of friends' games ---------------------------------------------
+// A game a friend's status names is shown with a picture when there is one,
+// looked for in this order:
+//   1. The user's own library: the same game (the same title ID) is drawn
+//      with the user's own picture of it, whole and sharp, and nothing is
+//      asked of anyone.
+//   2. The small icon the friend's PC sends (friends::Friend::icons), once
+//      the friends module holds it: its bytes from friends::PictureOf, through
+//      the same strict path as a friend's profile picture (FriendPicture).
+//      Only what is on screen, or about to be, is asked for (FriendsWantFrame).
+//   3. Neither: no picture (a history row shows a plain square in its place).
+// Only games with a console title ID have one: a title ID is what says that
+// two PCs mean the same game, and a friend's PC sends no other icon.
+
+const friends::Friend* FriendByCode(int u, const std::string& code);
+int UserSectionIndex(const char* id);
+
+bool FriendTitleId(const std::string& id) {
+    if (id.size() != 16) return false;
+    for (char c : id)
+        if (!isxdigit(static_cast<unsigned char>(c))) return false;
+    return true;
+}
+std::string FriendLowerId(std::string id) {
+    for (char& c : id) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return id;
+}
+
+// The user's own game with that title ID, when its picture can be shown.
+Game* FriendGameMine(const std::string& titleId) {
+    if (!FriendTitleId(titleId)) return nullptr;
+    const std::string id = FriendLowerId(titleId);
+    for (Game& g : games)
+        if (!g.pc && g.titleId.size() == 16 && FriendLowerId(g.titleId) == id) return g.icon.empty() || g.icon.failed ? nullptr : &g;
+    return nullptr;
+}
+
+// The icon the friend's status announces for that game, or null.
+const friends::FriendIcon* FriendIconOf(const friends::Friend& f, const std::string& titleId) {
+    if (!FriendTitleId(titleId)) return nullptr;
+    const std::string id = FriendLowerId(titleId);
+    for (const friends::FriendIcon& icon : f.icons)
+        if (icon.id == id) return &icon;
+    return nullptr;
+}
+
+// The picture to draw for a game of that friend's status, or null for none
+// (yet: an icon that has arrived waits its turn to be decoded like a profile
+// picture, one a frame).
+Img* FriendGameImage(const friends::Friend& f, const std::string& titleId) {
+    if (Game* mine = FriendGameMine(titleId)) return &mine->icon;
+    const friends::FriendIcon* icon = FriendIconOf(f, titleId);
+    if (!icon || !icon->ready) return nullptr;
+    Img* im = FriendPicture(icon->pic);
+    return im && !im->failed ? im : nullptr;
+}
+
+// A row of a friend's history: the game's picture, square, or the plain
+// square that stands for a game with none.
+void DrawFriendGameArt(const friends::Friend& f, const std::string& titleId, float x, float y, float size) {
+    if (Img* im = FriendGameImage(f, titleId)) {
+        Image(*im, x, y, size, size);
+        if (!im->failed) return;
+    }
+    Theme T = Th();
+    Rect(x, y, size, size, T.tile);
+    // The outline of a picture, small, in the middle: nothing to show here.
+    const float s = size * 0.36f, cx = x + size / 2, cy = y + size / 2;
+    RRectStroke(cx - s / 2, cy - s / 2, s, s, s * 0.14f, alpha(T.sub, 0.55f), (std::max)(1.0f, size * 0.02f));
+    Circle(cx - s * 0.2f, cy - s * 0.18f, s * 0.09f, alpha(T.sub, 0.55f));
+}
+
+// The friend list's card of someone who is playing: the game's picture,
+// small, over the lower right of the disc, rimmed in the card's own colour as
+// the mark for waiting requests is. Nothing when there is no picture.
+void DrawFriendGameBadge(const friends::Friend& f, float cx, float cy, Color ground) {
+    Img* im = FriendGameImage(f, f.st.gameId);
+    if (!im) return;
+    const float size = Px(48), rim = 2.5f, x = cx - size / 2, y = cy - size / 2;
+    RRect(x - rim, y - rim, size + 2 * rim, size + 2 * rim, Px(6) + rim, ground);
+    Image(*im, x, y, size, size, 1, 0, Px(6));
+}
+
+// What the friends module is asked to fetch (friends::WantPictures): the icons
+// of friends' games that are on screen or about to be, that the user has no
+// picture of their own for, the most wanted first.
+//   - A friend's profile is open: the games of that history, from the top;
+//     then what the list behind it shows.
+//   - The list is on screen: the game each friend there is playing, in the
+//     list's order; then the history of the friend under the cursor, whose
+//     profile one press opens.
+//   - Neither: nothing.
+// Icons the module already holds stay in the list while they are on screen:
+// what is asked for is the last to go when the module makes room. Worked out
+// again when the list is rebuilt (FriendsOf) and whenever what is on screen
+// changes; a user who does not share is shown nobody as playing and asks for
+// nothing.
+std::string fWantOwner, fWantKey;
+void FriendsWantFrame() {
+    const bool page = S2() && !stack.empty() && stack.back() == Scr::User && uSub == USub::None && pageUser >= 0 &&
+                      pageUser < static_cast<int>(cfg.users.size());
+    const bool profile = page && fSub == FSub::Profile;
+    const bool list = page && fSub == FSub::None && UserSectionIndex("friends") == userShown;
+    const std::string owner = profile || list ? cfg.users[pageUser].id : std::string();
+    if (owner.empty() && fWantOwner.empty()) return;
+    if (owner != fWantOwner) {
+        if (!fWantOwner.empty()) friends::WantPictures(fWantOwner, {}); // nothing of theirs is on screen any more
+        fWantOwner = owner;
+        fWantKey.clear();
+        if (owner.empty()) return;
+    }
+    const auto& all = FriendsOf(pageUser);
+    const int focus = list && userInRows && userRow >= 0 && userRow < static_cast<int>(all.size()) ? userRow : -1;
+    const bool sharing = friends::Sharing(owner);
+    const std::string key = std::to_string(fListVersion) + (profile ? "p" + fProfile : "l" + std::to_string(focus)) + (sharing ? "s" : "") +
+                            "/" + std::to_string(games.size()) + "/" + std::to_string(reinterpret_cast<uintptr_t>(games.data()));
+    if (key == fWantKey) return;
+    fWantKey = key;
+    std::vector<std::pair<std::string, std::string>> want;
+    auto ask = [&](const friends::Friend& f, const std::string& titleId) {
+        const friends::FriendIcon* icon = FriendIconOf(f, titleId);
+        if (!icon || FriendGameMine(titleId)) return;
+        const auto one = std::make_pair(f.code, icon->pic);
+        if (std::find(want.begin(), want.end(), one) == want.end()) want.push_back(one);
+    };
+    auto history = [&](const friends::Friend& f) {
+        for (const auto& g : f.st.games) ask(f, g.id);
+    };
+    auto playing = [&] {
+        const int64_t t = friends::UnixNow();
+        for (const auto& f : all)
+            if (f.known && friends::Online(f, t) && f.st.state == friends::Playing) ask(f, f.st.gameId);
+    };
+    if (sharing) {
+        if (profile) {
+            if (const friends::Friend* f = FriendByCode(pageUser, fProfile)) history(*f);
+            playing();
+        } else {
+            playing();
+            if (focus >= 0) history(all[focus]);
+        }
+    }
+    friends::WantPictures(owner, want);
+    if (fTrace) {
+        std::string said;
+        for (const auto& w : want) said += " " + w.first.substr(w.first.size() > 2 ? w.first.size() - 2 : 0) + ":" + w.second.substr(0, 8);
+        FriendsTrace("icons asked for (" + std::string(profile ? "a profile" : "the list") + "): " + std::to_string(want.size()) + said, owner);
+    }
+}
+
+// ---- the icons of the user's own games, for their friends -----------------------
+// A user who shares (nothing more is asked: what they play is what sharing
+// shows their friends) has small copies made of the pictures of the games
+// they played last, and handed to the friends module (friends::SetIcons),
+// which chooses the ones that go out and does the rest. For a user who does
+// not share nothing here runs: no copy is made, the module is handed nothing.
+//
+// Only games with a console title ID. The picture of a program of this PC may
+// be any image its user chose, so it never leaves the PC: such a program is
+// passed over before its picture's file is even named (FriendsIconGames), and
+// so is a game file whose title ID could not be read.
+//
+// Up to kFIconGames games, the one being played first, then in the order they
+// were last played. Each copy is made from the pixels of the picture's file
+// (never the file's own bytes), at the first size and quality of kFIconTry
+// that fits what the module sends; none fits, or the file cannot be read:
+// that game has no icon. Once after every start, and again whenever those
+// games or their order change (the history, a picture that was not there) or
+// the library has been read again (a game's picture is written again when
+// its file changed). All of one user's are made in one go, away from the
+// drawing, and never while a profile picture is being made (one thread at a
+// time); a test run makes them on the spot, to stay the same from run to run.
+
+constexpr size_t kFIconGames = 12; // as many as the module holds
+struct FIconTry {
+    int side, quality;
+};
+const FIconTry kFIconTry[] = {{112, 70}, {112, 60}, {112, 50}, {112, 40}, {96, 50}, {96, 40}};
+constexpr uint32_t kFIconMatte = 0x2D2D2D; // under a picture's transparent parts
+
+// One user's icons being made: what the thread is given, and what it answers.
+struct FIcons {
+    struct One {
+        std::string id;    // title ID, small letters
+        std::wstring file; // the game's picture
+        std::string jpeg;  // the copy, as friends::SetIcons takes it; empty: none
+    };
+    std::string owner;
+    std::string made;                // what they were made from (FriendsIconsOf)
+    std::vector<One> games;          // in the order to hand over
+    std::vector<std::wstring> passed; // for the trace: the programs passed over for having no console title ID
+    std::atomic<bool> done{false};
+};
+std::shared_ptr<FIcons> fIcons;
+std::map<std::string, std::string> fIconsGiven; // by user id: the `made` of what the module was last handed in this run
+std::vector<std::string> fIconsSaid;            // (test runs: the users whose not sharing was written down)
+
+// The games whose icons a user's friends may get, the most wanted first.
+std::vector<FIcons::One> FriendsIconGames(int u, std::vector<std::wstring>* passed) {
+    std::vector<FIcons::One> out;
+    auto take = [&](const Game& g) {
+        if (g.pc || !FriendTitleId(g.titleId)) {
+            if (passed) passed->push_back(g.name);
+            return;
+        }
+        if (g.icon.path.empty() || out.size() >= kFIconGames) return;
+        const std::string id = FriendLowerId(g.titleId);
+        for (const auto& have : out)
+            if (have.id == id) return;
+        out.push_back({id, g.icon.path, std::string()});
+    };
+    if (u == cfg.currentUser && !runningId.empty())
+        if (const Game* g = FindGame(runningId)) take(*g);
+    for (const auto& e : UserHistory(u)) take(*e.second);
+    return out;
+}
+// What tells one set of them from another: the games, their order and their
+// files, and the library they are of (it is a new list after every reading).
+std::string FriendsIconsOf(const std::vector<FIcons::One>& list) {
+    std::string made = std::to_string(reinterpret_cast<uintptr_t>(games.data())) + "/" + std::to_string(games.size());
+    for (const auto& g : list) made += "|" + g.id + "=" + Narrow(g.file);
+    return made;
+}
+
+// The thread's work. As FriendsEncodeWork, it uses nothing but what it was given.
+void FriendsIconsWork(FIcons& j) {
+    for (auto& g : j.games)
+        for (const FIconTry& t : kFIconTry) {
+            std::vector<uint8_t> out;
+            if (!gfx::MakeThumbJpeg(g.file, t.side, t.quality, kFIconMatte, out)) break;
+            std::string canon;
+            if (friends::PictureCanon(std::string(out.begin(), out.end()), canon) && canon.size() <= friends::kIconSendBytes) {
+                g.jpeg = std::move(canon);
+                break;
+            }
+        }
+}
+
+// Once a frame: takes the icons that were being made; `tick` (once a second):
+// looks whether some user's have to be made, and starts on the first.
+void FriendsIconsFrame(bool tick) {
+    if (fIcons) {
+        if (!fIcons->done) {
+            Touch(); // drawn again until they are there
+            return;
+        }
+        const std::shared_ptr<FIcons> j = std::move(fIcons);
+        fIcons.reset();
+        fSendBusy = false;
+        bool user = false;
+        for (const User& one : cfg.users) user = user || one.id == j->owner;
+        // Still that user, still sharing: else nothing is handed over (and
+        // they are made again if the user ever shares).
+        if (user && friends::Sharing(j->owner)) {
+            std::vector<friends::IconOut> list;
+            std::string said;
+            for (const auto& g : j->games) {
+                if (g.jpeg.empty() || !FriendTitleId(g.id)) continue;
+                list.push_back({g.id, g.jpeg});
+                said += " " + g.id + ":" + std::to_string(g.jpeg.size());
+                FILE* f = nullptr;
+                if (fTrace && !_wfopen_s(&f, (DataDir() + L"\\friends_trace_icon_" + Widen(g.id) + L".jpg").c_str(), L"wb") && f) {
+                    fwrite(g.jpeg.data(), 1, g.jpeg.size(), f);
+                    fclose(f);
+                }
+            }
+            const int taken = friends::SetIcons(j->owner, list);
+            fIconsGiven[j->owner] = j->made;
+            if (fTrace) {
+                std::string passed;
+                for (const auto& name : j->passed) passed += (passed.empty() ? "" : ", ") + Narrow(name);
+                FriendsTrace("icons handed over: " + std::to_string(list.size()) + " of " + std::to_string(j->games.size()) + " games (the module took " +
+                                 std::to_string(taken) + "):" + said + "; passed over for having no console title ID: " +
+                                 (passed.empty() ? "none" : passed),
+                             j->owner);
+            }
+        }
+    }
+    if (!tick || fEncode || scanning || cfg.users.empty()) return;
+    for (int i = 0; i < static_cast<int>(cfg.users.size()); i++) {
+        const std::string& id = cfg.users[i].id;
+        if (!friends::Sharing(id)) {
+            fIconsGiven.erase(id); // handed over again if the user shares later
+            if (fTrace && std::find(fIconsSaid.begin(), fIconsSaid.end(), id) == fIconsSaid.end()) {
+                fIconsSaid.push_back(id);
+                FriendsTrace("icons: the user does not share, none made and none handed over", id);
+            }
+            continue;
+        }
+        auto j = std::make_shared<FIcons>();
+        j->owner = id;
+        j->games = FriendsIconGames(i, fTrace ? &j->passed : nullptr);
+        j->made = FriendsIconsOf(j->games);
+        const auto given = fIconsGiven.find(id);
+        if (given != fIconsGiven.end() && given->second == j->made) continue;
+        fIcons = j;
+        fSendBusy = true;
+        auto work = [j] {
+            FriendsIconsWork(*j);
+            j->done = true;
+        };
+        if ((userTest && !fTraceThread) || j->games.empty()) work(); // (nothing to make: no thread for it)
+        else std::thread(work).detach();
+        Touch();
+        return;
+    }
 }
 
 const friends::Friend* FriendByCode(int u, const std::string& code) {
@@ -1160,6 +1480,8 @@ void DrawFriendList(int u, bool live) {
         DrawFriendDisc(f, cx, y + 56, 40);
         // Present: a ring in the accent colour round the disc.
         if (line.online) CircleStroke(cx, y + 56, 45, T.accent, 2.4f);
+        // Playing: the game's picture, small, at the disc's lower right.
+        if (line.online && f.st.state == friends::Playing) DrawFriendGameBadge(f, cx + 30, y + 86, focused ? T.focusBg : T.bg);
         Text(FriendNick(f), x + 12, y + 104, cw - 24, 30, 19.5f, T.text, Center);
         Text(line.a, x + 10, y + 132, cw - 20, 24, 15.6f, line.online ? T.accent : T.sub, Center);
         if (!line.b.empty()) Text(line.b, x + 10, y + 153, cw - 20, 24, 15.6f, T.sub, Center);
@@ -1277,12 +1599,20 @@ std::vector<URow> FriendProfileRows(int u, const friends::Friend& f) {
     };
     head(L"Historial de programas usados");
     const std::wstring nick = FriendNick(f);
+    uint64_t most = 0;
+    for (const auto& g : f.st.games) most = (std::max)(most, g.seconds);
+    // One row a game, laid out as the rows of the user's own history, with
+    // the game's picture (DrawFriendGameArt). `f` must outlive the rows.
     for (const auto& g : f.st.games) {
         if (!f.known) break;
         URow r;
+        r.kind = URow::Played;
         r.label = FriendText(g.name, 60);
-        r.value = g.seconds < 60 ? std::wstring(L"Menos de 1 min") : PlayTime(g.seconds);
-        const std::wstring label = r.label, value = r.value;
+        r.value = g.seconds < 60 ? std::wstring(L"menos de 1 min") : PlayTime(g.seconds);
+        r.who = &f;
+        r.gameId = g.id;
+        r.most = g.seconds == most;
+        const std::wstring label = r.label, value = g.seconds < 60 ? std::wstring(L"Menos de 1 min") : PlayTime(g.seconds);
         r.act = [label, value, nick] { Info(label + L"\n\nTiempo de juego de " + nick + L": " + value); };
         rows.push_back(r);
     }
@@ -1438,12 +1768,15 @@ void FriendsFrame() {
     FriendsSendFrame();
     static double selfAt = -10;
     static unsigned seen = 0;
-    if (now - selfAt >= 1.0 || now < selfAt) {
+    const bool tick = now - selfAt >= 1.0 || now < selfAt;
+    if (tick) {
         selfAt = now;
         FriendsSyncCodes(); // a user added since has a code made for them
         FriendsSelf();
     }
+    FriendsIconsFrame(tick);
     FriendLookupPoll();
+    FriendsWantFrame();
     // The friends pages read more often while someone is looking at them.
     bool watching = false;
     if (S2() && !stack.empty() && stack.back() == Scr::User && uSub == USub::None) {
@@ -1473,6 +1806,15 @@ void FriendsFrame() {
 //                     shown (a PNG, a JPEG that is not square, one cut short, one
 //                     too large, a name the module holds nothing by): the discs,
 //                     exactly as friends-list. friends-profile-pic-bad: the profile
+//   friends-list-icon the list, "Prueba A" playing a game of the user's library (the
+//                     user's own picture of it on the card) and "Prueba D", present
+//                     for once, playing a game whose icon their PC sent
+//   friends-profile-icons    the profile of "Prueba A" with a history of eight games:
+//                     three of the user's library (their own pictures; the plain
+//                     square on a PC without that many), two with an icon that was
+//                     sent, and one each with an icon announced that has not
+//                     arrived, with no title ID, and with an icon that is no JPEG
+//                     (the plain square for all three); one name too long for its row
 //   friends-add       "Añadir un amigo" with the cursor on "Buscar por clave de amigo"
 //                     (sharing off: A brings the consent box; friends-add-on: sharing on;
 //                     friends-add-nf: the search finds nobody; friends-add-net: no connection;
@@ -1556,6 +1898,7 @@ bool DebugFriends(const std::wstring& name) {
     // fetched one is), and the friend said to be shown with that name.
     const bool badPics = name.find(L"-pic-bad") != std::wstring::npos;
     const bool pics = !badPics && (name == L"friends-list-pic" || name.rfind(L"friends-profile-pic", 0) == 0);
+    const bool icons = name == L"friends-list-icon" || name.rfind(L"friends-profile-icons", 0) == 0;
     auto shownWith = [](friends::Friend f, const unsigned char* data, size_t size) {
         const std::string bytes(reinterpret_cast<const char*>(data), size), hash = friends::PictureHash(bytes);
         for (unsigned char c : hash) {
@@ -1571,7 +1914,49 @@ bool DebugFriends(const std::wstring& name) {
         friends::Friend c = fake("100000000003", "Prueba C", 4, friends::SignedOff, "", 3 * 3600, 7300);
         friends::Friend d = fake("100000000004", "Prueba D", 5, friends::Playing, "Carreras de ejemplo", 23 * 3600, 990);
         friends::Friend e = fake("100000000005", "Prueba E", -1, friends::InMenu, "", 12 * 86400, 0);
-        if (pics) {
+        if (icons) {
+            // What a status with icons looks like once the module has read it:
+            // the icon named in the status, its bytes held under that name (or not).
+            auto announce = [](friends::Friend& f, const char* id, const unsigned char* data, size_t size, bool held) {
+                const std::string bytes(reinterpret_cast<const char*>(data), size);
+                friends::IconRef r;
+                r.id = id;
+                r.hash = friends::PictureHash(bytes);
+                r.size = static_cast<uint32_t>(size);
+                f.st.icons.push_back(r);
+                std::string hex;
+                for (unsigned char c : r.hash) {
+                    hex += "0123456789abcdef"[c >> 4];
+                    hex += "0123456789abcdef"[c & 15];
+                }
+                if (held) friends::TestSetPicture(hex, bytes);
+            };
+            std::vector<const Game*> own;
+            for (const Game& g : games)
+                if (!g.pc && g.titleId.size() == 16 && !g.icon.empty()) own.push_back(&g);
+            auto mine = [&](size_t i, const char* name, const char* id, uint64_t seconds) {
+                if (i < own.size()) return friends::GameTime{own[i]->titleId, Narrow(own[i]->name), seconds};
+                return friends::GameTime{id, name, seconds}; // (a PC with no such game: nobody's picture)
+            };
+            a.st.games = {mine(0, "Aventura de prueba", "0100eeee00005000", 191250),
+                          {"0100AAAA00001000", "Carreras de ejemplo", 76500},
+                          {"0100bbbb00002000", "Un juego con un nombre tan largo que no cabe entero en su fila del historial", 20000},
+                          mine(1, "Deportes de muestra", "0100eeee00006000", 9000),
+                          {"0100cccc00003000", "Puzles inventados", 5400},
+                          {"", "Programa del PC", 3000},
+                          {"0100dddd00004000", "Icono que no es un JPEG", 800},
+                          mine(2, "Plataformas de pega", "0100eeee00007000", 30)};
+            a.st.game = a.st.games[0].name;
+            a.st.gameId = a.st.games[0].id;
+            announce(a, "0100aaaa00001000", kTestIconA, sizeof kTestIconA, true);
+            announce(a, "0100bbbb00002000", kTestPicD, sizeof kTestPicD, false);
+            announce(a, "0100cccc00003000", kTestIconB, sizeof kTestIconB, true);
+            announce(a, "0100dddd00004000", kTestPicPng, sizeof kTestPicPng, true);
+            d = fake("100000000004", "Prueba D", 5, friends::Playing, "Carreras de ejemplo", 100, 990);
+            d.st.gameId = "0100aaaa00001000";
+            d.st.games = {{"0100aaaa00001000", "Carreras de ejemplo", 990}};
+            announce(d, "0100aaaa00001000", kTestIconA, sizeof kTestIconA, true);
+        } else if (pics) {
             a = shownWith(a, kTestPicA, sizeof kTestPicA);
             d = shownWith(d, kTestPicD, sizeof kTestPicD);
         } else if (badPics) {
@@ -1640,7 +2025,7 @@ bool DebugFriends(const std::wstring& name) {
             if (rows[i].label == label) userRow = i;
     };
     if (name == L"friends-list" || name == L"friends-off" || name == L"friends-list-pic" || name == L"friends-pic-bad" ||
-        name == L"friends-terms" || name == L"friends-terms-wait") {
+        name == L"friends-list-icon" || name == L"friends-terms" || name == L"friends-terms-wait") {
         section("friends", true);
         if (name == L"friends-terms") FriendsPictureQuestion(u);
     } else if (name == L"friends-sec" || empty) {

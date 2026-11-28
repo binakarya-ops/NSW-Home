@@ -34,6 +34,32 @@ def face(side, top, bottom, skin, hair, k):
         d.line([(u * 96, u * 8), (u * 120, u * 32)], fill=(255, 255, 255), width=int(u * 1.5))
     return im.resize((side, side), Image.LANCZOS)
 
+# A game's icon as a friend's PC would send it: a made-up cover, 112 pixels.
+def cover(side, sky, ground, sun, kind):
+    big = side * 4
+    im = Image.new('RGB', (big, big), sky)
+    d = ImageDraw.Draw(im)
+    u = big / 112.0
+    d.ellipse([u * 66, u * 10, u * 100, u * 44], fill=sun)
+    if kind == 0:
+        # a road running to the horizon, with its centre line
+        d.rectangle([0, u * 62, big, big], fill=ground)
+        d.polygon([(u * 50, u * 62), (u * 62, u * 62), (u * 104, big), (u * 8, big)], fill=(60, 60, 70))
+        for i in range(5):
+            y = u * (66 + i * 10)
+            d.line([(u * 56, y), (u * 56, y + u * 5)], fill=(255, 255, 255), width=int(u * (1 + i * 0.5)))
+    else:
+        # hills and a checked board
+        d.pieslice([u * -30, u * 50, u * 70, u * 150], 180, 360, fill=ground)
+        d.pieslice([u * 40, u * 60, u * 150, u * 170], 180, 360, fill=tuple(int(c * 0.8) for c in ground))
+        for i in range(4):
+            for k in range(4):
+                if (i + k) % 2 == 0:
+                    d.rectangle([u * (10 + i * 8), u * (10 + k * 8), u * (18 + i * 8), u * (18 + k * 8)], fill=(255, 255, 255))
+    # a fine frame: what shows whether the picture is sharp, and where its edge is
+    d.rectangle([u * 2, u * 2, big - u * 2, big - u * 2], outline=(255, 255, 255), width=int(u * 1))
+    return im.resize((side, side), Image.LANCZOS)
+
 def jpeg(im, q):
     b = io.BytesIO()
     im.save(b, 'JPEG', quality=q, subsampling=2, optimize=False, progressive=False)
@@ -46,6 +72,8 @@ large = jpeg(Image.new('RGB', (320, 320), (40, 160, 60)), 50)
 png = io.BytesIO()
 Image.new('RGB', (64, 64), (40, 60, 200)).save(png, 'PNG')
 png = png.getvalue()
+icon_a = jpeg(cover(112, (90, 170, 240), (60, 170, 80), (255, 230, 90), 0), 70)
+icon_b = jpeg(cover(112, (250, 150, 90), (120, 70, 160), (255, 245, 200), 1), 70)
 
 def arr(name, data):
     out = 'const unsigned char %s[%d] = {\n' % (name, len(data))
@@ -53,7 +81,7 @@ def arr(name, data):
         out += '    ' + ','.join(str(x) for x in data[i:i + 24]) + ',\n'
     return out + '};\n'
 
-for n, b in (('a', a), ('d', dd), ('wide', wide), ('large', large), ('png', png)):
+for n, b in (('a', a), ('d', dd), ('wide', wide), ('large', large), ('png', png), ('icon_a', icon_a), ('icon_b', icon_b)):
     if S:
         open('%s/pic_%s.bin' % (S, n), 'wb').write(b)
     print(n, len(b), file=sys.stderr)
@@ -64,6 +92,7 @@ text = ('// Made-up pictures for the --shot states of the friends pages (ui_frie
         '// kTestPicA: 128x128; kTestPicD: 64x64 (both baseline JPEG, colour at half\n'
         '// resolution, as friends::PictureCheck wants them).\n'
         '// kTestPicWide: a JPEG of 96x64 (not square); kTestPicLarge: a JPEG of 320x320\n'
-        '// (larger than a friend\'s picture may be); kTestPicPng: a PNG.\n')
-text += arr('kTestPicA', a) + arr('kTestPicD', dd) + arr('kTestPicWide', wide) + arr('kTestPicLarge', large) + arr('kTestPicPng', png)
+        '// (larger than a friend\'s picture may be); kTestPicPng: a PNG.\n'
+        '// kTestIconA, kTestIconB: two games\' icons, 112x112, as a friend\'s PC sends them.\n')
+text += arr('kTestPicA', a) + arr('kTestPicD', dd) + arr('kTestPicWide', wide) + arr('kTestPicLarge', large) + arr('kTestPicPng', png) + arr('kTestIconA', icon_a) + arr('kTestIconB', icon_b)
 open(OUT, 'w', newline='\n').write(text)
