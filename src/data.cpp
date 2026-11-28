@@ -18,6 +18,7 @@
 #include <ctime>
 #include <iterator>
 #include <list>
+#include <mutex>
 #include <set>
 
 Config cfg;
@@ -114,6 +115,9 @@ struct EmuInstall {
     EmuDef def;
 };
 std::list<EmuInstall> installs;
+// The search for games asks for the emulators' folders from its own thread
+// while the menu may be adding an install: the list is walked and grown under this.
+std::mutex installsLock;
 // The names installs go by: every run-time install has one; an install with a
 // kind's own id only when it was renamed.
 std::map<std::string, std::wstring> emuNames;
@@ -127,6 +131,7 @@ const EmuDef* TableEmu(const std::string& id) {
 }
 
 EmuInstall* InstallOf(const std::string& id) {
+    std::lock_guard<std::mutex> hold(installsLock);
     for (auto& in : installs)
         if (!in.gone && in.id == id) return &in;
     return nullptr;
@@ -146,8 +151,9 @@ void SetInstallName(EmuInstall& in, const std::wstring& name) {
 
 EmuInstall& NewInstall(const std::string& id, const EmuDef& base, bool custom, const std::wstring& name,
                        const std::wstring& dir, const std::wstring& data) {
-    installs.emplace_back();
-    EmuInstall& in = installs.back();
+    // Made whole first, then put in the list: nobody sees it half filled in.
+    std::list<EmuInstall> one(1);
+    EmuInstall& in = one.back();
     in.id = id;
     in.base = base.id;
     in.custom = custom;
@@ -158,6 +164,8 @@ EmuInstall& NewInstall(const std::string& id, const EmuDef& base, bool custom, c
     in.def.exes.clear(); // found by being pointed at, never by its file's name
     if (custom && base.family == 'y' && !in.dir.empty()) in.def.dataDir = in.dir.c_str();
     SetInstallName(in, name.empty() ? std::wstring(base.label) : name);
+    std::lock_guard<std::mutex> hold(installsLock);
+    installs.splice(installs.end(), one);
     return in;
 }
 
@@ -197,8 +205,11 @@ std::vector<const EmuDef*> EmuDefs() {
     std::vector<const EmuDef*> out;
     auto more = [&out](bool custom, const char* base) {
         std::vector<const EmuInstall*> list;
-        for (const auto& in : installs)
-            if (!in.gone && in.custom == custom && (custom || in.base == base)) list.push_back(&in);
+        {
+            std::lock_guard<std::mutex> hold(installsLock);
+            for (const auto& in : installs)
+                if (!in.gone && in.custom == custom && (custom || in.base == base)) list.push_back(&in);
+        }
         std::sort(list.begin(), list.end(),
                   [](const EmuInstall* a, const EmuInstall* b) { return InstallNumber(a->id) < InstallNumber(b->id); });
         for (const EmuInstall* in : list) out.push_back(&in->def);

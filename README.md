@@ -52,7 +52,11 @@ sounds, font and wording are read from your firmware at run time (nothing is cop
 | Family | Emulators | Notes |
 |---|---|---|
 | Ryujinx | Ryujinx 1.1.x, Ryubing, Kenji-NX | Online play with friends: Ryubing and Kenji-NX only |
-| yuzu | Eden, Suyu, Citron | |
+| yuzu | Eden, Suyu, Citron, Lichii | Lichii: recognised and set up from its source; not yet tried with the program itself |
+
+Several installs of the same emulator (a stable and a nightly build, say) can be added side by side
+in Settings > NSW-Home > Add Emulator…, each with a name of its own, and chosen per game. A program
+that is not in this list can be added there too, by saying whether it is based on yuzu or on Ryujinx.
 
 Native PC programs (for example recompiled games) can be added as games too; no emulator is
 needed for them.
