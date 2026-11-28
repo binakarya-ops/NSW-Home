@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <iterator>
+#include <list>
 #include <set>
 
 Config cfg;
@@ -59,6 +60,11 @@ const std::vector<EmuDef> kEmus = {
 // Three programs are called Ryujinx: the forks have no file name of their own
 // and are told apart by what is inside the file (IdentifyExe), so they list
 // none here. Citron Neo runs under Citron's name and folder, Torzu under yuzu's.
+// Lichii (github.com/zortos293/Lichii) is built from Eden's tree: program
+// "lichii", data in "user" beside it or in a folder called "lichii", the same
+// command line, settings file and account file (its src/common/fs/fs_paths.h,
+// src/core/launch_params.cpp). It is last so that the order in which a first
+// search prefers the others stays as it was.
 #define RYU_FORK L"--hide-updates --fullscreen %s", L"Ryujinx", L"system", L"--profile %s ", L"NativeWindow", 'r'
 #define YUZU(dir) L"-f -g %s", L##dir, L"keys", nullptr, L">Qt", 'y'
 const std::vector<EmuDef> kEmus = {
@@ -73,16 +79,175 @@ const std::vector<EmuDef> kEmus = {
     {"citron", L"Citron", {EXE("citron")}, YUZU("citron")},
     {"sudachi", L"Sudachi", {EXE("sudachi")}, YUZU("sudachi")},
     {"yuzu", L"yuzu", {EXE("yuzu")}, YUZU("yuzu")},
+    {"lichii", L"Lichii", {EXE("lichii")}, YUZU("lichii")},
 };
 #undef RYU_FORK
 #undef YUZU
 #endif
 #undef EXE
 
-const EmuDef* FindEmu(const std::string& id) {
+// ---- installs ------------------------------------------------------------------
+//
+// The table says what kinds of emulator there are. What the user has are
+// installs: programs, each with an id, a name and a path (cfg.emulators, id ->
+// path). The first install of a kind has the kind's own id ("eden") and name.
+// Any further one is made here at run time:
+//   "<kind>.<n>"  (n from 2) another install of a known emulator: a copy of the
+//                 kind's row under its own id and name ("eden.2", "Eden (nightly)");
+//   "custom.<n>"  a program the table does not know, added by hand as based on
+//                 yuzu or on Ryujinx: a copy of that row, which gives it the
+//                 command line, the layout of the data folder and the settings
+//                 file. Based on yuzu, its folder in the user's profile is
+//                 called `dir`; `data` is a data folder chosen by hand.
+// FindEmu resolves both, so everything keyed by an emulator id (the default,
+// a game's own emulator, who a user is in it) works for them unchanged.
+// An id is never 16 characters long (the test states take such a word for a
+// title id) and never changes once given.
+
+namespace {
+
+struct EmuInstall {
+    std::string id, base;
+    bool custom = false;
+    bool gone = false; // removed: entries stay, because `def` may still be pointed at
+    std::wstring dir, data;
+    EmuDef def;
+};
+std::list<EmuInstall> installs;
+// The names installs go by: every run-time install has one; an install with a
+// kind's own id only when it was renamed.
+std::map<std::string, std::wstring> emuNames;
+// What `def.label` of a run-time install points at; a rename adds one.
+std::list<std::wstring> emuLabels;
+
+const EmuDef* TableEmu(const std::string& id) {
     for (const auto& e : kEmus)
         if (id == e.id) return &e;
     return nullptr;
+}
+
+EmuInstall* InstallOf(const std::string& id) {
+    for (auto& in : installs)
+        if (!in.gone && in.id == id) return &in;
+    return nullptr;
+}
+
+// The number after the last '.' of an install's id (0 when there is none).
+int InstallNumber(const std::string& id) {
+    const size_t dot = id.rfind('.');
+    return dot == std::string::npos ? 0 : atoi(id.c_str() + dot + 1);
+}
+
+void SetInstallName(EmuInstall& in, const std::wstring& name) {
+    emuNames[in.id] = name;
+    emuLabels.push_back(name);
+    in.def.label = emuLabels.back().c_str();
+}
+
+EmuInstall& NewInstall(const std::string& id, const EmuDef& base, bool custom, const std::wstring& name,
+                       const std::wstring& dir, const std::wstring& data) {
+    installs.emplace_back();
+    EmuInstall& in = installs.back();
+    in.id = id;
+    in.base = base.id;
+    in.custom = custom;
+    in.dir = dir;
+    in.data = data;
+    in.def = base;
+    in.def.id = in.id.c_str();
+    in.def.exes.clear(); // found by being pointed at, never by its file's name
+    if (custom && base.family == 'y' && !in.dir.empty()) in.def.dataDir = in.dir.c_str();
+    SetInstallName(in, name.empty() ? std::wstring(base.label) : name);
+    return in;
+}
+
+#if !defined(__ANDROID__)
+// What an install's id may be made of: it is a key of the configuration and,
+// in a test run, a folder's name.
+bool InstallIdOk(const std::string& id) {
+    if (id.empty() || id.size() > 40 || id.size() == 16) return false;
+    for (char c : id)
+        if (!(isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_')) return false;
+    return id.find('.') != std::string::npos;
+}
+#endif
+
+// The ids version 0.1.0 has in its own table. Its configuration file holds
+// only these under "emulators": anything else there (which it would take for
+// an emulator it cannot start) is kept under "emuInstalls", which it ignores.
+bool OldTableId(const std::string& id) {
+#if defined(__ANDROID__)
+    return TableEmu(id) != nullptr; // [android] nothing but the table's apps there, as always
+#else
+    for (const char* old : {"ryujinx", "ryubing", "kenjinx", "eden", "suyu", "citron", "sudachi", "yuzu"})
+        if (id == old) return true;
+    return false;
+#endif
+}
+
+} // namespace
+
+const EmuDef* FindEmu(const std::string& id) {
+    if (const EmuDef* e = TableEmu(id)) return e;
+    const EmuInstall* in = InstallOf(id);
+    return in ? &in->def : nullptr;
+}
+
+std::vector<const EmuDef*> EmuDefs() {
+    std::vector<const EmuDef*> out;
+    auto more = [&out](bool custom, const char* base) {
+        std::vector<const EmuInstall*> list;
+        for (const auto& in : installs)
+            if (!in.gone && in.custom == custom && (custom || in.base == base)) list.push_back(&in);
+        std::sort(list.begin(), list.end(),
+                  [](const EmuInstall* a, const EmuInstall* b) { return InstallNumber(a->id) < InstallNumber(b->id); });
+        for (const EmuInstall* in : list) out.push_back(&in->def);
+    };
+    for (const auto& e : kEmus) {
+        out.push_back(&e);
+        more(false, e.id);
+    }
+    more(true, "");
+    return out;
+}
+
+std::string EmuKind(const std::string& id) {
+    const EmuInstall* in = InstallOf(id);
+    return in ? in->base : id;
+}
+
+bool EmuIsCustom(const std::string& id) {
+    const EmuInstall* in = InstallOf(id);
+    return in && in->custom;
+}
+
+std::wstring EmuName(const std::string& id) {
+    auto it = emuNames.find(id);
+    if (it != emuNames.end()) {
+        lang::Ignore(it->second); // made for an install or typed by the user: not the menu's wording
+        return it->second;
+    }
+    const EmuDef* e = FindEmu(id);
+    return e ? std::wstring(e->label) : std::wstring();
+}
+
+std::vector<std::string> ConfiguredEmus() {
+    std::vector<std::string> ids;
+    for (const auto& kv : cfg.emulators) ids.push_back(kv.first);
+    std::stable_sort(ids.begin(), ids.end(), [](const std::string& a, const std::string& b) {
+        const bool ca = EmuIsCustom(a), cb = EmuIsCustom(b);
+        if (ca != cb) return cb;
+        const std::string ka = ca ? std::string() : EmuKind(a), kb = cb ? std::string() : EmuKind(b);
+        if (ka != kb) return ka < kb;
+        return InstallNumber(a) < InstallNumber(b);
+    });
+    return ids;
+}
+
+bool EmuKindConfigured(const std::string& kind) {
+    for (const auto& kv : cfg.emulators)
+        if (!EmuIsCustom(kv.first) && EmuKind(kv.first) == kind) return true;
+    return false;
 }
 
 std::wstring Widen(const std::string& s) {
@@ -359,21 +524,32 @@ std::vector<DirEntry> ListDir(const std::wstring& dir) {
 // Where an emulator keeps its keys, firmware, profiles and saves. A portable
 // install keeps them beside its executable ("portable" for Ryujinx, "user"
 // for the yuzu family) and never looks in %APPDATA%, so neither may we.
-std::wstring EmuDataDir(const EmuDef& e) {
-    auto it = cfg.emulators.find(e.id);
-    if (it != cfg.emulators.end()) {
-        std::wstring beside = Parent(it->second) + (e.family == 'r' ? L"\\portable" : L"\\user");
-        if (Exists(beside)) return beside;
-    }
+// The folder of the user's profile in which emulators of that family make
+// their own.
+std::wstring ProfileFolder(char family) {
     // NSWHOME_EMUDATA stands in for %APPDATA% so that test runs can write
     // profiles and keys without touching the real emulators' folders.
     std::wstring base = Env(L"NSWHOME_EMUDATA");
 #if defined(__linux__)
     // On Linux only Ryujinx lives in ~/.config; the yuzu family keeps its keys
     // and screenshots under ~/.local/share/<name>.
-    if (base.empty() && e.family != 'r') return Env(L"LOCALAPPDATA") + L"\\" + e.dataDir;
+    if (base.empty() && family != 'r') return Env(L"LOCALAPPDATA");
+#else
+    (void)family;
 #endif
-    return (base.empty() ? Env(L"APPDATA") : base) + L"\\" + e.dataDir;
+    return base.empty() ? Env(L"APPDATA") : base;
+}
+
+std::wstring EmuDataDir(const EmuDef& e) {
+    auto it = cfg.emulators.find(e.id);
+    if (it != cfg.emulators.end()) {
+        std::wstring beside = Parent(it->second) + (e.family == 'r' ? L"\\portable" : L"\\user");
+        if (Exists(beside)) return beside;
+    }
+    // A program added by hand whose data folder was pointed at.
+    if (const EmuInstall* in = InstallOf(e.id))
+        if (!in->data.empty() && Exists(in->data)) return in->data;
+    return ProfileFolder(e.family) + L"\\" + e.dataDir;
 }
 
 // The emulator keeps its data beside its program, shared with nothing else.
@@ -400,8 +576,8 @@ std::wstring EmuFiles(const EmuDef& e) {
 const EmuDef& MainEmu() {
     const EmuDef* e = FindEmu(cfg.defaultEmu);
     if (e && cfg.emulators.count(e->id)) return *e;
-    for (const auto& d : kEmus)
-        if (cfg.emulators.count(d.id)) return d;
+    for (const EmuDef* d : EmuDefs())
+        if (cfg.emulators.count(d->id)) return *d;
     return kEmus[0];
 }
 
@@ -410,8 +586,8 @@ const EmuDef& MainEmu() {
 const EmuDef& RyuEmu() {
     const EmuDef& m = MainEmu();
     if (m.family == 'r') return m;
-    for (const auto& d : kEmus)
-        if (d.family == 'r' && cfg.emulators.count(d.id)) return d;
+    for (const EmuDef* d : EmuDefs())
+        if (d->family == 'r' && cfg.emulators.count(d->id)) return *d;
     return kEmus[0];
 }
 
@@ -539,7 +715,7 @@ void FindExes(const std::wstring& root, int depth, std::vector<std::wstring>& ou
         if (e.name[0] == L'.' || e.name == L"node_modules") continue;
         int d = depth - 1;
         const std::wstring low = Lower(e.name);
-        for (const wchar_t* hint : {L"ryu", L"kenji", L"eden", L"suyu", L"citron", L"sudachi", L"yuzu", L"torzu", L"emul"})
+        for (const wchar_t* hint : {L"ryu", L"kenji", L"eden", L"suyu", L"citron", L"sudachi", L"yuzu", L"torzu", L"lichii", L"emul"})
             if (low.find(hint) != std::wstring::npos) d = (std::max)(d, 2);
         if (d >= 0) FindExes(root + L"\\" + e.name, d, out);
     }
@@ -575,15 +751,19 @@ void DetectEmulators() {
         std::vector<std::wstring> found;
         FindExes(r.first, r.second, found);
         for (const auto& exe : found) {
+            // One of each kind, the first found, and never beside one that
+            // is configured (under whatever id): copies of old versions left
+            // unpacked here and there would fill the list. Further installs
+            // of a kind are added by hand.
             const std::string id = IdentifyExe(exe).id;
-            if (!id.empty() && !cfg.emulators.count(id)) cfg.emulators[id] = exe;
+            if (!id.empty() && !EmuKindConfigured(id)) cfg.emulators[id] = exe;
         }
     }
     // Prefer the first known emulator in table order, not alphabetical order.
     if (cfg.defaultEmu.empty())
-        for (const auto& emu : kEmus)
-            if (cfg.emulators.count(emu.id)) {
-                cfg.defaultEmu = emu.id;
+        for (const EmuDef* emu : EmuDefs())
+            if (cfg.emulators.count(emu->id)) {
+                cfg.defaultEmu = emu->id;
                 break;
             }
 }
@@ -801,7 +981,8 @@ std::vector<EmuProfile> ReadProfiles(const EmuDef& e, const std::wstring& base, 
 void LinkFirstUser(const EmuDef& e) {
     if (cfg.users.empty() || cfg.users[0].emu.count(e.id)) return;
     // Two emulators on one data folder share the list: who is who is the same.
-    for (const auto& o : kEmus) {
+    for (const EmuDef* other : EmuDefs()) {
+        const EmuDef& o = *other;
         if (!strcmp(o.id, e.id) || !cfg.emulators.count(o.id) || _wcsicmp(ProfilesPath(o).c_str(), ProfilesPath(e).c_str()))
             continue;
         bool any = false;
@@ -1007,8 +1188,8 @@ bool SyncEmu(const EmuDef& e, const User* removed = nullptr, bool onlyIfNeeded =
 bool SyncProfiles(const User* removed = nullptr) {
     bool ok = true;
     std::set<std::wstring> done;
-    for (const auto& e : kEmus)
-        if (cfg.emulators.count(e.id) && done.insert(Lower(ProfilesPath(e))).second) ok = SyncEmu(e, removed) && ok;
+    for (const EmuDef* e : EmuDefs())
+        if (cfg.emulators.count(e->id) && done.insert(Lower(ProfilesPath(*e))).second) ok = SyncEmu(*e, removed) && ok;
     // With no emulator yet, the usual place still gets them (as it always did).
     if (cfg.emulators.empty()) ok = SyncEmu(kEmus[0], removed);
     return ok;
@@ -1284,7 +1465,8 @@ std::string RemoveUser(int idx) {
 std::vector<FreeProfile> FreeProfiles() {
     std::vector<FreeProfile> out;
     std::set<std::wstring> done;
-    for (const auto& e : kEmus) {
+    for (const EmuDef* def : EmuDefs()) {
+        const EmuDef& e = *def;
         if (!cfg.emulators.count(e.id) || !done.insert(Lower(ProfilesPath(e))).second) continue;
         for (const EmuProfile& p : ReadProfiles(e, EmuFiles(e))) {
             // An id some user has, or stands for in any emulator, is that
@@ -1299,10 +1481,10 @@ std::vector<FreeProfile> FreeProfiles() {
             bool listed = false;
             for (FreeProfile& f : out)
                 if (f.id == p.id) {
-                    f.emus += std::wstring(L", ") + e.label;
+                    f.emus += std::wstring(L", ") + EmuName(e.id);
                     listed = true;
                 }
-            if (!listed) out.push_back({p.id, p.name, e.label});
+            if (!listed) out.push_back({p.id, p.name, EmuName(e.id)});
         }
     }
     return out;
@@ -1315,7 +1497,8 @@ std::string AdoptProfile(const std::string& profileId) {
     std::string picture;
     for (const User& o : cfg.users)
         if (o.id == profileId) return "IO";
-    for (const auto& e : kEmus) {
+    for (const EmuDef* def : EmuDefs()) {
+        const EmuDef& e = *def;
         if (!cfg.emulators.count(e.id)) continue;
         for (const EmuProfile& p : ReadProfiles(e, EmuFiles(e), nullptr, true)) {
             if (p.id != profileId) continue;
@@ -1347,7 +1530,7 @@ std::wstring AdoptedProfileName(int idx, const std::string& emuId) {
 // own (the place given for an install that has no emulator).
 std::wstring KeysDir() {
     std::vector<const EmuDef*> order = {&MainEmu()};
-    for (const auto& e : kEmus) order.push_back(&e);
+    for (const EmuDef* e : EmuDefs()) order.push_back(e);
     for (const EmuDef* e : order) {
         std::wstring d = EmuDataDir(*e) + L"\\" + e->keysSub;
         if (Exists(d + L"\\prod.keys")) return d;
@@ -1357,8 +1540,8 @@ std::wstring KeysDir() {
 
 std::wstring FirmwareDir() {
     std::vector<const EmuDef*> order = {&MainEmu()};
-    for (const auto& e : kEmus)
-        if (cfg.emulators.count(e.id)) order.push_back(&e);
+    for (const EmuDef* e : EmuDefs())
+        if (cfg.emulators.count(e->id)) order.push_back(e);
     order.push_back(&kEmus[0]);
     for (const EmuDef* e : order) {
         // The emulator creates the folder at its first start; it is firmware once it has contents.
@@ -1472,18 +1655,25 @@ EmuStatus EmuInfo(const std::string& id) {
     const EmuDef* e = FindEmu(id);
     auto it = cfg.emulators.find(id);
     if (!e || it == cfg.emulators.end()) return st;
-    st.found = IdentifyExe(it->second).id == id && Exists(it->second);
+    // (A program added by hand is whatever the user said it is: there is
+    // nothing to tell it by but its being there.)
+    st.found = (EmuIsCustom(id) || IdentifyExe(it->second).id == EmuKind(id)) && Exists(it->second);
     st.version = IdentifyExe(it->second).version;
     st.ownFolder = OwnFolder(*e);
     st.dataDir = EmuDataDir(*e);
+    if (const EmuInstall* in = InstallOf(id)) st.chosenFolder = !st.ownFolder && !in->data.empty() && st.dataDir == in->data;
     st.keys = Exists(st.dataDir + L"\\" + e->keysSub + L"\\prod.keys");
     st.firmware = !ListDir(FirmwareIn(st.dataDir, *e)).empty();
-    for (const auto& o : kEmus)
+    const std::vector<const EmuDef*> all = EmuDefs();
+    for (const EmuDef* other : all) {
+        const EmuDef& o = *other;
         if (st.sharedWith.empty() && strcmp(o.id, e->id) && cfg.emulators.count(o.id) &&
             !_wcsicmp(EmuDataDir(o).c_str(), st.dataDir.c_str()))
             st.sharedWith = o.id;
+    }
     // Somebody else has what this one lacks.
-    for (const auto& o : kEmus) {
+    for (const EmuDef* other : all) {
+        const EmuDef& o = *other;
         if (!strcmp(o.id, e->id) || !cfg.emulators.count(o.id)) continue;
         const std::wstring dir = EmuDataDir(o);
         if (!st.keys && st.keysFrom.empty() && Exists(dir + L"\\" + o.keysSub + L"\\prod.keys")) st.keysFrom = o.id;
@@ -1493,15 +1683,171 @@ EmuStatus EmuInfo(const std::string& id) {
     return st;
 }
 
-std::string AddEmulator(const std::wstring& exe) {
-    const std::string id = IdentifyExe(exe).id;
-    if (id.empty()) return {};
+namespace {
+
+// The same file, however the two paths are written.
+bool SamePath(const std::wstring& a, const std::wstring& b) {
+    auto plain = [](std::wstring s) {
+        for (wchar_t& c : s)
+            if (c == L'/') c = L'\\';
+        return Lower(s);
+    };
+    return plain(a) == plain(b);
+}
+
+// Whether anything in the configuration still names that id: a new install
+// must not inherit what was said about another.
+bool InstallIdUsed(const std::string& id) {
+    if (FindEmu(id) || cfg.emulators.count(id) || cfg.defaultEmu == id) return true;
+    for (const auto& pg : cfg.perGame)
+        if (pg.second == id) return true;
+    for (const User& u : cfg.users)
+        if (u.emu.count(id)) return true;
+    return false;
+}
+
+std::string FreeInstallId(const std::string& stem, int from) {
+    for (int n = from;; n++) {
+        const std::string id = stem + "." + std::to_string(n);
+        if (id.size() != 16 && !InstallIdUsed(id)) return id;
+    }
+}
+
+bool EmuNameTaken(const std::wstring& name) {
+    for (const auto& kv : cfg.emulators)
+        if (!_wcsicmp(EmuName(kv.first).c_str(), name.c_str())) return true;
+    return false;
+}
+
+// The id the program at `exe`, an emulator of that kind, is configured under
+// from now on: the one it already has; the kind's own when that is free or its
+// program is gone (the emulator was moved: this is how it is pointed at
+// again); otherwise a new install beside the one there is.
+std::string PlaceInstall(const std::string& kind, const std::wstring& exe) {
+    const std::string same = EmulatorWithExe(exe);
+    if (!same.empty()) return same;
+    const EmuDef* def = TableEmu(kind);
+    auto it = cfg.emulators.find(kind);
+    if (!def || it == cfg.emulators.end() || !Exists(it->second)) {
+        cfg.emulators[kind] = exe;
+        return kind;
+    }
+    // Its name until the user gives it one: what its folder says it is, else a number.
+    std::wstring name = std::wstring(def->label) + L" (nightly)";
+    if (Lower(exe).find(L"nightly") == std::wstring::npos || EmuNameTaken(name))
+        for (int n = 2;; n++) {
+            name = std::wstring(def->label) + L" (" + std::to_wstring(n) + L")";
+            if (!EmuNameTaken(name)) break;
+        }
+    const std::string id = FreeInstallId(kind, 2);
+    NewInstall(id, *def, false, name, {}, {});
     cfg.emulators[id] = exe;
+    return id;
+}
+
+// What every newly configured emulator gets.
+void InstallAdded(const std::string& id) {
     if (cfg.defaultEmu.empty() || !cfg.emulators.count(cfg.defaultEmu)) cfg.defaultEmu = id;
     LinkFirstUser(*FindEmu(id)); // the profile it was used with stays the player's
     SaveConfig();
     SyncEmu(*FindEmu(id), nullptr, true); // and it gets the other users at once
+}
+
+std::wstring FileStem(const std::wstring& path) {
+    std::wstring name = path.substr(path.find_last_of(L"\\/") + 1);
+    const size_t dot = name.rfind(L'.');
+    if (dot != std::wstring::npos && dot > 0) name.resize(dot);
+    return name;
+}
+
+bool IsFile(const std::wstring& path) {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+} // namespace
+
+std::string EmulatorWithExe(const std::wstring& exe) {
+    for (const auto& kv : cfg.emulators)
+        if (SamePath(kv.second, exe)) return kv.first;
+    return {};
+}
+
+std::string AddEmulator(const std::wstring& exe) {
+    const std::string kind = IdentifyExe(exe).id;
+    if (kind.empty()) return {};
+    const std::string id = PlaceInstall(kind, exe);
+    InstallAdded(id);
     return id;
+}
+
+bool EmuDataFolderOk(const std::wstring& dir, char family) {
+    if (dir.empty()) return false;
+    for (const wchar_t* sub : {family == 'r' ? L"system" : L"config", family == 'r' ? L"bis" : L"nand",
+                               family == 'r' ? L"Config.json" : L"keys"})
+        if (Exists(dir + L"\\" + sub)) return true;
+    return false;
+}
+
+bool CustomDataGuess(const std::wstring& exe, char family, std::wstring& dir) {
+    dir = Parent(exe) + (family == 'r' ? L"\\portable" : L"\\user");
+    if (Exists(dir)) return true;
+    // Ryujinx and every fork of it use the one folder; a member of the yuzu
+    // family makes one named after itself, which is there once it has run.
+    dir = ProfileFolder(family) + L"\\" + (family == 'r' ? std::wstring(L"Ryujinx") : Lower(FileStem(exe)));
+    return family == 'r' || Exists(dir);
+}
+
+std::string AddCustomEmulator(const std::wstring& exe, char family, const std::wstring& name, const std::wstring& dataDir,
+                              std::string& id) {
+    const EmuDef* base = TableEmu(family == 'r' ? "ryujinx" : "yuzu");
+    if (!base || !IsFile(exe)) return "PC_MISSING";
+    if (!EmulatorWithExe(exe).empty()) return "EMU_EXISTS";
+    if (!dataDir.empty() && !EmuDataFolderOk(dataDir, base->family)) return "NOT_DATA";
+    id = FreeInstallId("custom", 1);
+    const std::wstring stem = FileStem(exe);
+    NewInstall(id, *base, true, name.empty() ? stem : name, base->family == 'y' ? Lower(stem) : std::wstring(), dataDir);
+    cfg.emulators[id] = exe;
+    InstallAdded(id);
+    return {};
+}
+
+std::string SetEmulatorData(const std::string& id, const std::wstring& dataDir) {
+    EmuInstall* in = InstallOf(id);
+    if (!in || !in->custom) return "IO";
+    if (!dataDir.empty() && !EmuDataFolderOk(dataDir, in->def.family)) return "NOT_DATA";
+    in->data = dataDir;
+    // Who the first user is there was decided on the folder it had: once more for this one.
+    for (User& u : cfg.users) u.emu.erase(id);
+    InstallAdded(id);
+    return {};
+}
+
+void RenameEmulator(const std::string& id, const std::wstring& name) {
+    if (name.empty() || !FindEmu(id)) return;
+    if (EmuInstall* in = InstallOf(id)) SetInstallName(*in, name);
+    else if (name == TableEmu(id)->label) emuNames.erase(id);
+    else emuNames[id] = name;
+    SaveConfig();
+}
+
+void RemoveEmulator(const std::string& id) {
+    cfg.emulators.erase(id);
+    if (cfg.defaultEmu == id) {
+        // The next one in the order the lists show them.
+        cfg.defaultEmu.clear();
+        for (const EmuDef* e : EmuDefs())
+            if (cfg.defaultEmu.empty() && cfg.emulators.count(e->id)) cfg.defaultEmu = e->id;
+    }
+    for (auto it = cfg.perGame.begin(); it != cfg.perGame.end();)
+        it = it->second == id ? cfg.perGame.erase(it) : std::next(it);
+    emuNames.erase(id);
+    if (EmuInstall* in = InstallOf(id)) {
+        // Its id may be given to another program later: nothing said about this one stays.
+        in->gone = true;
+        for (User& u : cfg.users) u.emu.erase(id);
+    }
+    SaveConfig();
 }
 
 std::string GiveKeys(const std::string& toId) {
@@ -1564,8 +1910,8 @@ void FindEmulators() {
     const std::map<std::string, std::wstring> had = cfg.emulators;
     DetectEmulators();
     // The first user is who each newly found emulator was being used as.
-    for (const auto& e : kEmus)
-        if (cfg.emulators.count(e.id) && !had.count(e.id)) LinkFirstUser(e);
+    for (const EmuDef* e : EmuDefs())
+        if (cfg.emulators.count(e->id) && !had.count(e->id)) LinkFirstUser(*e);
 }
 
 std::string FindEmulatorIn(const std::wstring& where, std::wstring& exe) {
@@ -1605,8 +1951,8 @@ std::string FindEmulatorIn(const std::wstring& where, std::wstring& exe) {
     return {};
 }
 
-void AdoptEmulator(const std::string& id, const std::wstring& exe) {
-    cfg.emulators[id] = exe;
+std::string AdoptEmulator(const std::string& kind, const std::wstring& exe) {
+    const std::string id = PlaceInstall(kind, exe);
     cfg.defaultEmu = id;
     if (cfg.gameDirs.empty()) SeedGameDirs();
     // The first user is the profile it was being used with, which has the
@@ -1615,6 +1961,7 @@ void AdoptEmulator(const std::string& id, const std::wstring& exe) {
     CurUser();
     SaveConfig();
     SyncEmu(*FindEmu(id), nullptr, true); // and it gets the users it did not have
+    return id;
 }
 
 std::string InstallKeys(const std::wstring& file, const std::string& emuId) {
@@ -1664,7 +2011,7 @@ static padcfg::Result PadOrderApply(const EmuDef& e, bool checkOnly) {
 
 bool PadsUnknown(std::vector<int>& players, std::wstring& emulator) {
     const EmuDef& e = MainEmu();
-    emulator = e.label;
+    emulator = EmuName(e.id);
     const padcfg::Result r = PadOrderApply(e, true);
     players = r.missing;
     return r.ok;
@@ -1694,7 +2041,7 @@ static bool PadWishesApply(const EmuDef& e) {
 }
 
 std::wstring PadEmuName() {
-    return MainEmu().label;
+    return EmuName(MainEmu().id);
 }
 
 void PadWishesApplyMain() {
@@ -1747,8 +2094,16 @@ void PrepareEmulator(const std::string& emuId, int screenX, int screenY) {
         // stop, restart or exit emulation or open a file dialog, are emptied
         // (the keyboard's are kept from it while a game runs, see main.cpp).
         wanted.push_back({"UI.Screenshots\\enable_screenshot_save_as", "false"});
-        for (const char* name : {"Continue\\Pause%20Emulation", "Fullscreen", "Load\\Remove%20Amiibo", "Restart%20Emulation", "Stop%20Emulation",
-                                 "Exit%20Eden", "Exit%20eden", "Exit%20suyu", "Exit%20citron", "Exit%20sudachi", "Exit%20yuzu"})
+        std::vector<std::string> shortcuts = {"Continue\\Pause%20Emulation", "Fullscreen", "Load\\Remove%20Amiibo", "Restart%20Emulation",
+                                              "Stop%20Emulation", "Exit%20Eden", "Exit%20eden", "Exit%20suyu", "Exit%20citron",
+                                              "Exit%20sudachi", "Exit%20yuzu", "Exit%20Lichii", "Exit%20lichii"};
+        // A fork added by hand calls that one after itself: under the name of
+        // its folder and under its program's (only what its file holds is changed).
+        if (const EmuInstall* in = InstallOf(emuId))
+            if (in->custom)
+                for (const std::wstring& own : {in->dir, FileStem(cfg.emulators[emuId])})
+                    if (!own.empty() && own.find_first_of(L" %\\/") == std::wstring::npos) shortcuts.push_back("Exit%20" + Narrow(own));
+        for (const std::string& name : shortcuts)
             wanted.push_back({std::string("UI.Shortcuts\\Main%20Window\\") + name + "\\Controller_KeySeq", ""});
         std::vector<std::pair<std::string, std::string>> changes;
         for (const auto& w : wanted) {
@@ -1862,8 +2217,10 @@ std::wstring EmuConfigPath() {
 }
 
 std::string EmuConfigKind() {
+    // (Another install of an emulator has that emulator's settings; a fork
+    // added by hand, what the whole family is known to share.)
     const EmuDef& e = MainEmu();
-    return e.family == 'r' ? std::string() : std::string(e.id);
+    return e.family == 'r' ? std::string() : EmuKind(e.id);
 }
 
 std::wstring SaveDataDir() {
@@ -1930,6 +2287,25 @@ void LoadConfig() {
         for (const auto& d : a->arr) cfg.gameDirs.push_back(Widen(d.str));
     if (const Json* o = j.get("emulators"))
         for (const auto& kv : o->obj) cfg.emulators[kv.first] = Widen(kv.second.str);
+#if !defined(__ANDROID__)
+    // What version 0.1.0 has no place for (see SaveConfig): further installs
+    // of an emulator, programs added by hand, the names given to either, and
+    // emulators its table lacks. An entry that makes no sense is left out.
+    if (const Json* a = j.get("emuInstalls"))
+        for (const Json& in : a->arr) {
+            const std::string id = in.s("id");
+            const std::wstring name = Widen(in.s("name")), exe = Widen(in.s("exe"));
+            if (const EmuDef* known = TableEmu(id)) {
+                if (!exe.empty() && !cfg.emulators.count(id)) cfg.emulators[id] = exe;
+                if (!name.empty() && name != known->label) emuNames[id] = name;
+                continue;
+            }
+            const EmuDef* base = TableEmu(in.s("base"));
+            if (!base || exe.empty() || !InstallIdOk(id) || InstallOf(id)) continue;
+            NewInstall(id, *base, in.boolean("custom", false), name, Widen(in.s("dir")), Widen(in.s("data")));
+            cfg.emulators[id] = exe;
+        }
+#endif
     if (const Json* o = j.get("perGame"))
         for (const auto& kv : o->obj) cfg.perGame[kv.first] = kv.second.str;
     if (const Json* o = j.get("console"))
@@ -1950,8 +2326,8 @@ void LoadConfig() {
         // is the one every Ryujinx starts with.
         cfg.users.push_back({"00000000000000010000000000000000", L"", {}, {}});
         DeleteFileW(AvatarPath(cfg.users[0].id).c_str()); // (drawn again below)
-        for (const auto& e : kEmus)
-            if (cfg.emulators.count(e.id)) LinkFirstUser(e);
+        for (const EmuDef* e : EmuDefs())
+            if (cfg.emulators.count(e->id)) LinkFirstUser(*e);
     }
     // Every user has a friend code; those made before there were any get theirs now.
     bool coded = false;
@@ -2028,13 +2404,34 @@ void SaveConfig() {
     o += "],\n";
     o += "  \"gameDirs\": [";
     for (size_t i = 0; i < cfg.gameDirs.size(); i++) o += (i ? ", " : "") + Quote(cfg.gameDirs[i]);
+    // "emulators" is what version 0.1.0 reads, and it must find nothing there
+    // but emulators of its own table: with any other id in it, it shows an
+    // emulator without a name and, when that id is the default or sorts first,
+    // cannot start a game. So every other install goes into "emuInstalls"
+    // (which that version ignores, and drops when it saves), together with the
+    // names given by hand. The default and a game's own emulator may name such
+    // an install: 0.1.0 then falls back to one it knows. The key is only
+    // written when there is something in it.
     o += "],\n  \"emulators\": {";
     bool first = true;
+    std::string more;
     for (const auto& kv : cfg.emulators) {
-        o += (first ? "" : ", ") + Quote(kv.first) + ": " + Quote(kv.second);
-        first = false;
+        const EmuInstall* in = InstallOf(kv.first);
+        auto named = emuNames.find(kv.first);
+        if (OldTableId(kv.first)) {
+            o += (first ? "" : ", ") + Quote(kv.first) + ": " + Quote(kv.second);
+            first = false;
+            if (named == emuNames.end()) continue;
+        }
+        more += std::string(more.empty() ? "\n    " : ",\n    ") + "{\"id\": " + Quote(kv.first);
+        if (in) more += ", \"base\": " + Quote(in->base) + (in->custom ? ", \"custom\": true" : "");
+        if (named != emuNames.end()) more += ", \"name\": " + Quote(named->second);
+        if (!OldTableId(kv.first)) more += ", \"exe\": " + Quote(kv.second);
+        if (in && in->custom) more += ", \"dir\": " + Quote(in->dir) + ", \"data\": " + Quote(in->data);
+        more += "}";
     }
-    o += "},\n  \"perGame\": {";
+    if (!more.empty()) o += "},\n  \"emuInstalls\": [" + more + "\n  ";
+    o += more.empty() ? "},\n  \"perGame\": {" : "],\n  \"perGame\": {";
     first = true;
     for (const auto& kv : cfg.perGame) {
         o += (first ? "" : ", ") + Quote(kv.first) + ": " + Quote(kv.second);
@@ -2370,7 +2767,7 @@ std::vector<std::wstring> ListScreenshots() {
         dirs.push_back(std::wstring(pics) + L"\\Ryujinx");
         CoTaskMemFree(pics);
     }
-    for (const auto& e : kEmus) dirs.push_back(EmuDataDir(e) + L"\\screenshots");
+    for (const EmuDef* e : EmuDefs()) dirs.push_back(EmuDataDir(*e) + L"\\screenshots");
 
     std::vector<std::pair<uint64_t, std::wstring>> found;
     for (const auto& d : dirs)

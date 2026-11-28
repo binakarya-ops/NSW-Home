@@ -675,15 +675,15 @@ void DetectNativeEmulators() {
         if (configured) continue;
         std::string id = IdentifyEmulator(port::Wide(hit));
         if (id.empty()) id = emu.id;
-        if (cfg.emulators.count(id)) continue;
+        if (EmuKindConfigured(id)) continue; // one of each kind is found; further installs are added by hand
         cfg.emulators[id] = port::Wide(hit);
         changed = true;
         Log("found %s at %s", id.c_str(), hit.c_str());
     }
     if (cfg.defaultEmu.empty())
-        for (const auto& emu : kEmus)
-            if (cfg.emulators.count(emu.id)) {
-                cfg.defaultEmu = emu.id;
+        for (const EmuDef* emu : EmuDefs())
+            if (cfg.emulators.count(emu->id)) {
+                cfg.defaultEmu = emu->id;
                 changed = true;
                 break;
             }
