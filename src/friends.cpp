@@ -15,6 +15,13 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 
 namespace friends {
 
@@ -535,6 +542,9 @@ struct Mate {
     std::string identity, dh;     // theirs
     std::string key, place;       // their status key and place, from their note
     int64_t gen = -1;
+    // The picture shown for them: the hash of one whose bytes are held
+    // (Shared::pics), or empty for the disc. `f.pic` is this, in hex.
+    std::string shown;
     // Not kept on disk:
     std::string shared;           // X25519 secret of the two
     double readAt = 0, noteReadAt = 0, noteWriteAt = 0, lastOkAt = -1e9;
@@ -554,6 +564,20 @@ struct Mate {
     int msgRetries = 0;
     bool expect = false;
     double expectAt = 0;
+    // The fetching of the picture their status names (not kept on disk): which
+    // one and how long it is, the pieces read so far (an empty one is still to
+    // be read), when the next read is due and how long the wait after a miss
+    // has become. `getBegun`: a piece of this one has been asked for;
+    // `getBeganAt`: when the first piece of the last picture fetched from them
+    // was (another one is not begun for a while after that).
+    std::string getHash;
+    uint32_t getSize = 0;
+    std::vector<std::string> getParts;
+    double getAt = 0, getDelay = 0, getBeganAt = -1e18;
+    bool getBegun = false;
+    // A picture of theirs that arrived whole and was not what its hash or a
+    // picture has to be: not fetched again.
+    std::string picBad;
 };
 
 struct Asking {
@@ -715,6 +739,11 @@ struct Shared {
     bool inited = false, offline = false, memory = false, threadStarted = false;
     std::string dir;
     std::map<std::string, Owner> owners;
+    // Friends' pictures, by hash: every one some friend is shown with, and no
+    // other. Each has passed PictureCheck and has the hash it is filed under
+    // (offline test runs put in what they like: TestSetPicture). The same
+    // bytes are in <data>/friendpics, which only the module's thread touches.
+    std::map<std::string, std::string> pics;
 
     Look look = Look::Idle;
     bool lookTaken = false;
@@ -923,6 +952,28 @@ bool MoveOver(const std::string& from, const std::string& to) {
     return _wrename(Wide(from).c_str(), Wide(to).c_str()) == 0;
 }
 const char kSlash = '\\';
+void MakeDir(const std::string& path) {
+    _wmkdir(Wide(path).c_str());
+}
+void RemoveFile(const std::string& path) {
+    _wremove(Wide(path).c_str());
+}
+// The names of the files in a folder, `most` at most; those not in plain ASCII are left out.
+void ListDir(const std::string& dir, size_t most, std::vector<std::string>& names) {
+    _wfinddata64_t fd;
+    const intptr_t h = _wfindfirst64(Wide(dir + "\\*").c_str(), &fd);
+    if (h == -1) return;
+    do {
+        std::string name;
+        bool plain = !(fd.attrib & _A_SUBDIR);
+        for (const wchar_t* p = fd.name; *p && plain; p++) {
+            plain = *p < 128;
+            name += static_cast<char>(*p);
+        }
+        if (plain && names.size() < most) names.push_back(name);
+    } while (names.size() < most && _wfindnext64(h, &fd) == 0);
+    _findclose(h);
+}
 #else
 FILE* OpenFile(const std::string& path, bool write) {
     return fopen(path.c_str(), write ? "wb" : "rb");
@@ -931,10 +982,138 @@ bool MoveOver(const std::string& from, const std::string& to) {
     return rename(from.c_str(), to.c_str()) == 0;
 }
 const char kSlash = '/';
+void MakeDir(const std::string& path) {
+    mkdir(path.c_str(), 0700);
+}
+void RemoveFile(const std::string& path) {
+    remove(path.c_str());
+}
+void ListDir(const std::string& dir, size_t most, std::vector<std::string>& names) {
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    while (names.size() < most)
+        if (const dirent* e = readdir(d)) names.push_back(e->d_name);
+        else break;
+    closedir(d);
+}
 #endif
 
 std::string StorePath(const Shared& s) {
     return s.dir + kSlash + "friends.dat";
+}
+
+// ---- friends' pictures on disk ----------------------------------------------
+//
+// One file per picture held, <data>/friendpics/<its hash in hex>.jpg, so that
+// friends are shown with their pictures from the start, before anything is
+// read from the network. Only the module's thread reads, writes or removes
+// them; the pages get the bytes from memory (PictureOf).
+
+// How many names of that folder are looked at (it holds one file per friend with a picture).
+constexpr size_t kPicFilesMost = 4096;
+
+std::string PicDir(const Shared& s) {
+    return s.dir + kSlash + "friendpics";
+}
+std::string PicFile(const Shared& s, const std::string& hash) {
+    return PicDir(s) + kSlash + frc::Hex(hash) + ".jpg";
+}
+
+// Reads the pictures kept in the folder. A file with one of the module's
+// names that is not a picture with the hash its name gives (cut short, written
+// over, too long, left half-written) is removed; other files are left alone.
+void LoadPictures(const Shared& s, std::map<std::string, std::string>& out) {
+    if (s.dir.empty()) return;
+    std::vector<std::string> names;
+    ListDir(PicDir(s), kPicFilesMost, names);
+    for (const std::string& name : names) {
+        const size_t hex = 2 * kPicHash;
+        const bool whole = name.size() == hex + 4, part = name.size() == hex + 8 && name.compare(hex + 4, 4, ".tmp") == 0;
+        if ((!whole && !part) || name.compare(hex, 4, ".jpg") != 0) continue;
+        bool ours = true;
+        for (size_t i = 0; i < hex; i++) ours = ours && ((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'f'));
+        if (!ours) continue;
+        const std::string path = PicDir(s) + kSlash + name, hash = frc::Unhex(name.substr(0, hex));
+        std::string bytes;
+        bool ok = false;
+        if (FILE* f = whole ? OpenFile(path, false) : nullptr) {
+            // (One byte more than the longest picture: a longer file is not read to its end.)
+            char buf[kPicMaxBytes + 1];
+            const size_t n = fread(buf, 1, sizeof buf, f);
+            fclose(f);
+            bytes.assign(buf, n);
+            ok = n <= kPicMaxBytes && frc::SameBytes(PictureHash(bytes), hash) && PictureCheck(bytes);
+        }
+        if (ok) out[hash] = bytes;
+        else RemoveFile(path);
+    }
+}
+
+// Written whole beside its place, then moved there.
+void StorePicture(const Shared& s, const std::string& hash, const std::string& bytes) {
+    if (s.dir.empty()) return;
+    MakeDir(PicDir(s));
+    const std::string path = PicFile(s, hash), tmp = path + ".tmp";
+    FILE* f = OpenFile(tmp, true);
+    if (!f) return;
+    bool ok = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    ok = fclose(f) == 0 && ok;
+    if (!ok || !MoveOver(tmp, path)) RemoveFile(tmp);
+}
+
+// Brings what each friend is shown with in line with what their status names
+// and with the pictures held. Called with the lock, by the module's thread
+// only, once the folder has been read.
+//   - The status names no picture: the disc, at once.
+//   - It names one that is held: that one.
+//   - It names another: the one shown before stays until the new one has
+//     arrived whole; its fetching is begun here (the pieces are read in
+//     section 6 of Run), for a user who shares.
+//   - It names one that arrived and was refused: the disc.
+// Every picture no friend is shown with any more is dropped from memory and
+// named in `gone` (the caller removes its file): a removed friend's, one that
+// was replaced, one that was taken back. True when something the pages show,
+// or friends.dat keeps, has changed.
+bool SettlePictures(Shared& s, std::vector<std::string>& gone) {
+    bool changed = false;
+    std::set<std::string> used;
+    for (auto& kv : s.owners) {
+        for (Mate& m : kv.second.mates) {
+            const Status& st = m.f.st;
+            // (Only ever a hash of the right length for a picture a reader accepts: at most kPicMaxChunks pieces.)
+            const bool names = m.f.known && st.pic.size() == kPicHash && st.picSize >= 1 && st.picSize <= kPicMaxBytes;
+            std::string shown = m.shown;
+            if (!shown.empty() && !s.pics.count(shown)) shown.clear();
+            bool fetch = false;
+            if (!names || st.pic == m.picBad) shown.clear();
+            else if (s.pics.count(st.pic)) shown = st.pic;
+            else fetch = kv.second.sharing;
+            if (!fetch) {
+                m.getHash.clear();
+                m.getParts.clear();
+            } else if (m.getHash != st.pic || m.getSize != st.picSize) {
+                m.getHash = st.pic;
+                m.getSize = st.picSize;
+                m.getParts.assign(static_cast<size_t>(PicChunks(st.picSize)), std::string());
+                m.getAt = m.getDelay = 0;
+                m.getBegun = false;
+            }
+            const std::string hex = shown.empty() ? std::string() : frc::Hex(shown);
+            if (shown != m.shown || hex != m.f.pic) changed = true;
+            m.shown = shown;
+            m.f.pic = hex;
+            if (!shown.empty()) used.insert(shown);
+        }
+    }
+    for (auto it = s.pics.begin(); it != s.pics.end();) {
+        if (used.count(it->first)) {
+            ++it;
+            continue;
+        }
+        gone.push_back(it->first);
+        it = s.pics.erase(it);
+    }
+    return changed;
 }
 
 ben::Val CardVal(const Card& c) {
@@ -982,6 +1161,8 @@ void Save(Shared& s) {
             ben::Val e = CardVal(c);
             e.Set("k", m.key).Set("p", m.place).Set("g", m.gen).Set("s", m.f.seen).Set("a", m.f.since);
             if (m.f.known) e.Set("b", EncodeBody(m.f.st, 4096));
+            // (A key a version of before does not know and passes over.)
+            if (!m.shown.empty()) e.Set("ph", m.shown);
             if (m.noteDirty) e.Set("w", 1);
             f.list.push_back(std::move(e));
         }
@@ -1089,6 +1270,8 @@ void Load(Shared& s) {
                     m.f.st.state = SignedOff;
                 }
                 m.noteDirty = e.Int_("w") != 0;
+                // (Shown only once the module's thread has found its bytes in the folder.)
+                if (e.Str_("ph").size() == kPicHash) m.shown = e.Str_("ph");
                 m.shared = SharedSecret(o.dhSecret, m.dh);
                 if (!m.shared.empty()) o.mates.push_back(std::move(m));
             }
@@ -1222,9 +1405,29 @@ void Run(std::shared_ptr<Shared> sp) {
                    InboxSalt(day, slot), value, seq, 20);
     };
 
-    int sincePic = 0; // operations since a piece of a picture was last written (see 6 below)
+    // The friends' pictures kept from before, read here and not by the menu's thread.
+    std::map<std::string, std::string> kept;
+    LoadPictures(s, kept);
+    int sincePic = 0; // operations since a piece of a picture was last written or read (see 6 below)
     std::unique_lock<std::mutex> lk(s.m);
+    for (auto& kv : kept) s.pics.emplace(kv.first, std::move(kv.second));
     for (;;) {
+        // ---- 0. Friends' pictures: what each is shown with follows their
+        // status and the pictures held (whatever happened since the last
+        // pass: a status read, a picture arrived, a friend removed); those
+        // nobody is shown with any more are removed, their files as well.
+        {
+            std::vector<std::string> gone;
+            if (SettlePictures(s, gone)) {
+                Save(s);
+                s.version++;
+            }
+            if (!gone.empty()) {
+                lk.unlock();
+                for (const std::string& h : gone) RemoveFile(PicFile(s, h));
+                lk.lock();
+            }
+        }
         net->SetRate(s.tune.queriesPerSecond);
         net->Count(s.traffic);
         const double now = frn::Now();
@@ -1575,6 +1778,8 @@ void Run(std::shared_ptr<Shared> sp) {
                     m.readAt = 0;
                     if (m.key.empty()) m.noteReadAt = 0;
                     else s.refreshing++;
+                    // (A picture being fetched: its next piece now, without the wait a miss left.)
+                    m.getAt = m.getDelay = 0;
                 }
                 for (Asking& a : kv.second.sent) a.pollAt = now;
                 for (auto& x : kv.second.inboxAt) x.second = -1e9;
@@ -1617,9 +1822,10 @@ void Run(std::shared_ptr<Shared> sp) {
             }
         }
 
-        // ---- 6. The own picture's pieces, one at a time: when nothing else
-        // is due, and otherwise after every third operation of another kind,
-        // so that neither holds the other up for long.
+        // ---- 6. Pictures, one piece at a time, the own ones written and
+        // friends' read: when nothing else is due, and otherwise after every
+        // third operation of another kind, so that neither holds the other
+        // up for long.
         struct {
             std::string owner;
             int index = -1;
@@ -1639,6 +1845,97 @@ void Run(std::shared_ptr<Shared> sp) {
                 if (o.upAt[i] <= now && o.upAt[i] < piece.due) piece.owner = kv.first, piece.index = i, piece.due = o.upAt[i];
                 pieceSoonest = (std::min)(pieceSoonest, o.upAt[i]);
             }
+        }
+        // A friend's picture: one fetch per friend, the most overdue first. One
+        // not yet begun waits until pictureChangeSeconds after that friend's
+        // last was begun: a friend whose status names another picture every
+        // time costs a handful of reads now and then, no more.
+        struct {
+            std::string owner, who;
+            double due = 1e18;
+        } fetch;
+        double fetchSoonest = 1e18;
+        for (auto& kv : s.owners) {
+            if (!kv.second.sharing) continue;
+            for (const Mate& m : kv.second.mates) {
+                if (m.getHash.empty() || m.key.empty()) continue;
+                const double due = m.getBegun ? m.getAt : (std::max)(m.getAt, m.getBeganAt + tune.pictureChangeSeconds);
+                fetchSoonest = (std::min)(fetchSoonest, due);
+                if (due <= now && due < fetch.due) fetch.owner = kv.first, fetch.who = m.identity, fetch.due = due;
+            }
+        }
+        if (!fetch.owner.empty() && (piece.index < 0 || fetch.due < piece.due) && (pick.kind == 0 || sincePic >= 3)) {
+            sincePic = 0;
+            Mate& m = *MateOf(s.owners[fetch.owner], fetch.who);
+            // The first piece not read yet. Its length follows from the
+            // picture's, which the status gave: 1 to kPicMaxBytes, so at
+            // most kPicMaxChunks pieces of kPicChunk bytes or less.
+            size_t i = 0;
+            while (i < m.getParts.size() && !m.getParts[i].empty()) i++;
+            const size_t n = m.getParts.size(), size = m.getSize;
+            if (i >= n || n != static_cast<size_t>(PicChunks(size)) || n > static_cast<size_t>(kPicMaxChunks)) {
+                m.getHash.clear(); // (never so: begun again from the status)
+                m.getParts.clear();
+                continue;
+            }
+            const size_t length = (std::min)(kPicChunk, size - kPicChunk * i);
+            if (!m.getBegun) m.getBegun = true, m.getBeganAt = now;
+            const std::string owner = fetch.owner, identity = m.identity, code = m.f.code, place = m.place, key = m.key, hash = m.getHash;
+            lk.unlock();
+            dht::GetResult g = get(place, PicSalt(static_cast<int>(i)), -1, 20);
+            // Of what the nodes hold there, the value that opens with the
+            // friend's status key as this piece of this picture and is as
+            // long as this piece has to be. Anything else is passed over: an
+            // empty piece, a piece of another picture (the friend is changing
+            // it), something a node made up.
+            std::string data;
+            bool hit = false;
+            for (const auto& it : g.items) {
+                std::string d;
+                if (hit || !OpenPicChunk(key, it.value, hash, static_cast<int>(i), d) || d.size() != length) continue;
+                data = d;
+                hit = true;
+            }
+            Log(s, "get picture from=" + code + " piece=" + std::to_string(i) + "/" + std::to_string(n) + " reached=" + std::to_string(g.reached) +
+                       " found=" + std::to_string(hit ? 1 : 0) + " values=" + std::to_string(g.items.size()) + " queries=" + std::to_string(g.queried) +
+                       " seconds=" + std::to_string(g.seconds));
+            lk.lock();
+            auto oit = s.owners.find(owner);
+            Mate* mm = oit != s.owners.end() ? MateOf(oit->second, identity) : nullptr;
+            // (Nothing if the friend is gone, or their status names another picture by now.)
+            if (!mm || mm->getHash != hash || mm->getSize != size || mm->getParts.size() != n) continue;
+            if (!hit) {
+                // Not there (yet: the pieces follow the status after a start
+                // and at a new place), or not reached: again after a wait
+                // that doubles, and never given up for good.
+                mm->getDelay = mm->getDelay <= 0 ? tune.pictureRetrySeconds : (std::min)(2 * mm->getDelay, 90 * tune.pictureRetrySeconds);
+                mm->getAt = frn::Now() + mm->getDelay;
+                continue;
+            }
+            mm->getParts[i] = data;
+            mm->getDelay = 0;
+            mm->getAt = frn::Now();
+            if (i + 1 < n) continue;
+            // All of it: taken only if it is as long as the status said, has
+            // the hash the status named and is the one kind of JPEG friends
+            // exchange (told from the bytes: no decoder has seen them).
+            std::string whole;
+            for (const std::string& part : mm->getParts) whole += part;
+            mm->getHash.clear();
+            mm->getParts.clear();
+            const bool good = whole.size() == size && frc::SameBytes(PictureHash(whole), hash) && PictureCheck(whole);
+            Log(s, "picture from=" + code + " hash=" + frc::Hex(hash.substr(0, 4)) + " bytes=" + std::to_string(whole.size()) + (good ? " taken" : " refused"));
+            if (!good) {
+                mm->picBad = hash; // (the disc; not fetched again)
+                continue;
+            }
+            lk.unlock();
+            StorePicture(s, hash, whole);
+            lk.lock();
+            // (Shown at the top of the next pass, or dropped there if the
+            // friend is gone or names another by now.)
+            s.pics[hash] = whole;
+            continue;
         }
         if (piece.index >= 0 && (pick.kind == 0 || sincePic >= 3)) {
             sincePic = 0;
@@ -1725,6 +2022,7 @@ void Run(std::shared_ptr<Shared> sp) {
         if (pick.kind == 0) {
             double wait = (std::max)(0.02, (std::min)(1.0, soonest - now));
             if (piece.index < 0) wait = (std::min)(wait, (std::max)(0.02, pieceSoonest - now));
+            if (fetch.owner.empty()) wait = (std::min)(wait, (std::max)(0.02, fetchSoonest - now));
             // (An empty piece is due whether its user shares or not.)
             for (auto& kv : s.owners)
                 for (const Errand& e : kv.second.errands)
@@ -2245,6 +2543,18 @@ bool SetPicture(const std::string& owner, const std::string& jpeg) {
     return true;
 }
 
+bool PictureOf(const std::string& hashHex, std::string& bytes) {
+    bytes.clear();
+    if (hashHex.size() != 2 * kPicHash) return false;
+    const std::string hash = frc::Unhex(hashHex);
+    auto& sp = G();
+    std::lock_guard<std::mutex> lk(sp->m);
+    auto it = hash.size() == kPicHash ? sp->pics.find(hash) : sp->pics.end();
+    if (it == sp->pics.end()) return false;
+    bytes = it->second;
+    return true;
+}
+
 void SetSelf(const std::string& owner, const Status& st) {
     auto& sp = G();
     std::lock_guard<std::mutex> lk(sp->m);
@@ -2525,6 +2835,17 @@ void TestAddSent(const std::string& owner, const Request& r) {
     Asking a;
     a.r = r;
     o.sent.push_back(a);
+    sp->version++;
+}
+
+void TestSetPicture(const std::string& hashHex, const std::string& bytes) {
+    const std::string hash = hashHex.size() == 2 * kPicHash ? frc::Unhex(hashHex) : std::string();
+    auto& sp = G();
+    std::lock_guard<std::mutex> lk(sp->m);
+    // (Offline only: with a network, nothing gets among the pictures but what was fetched and checked.)
+    if (!sp->offline || hash.size() != kPicHash || bytes.size() > kPicMaxBytes) return;
+    if (bytes.empty()) sp->pics.erase(hash);
+    else sp->pics[hash] = bytes;
     sp->version++;
 }
 
