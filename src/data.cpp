@@ -1905,6 +1905,7 @@ void LoadConfig() {
     cfg.menuStyle = j.number("menuStyle", 1) == 2 ? 2 : 1;
     cfg.identical = j.boolean("identical", true);
     cfg.setupDone = j.boolean("setupDone", false);
+    cfg.friendsAsked = j.boolean("friendsAsked", false);
     if (const Json* k = j.get("captureKey")) cfg.captureKey = k->str;
     cfg.defaultEmu = j.s("defaultEmu");
     cfg.currentUser = static_cast<int>(j.number("currentUser", 0));
@@ -1999,6 +2000,7 @@ void SaveConfig() {
     flag("fullscreen", cfg.fullscreen);
     flag("identical", cfg.identical);
     flag("setupDone", cfg.setupDone);
+    flag("friendsAsked", cfg.friendsAsked);
     o += "  \"monitor\": " + std::to_string(cfg.monitor) + ",\n";
     o += "  \"captureKey\": " + Quote(cfg.captureKey) + ",\n";
     o += "  \"emuIdent\": 1,\n";

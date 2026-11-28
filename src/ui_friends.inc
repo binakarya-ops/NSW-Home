@@ -219,20 +219,24 @@ void FriendsCloseSub() {
 
 // ---- consent, the switch ----------------------------------------------------
 
+// What agreeing to share means; the same words wherever the question comes up.
+std::wstring FriendsConsentText() {
+    return L"Quienes tengan tu clave de amigo podrán ver tu apodo\ny el color de tu icono, y enviarte solicitudes de amistad.\n\n"
+           L"Solo los amigos que aceptes verán a qué juegas,\ntu tiempo de juego y si estás conectado.\n\n"
+           L"Se comparte a través de una red pública entre pares,\nque puede ver tu dirección IP.";
+}
+
 // Said once, before anything of the user's leaves the PC; `then` runs if they agree.
 void FriendsConsent(int u, std::function<void()> then) {
     if (FriendsSharing(u)) {
         then();
         return;
     }
-    Ask(L"Quienes tengan tu clave de amigo podrán ver tu apodo\ny el color de tu icono, y enviarte solicitudes de amistad.\n\n"
-        L"Solo los amigos que aceptes verán a qué juegas,\ntu tiempo de juego y si estás conectado.\n\n"
-        L"Se comparte a través de una red pública entre pares,\nque puede ver tu dirección IP.",
-        {L"Ahora no", L"Aceptar"}, [u, then](int b) {
-            if (b != 1 || u >= static_cast<int>(cfg.users.size())) return;
-            friends::SetSharing(cfg.users[u].id, true);
-            then();
-        });
+    Ask(FriendsConsentText(), {L"Ahora no", L"Aceptar"}, [u, then](int b) {
+        if (b != 1 || u >= static_cast<int>(cfg.users.size())) return;
+        friends::SetSharing(cfg.users[u].id, true);
+        then();
+    });
     dlg.sel = 0; // agreeing to send something off the PC is never the button a stray press lands on
 }
 
@@ -246,6 +250,67 @@ void FriendsToggleSharing(int u) {
         {L"Cancelar", L"Desactivar"}, [u](int b) {
             if (b == 1 && u < static_cast<int>(cfg.users.size())) friends::SetSharing(cfg.users[u].id, false);
         });
+}
+
+// ---- the question at a start ------------------------------------------------
+// The first time NSW-Home is started for real and HOME is on screen (the
+// first-start assistant done or left, the password given), the current user
+// is asked once whether to share with friends: the consent box, "Ahora no"
+// focused. Any answer is remembered in the settings (cfg.friendsAsked) and
+// the question never comes back by itself; an install from before this
+// question gets it at its next start. A user who already shares is not asked.
+// The box takes no A or B for its first kFStartDeaf seconds: it comes up by
+// itself, and a press meant for HOME must not count as "Ahora no" for good.
+// With several users nothing is asked: the box does not say whose activity
+// would be shared, so each of them turns it on from their own page.
+// A box taken away unanswered (HOME, a game ending, the program closed) is
+// not an answer: it is asked again at the next start, not in this one.
+// Sharing can always be turned on later from "Añadir un amigo".
+
+bool fStartArmed = false; // a real start (ui::FirstStart ran); never an offscreen run unless a test state arms it
+bool fStartShown = false; // raised, or found unnecessary, in this run
+double fStartCalm = -1;   // since when HOME has been all there is
+constexpr double kFStartDeaf = 0.7;
+
+void FriendsStartAgain() {
+    fStartShown = false;
+    fStartCalm = -1;
+}
+
+void FriendsStartFrame() {
+    if (!fStartArmed || fStartShown || cfg.friendsAsked) return;
+    const bool calm = stack.size() == 1 && stack.back() == Scr::Home && !dlg.open && !entry.open && !picker.open && !trans.on &&
+                      fade <= 0 && runningId.empty() && pressAt < 0 && !pcLocked && !cfg.users.empty();
+    if (!calm || now < fStartCalm) {
+        fStartCalm = -1;
+        return;
+    }
+    if (fStartCalm < 0) fStartCalm = now;
+    if (now - fStartCalm < 0.5) { // HOME arrives first
+        Touch();
+        return;
+    }
+    const int u = (std::max)(0, (std::min)(cfg.currentUser, static_cast<int>(cfg.users.size()) - 1));
+    const std::string id = cfg.users[u].id;
+    fStartShown = true;
+    if (cfg.users.size() > 1) return; // not asked, and not marked as asked
+    if (FriendsSharing(u)) {
+        cfg.friendsAsked = true;
+        SaveConfig();
+        return;
+    }
+    Ask(FriendsConsentText(), {L"Ahora no", L"Aceptar"}, [id](int b) {
+        cfg.friendsAsked = true; // answered, either way
+        SaveConfig();
+        if (b != 1) return;
+        for (const User& user : cfg.users)
+            if (user.id == id) {
+                friends::SetSharing(id, true);
+                break;
+            }
+    });
+    dlg.sel = 0; // as in FriendsConsent
+    dlg.deafUntil = now + kFStartDeaf;
 }
 
 // ---- searching by code ------------------------------------------------------------
@@ -313,32 +378,53 @@ void FriendLookupPoll() {
     }
 }
 
-void FriendPadKey(int key) {
+// One key of the pad pressed, whatever pressed it (the pointer, A on a pad,
+// the keyboard): keys 0-8 are "1" to "9", 9 erases, 10 is "0", 11 accepts.
+// Every press makes exactly one sound, as on the password pad (LockKey): the
+// click for a digit taken, the way-back sound for a digit erased, and the
+// thud when the key can do nothing (pad full, pad empty, code incomplete).
+// A key held down on the keyboard (`repeat`) thuds once when it can do no
+// more, not thirty times a second until it is let go.
+void FriendPadKey(int key, bool repeat = false) {
+    static bool thudded = false; // the held key has had its thud
+    if (!repeat) thudded = false;
+    bool done = true;
     if (key == 9) {
-        if (!fPad.empty()) fPad.pop_back();
+        done = !fPad.empty();
+        if (done) {
+            fPad.pop_back();
+            PlaySfx(Sfx::Back);
+        }
     } else if (key == 11) {
-        if (fPad.size() == 12) FriendLookup();
-        else PlaySfx(Sfx::Bump);
-    } else if (fPad.size() < 12) {
-        fPad += static_cast<wchar_t>(key == 10 ? L'0' : L'1' + key);
+        done = fPad.size() == 12;
+        if (done) {
+            PlaySfx(Sfx::Ok);
+            FriendLookup();
+        }
     } else {
-        PlaySfx(Sfx::Bump);
+        done = fPad.size() < 12;
+        if (done) {
+            fPad += static_cast<wchar_t>(key == 10 ? L'0' : L'1' + key);
+            PlaySfx(Sfx::Ok);
+        }
     }
+    if (done || (repeat && thudded)) return;
+    PlaySfx(Sfx::Bump);
+    thudded = true;
 }
 
 // The keyboard types into the pad directly.
 bool FriendPadOpen() {
     return fSub == FSub::Pad && uSub == USub::None && !stack.empty() && stack.back() == Scr::User && !dlg.open;
 }
-bool FriendPadChar(wchar_t c) {
+bool FriendPadChar(wchar_t c, bool repeat) {
     if (!FriendPadOpen()) return false;
     if (c >= L'0' && c <= L'9') {
-        if (fPad.size() < 12) fPad += c;
+        FriendPadKey(c == L'0' ? 10 : c - L'1', repeat);
     } else if (c == L'\b') {
-        if (!fPad.empty()) fPad.pop_back();
+        FriendPadKey(9, repeat);
     } else if (c == L'\r') {
-        PlaySfx(Sfx::Ok);
-        FriendPadKey(11);
+        if (!repeat) FriendPadKey(11); // Enter held down accepts once
     } else if (c == 27) {
         PlaySfx(Sfx::Back);
         fSub = FSub::None;
@@ -378,7 +464,6 @@ void DrawFriendPad() {
         }
         AddHit(x, y, kFPadKeyW, kFPadKeyH, [i] {
             fPadSel = i;
-            PlaySfx(Sfx::Ok);
             FriendPadKey(i);
         });
     }
@@ -399,15 +484,16 @@ void FriendPadButton(Btn b) {
         PlaySfx(Sfx::Bump);
         BumpCursor(b == Btn::Left ? -1.0f : b == Btn::Right ? 1.0f : 0.0f, b == Btn::Up ? -1.0f : b == Btn::Down ? 1.0f : 0.0f);
     } else if (b == Btn::A) {
-        PlaySfx(Sfx::Ok);
         FriendPadKey(fPadSel);
     } else if (b == Btn::Plus) {
-        PlaySfx(Sfx::Ok);
         FriendPadKey(11);
     } else if (b == Btn::B) {
-        PlaySfx(Sfx::Back);
-        if (fPad.empty()) fSub = FSub::None;
-        else fPad.pop_back();
+        if (fPad.empty()) {
+            PlaySfx(Sfx::Back);
+            fSub = FSub::None;
+        } else {
+            FriendPadKey(9);
+        }
     }
 }
 
@@ -417,7 +503,7 @@ void DrawPersonCard(const friends::Card& c, const std::wstring& line) {
     Circle(W / 2, 236, 86, T.avRing);
     DrawPersonDisc(c.code, c.nick, c.colour, W / 2, 236, 80);
     Text(NickText(c.nick), 0, 338, W, 46, 32, T.text, Center);
-    Text(FriendCodeText(c.code), 0, 388, W, 30, 19.5f, T.sub, Center);
+    CodeText(FriendCodeText(c.code), FriendCodeText(c.code), 0, 388, W, 30, 19.5f, T.sub, Center);
     if (!line.empty()) Text(line, 140, 418, W - 280, 30, kUNote, T.sub, Center);
 }
 
@@ -920,7 +1006,8 @@ void DrawFriendProfile() {
     if (f.known)
         Text(L"Tiempo de juego: " + (f.st.total < 60 ? std::wstring(L"menos de 1 min") : PlayTime(f.st.total)), px - 190,
              py + 226, 380, 30, kUNote, T.sub, Center);
-    Text(L"Clave de amigo: " + FriendCodeText(f.code), px - 190, py + 254, 380, 30, kUNote, T.sub, Center);
+    CodeText(L"Clave de amigo: " + FriendCodeText(f.code), FriendCodeText(f.code), px - 190, py + 254, 380, 30, kUNote, T.sub,
+             Center);
 
     std::vector<URow> rows = FriendProfileRows(pageUser, f);
     DrawUserRows(rows, pageUser, true);
@@ -1046,6 +1133,7 @@ void FriendsFrame() {
         seen = v;
         Touch();
     }
+    FriendsStartFrame();
 }
 
 // Test states (--shot / --shotseq): made-up friends, one in each state,
@@ -1058,7 +1146,8 @@ void FriendsFrame() {
 //                     (sharing off: A brings the consent box; friends-add-on: sharing on;
 //                     friends-add-nf: the search finds nobody; friends-add-net: no connection;
 //                     friends-add-unv: only a card that does not make the code)
-//   friends-pad       the number pad, half filled
+//   friends-pad       the number pad, half filled (friends-pad-empty: nothing typed,
+//                     the cursor on "1")
 //   friends-found     what the search found, with "Enviar solicitud de amistad"
 //   friends-consent   the consent box
 //   friends-off       the list with sharing turned off
@@ -1069,6 +1158,11 @@ void FriendsFrame() {
 //   friends-asked     one sent request opened: "Cancelar la solicitud"
 //   friends-reqsec    "Añadir un amigo" focused in the sections, requests waiting
 //   friends-home      HOME, the first user with requests waiting
+//   friends-start     HOME as a real start that was never asked about sharing: the
+//                     question comes up by itself half a second in (sharing off)
+//                     friends-start-on: the user already shares, so nothing is asked
+//                     friends-start:<state>: any other state, armed in the same way,
+//                     e.g. friends-start:setup-done+first for the end of the assistant
 bool DebugFriends(const std::wstring& name) {
     if (name.rfind(L"friends-", 0) != 0) return false;
     if (name.size() > 2 && (name.compare(name.size() - 2, 2, L"-2") == 0 || name.compare(name.size() - 3, 3, L"-2l") == 0))
@@ -1125,7 +1219,8 @@ bool DebugFriends(const std::wstring& name) {
         friends::TestAddSent(owner, request("300000000001", "Prueba K", 2, 600));
         friends::TestAddSent(owner, request("300000000002", "Prueba L", 5, 26 * 3600));
     }
-    const bool on = name != L"friends-add" && name != L"friends-consent" && name != L"friends-off";
+    const bool start = name.rfind(L"friends-start", 0) == 0;
+    const bool on = name != L"friends-add" && name != L"friends-consent" && name != L"friends-off" && (!start || name == L"friends-start-on");
     friends::SetSharing(owner, on);
     if (name == L"friends-received-trouble") {
         friends::Trouble tr;
@@ -1137,6 +1232,14 @@ bool DebugFriends(const std::wstring& name) {
                         : name == L"friends-add-unv" ? friends::Look::Unverified
                                                      : friends::Look::Found,
                         card("123412341234", "Prueba G", 3), 0);
+    if (start) {
+        if (name != L"friends-start" && name != L"friends-start-on" && !(name.size() > 14 && name[13] == L':')) return false;
+        cfg.friendsAsked = false;
+        fStartArmed = true;
+        FriendsStartAgain();
+        if (name.size() > 14 && name[13] == L':') DebugGoto(name.substr(14));
+        return true; // otherwise HOME, where a test run starts
+    }
     if (name == L"friends-home") return true; // HOME is where a test run starts
     OpenUserPage(u);
     auto section = [](const char* id, bool inRows) {
@@ -1169,10 +1272,10 @@ bool DebugFriends(const std::wstring& name) {
         if (name == L"friends-consent") FriendsSearch(u);
     } else if (name == L"friends-reqsec") {
         section("add_friend", false);
-    } else if (name == L"friends-pad") {
+    } else if (name == L"friends-pad" || name == L"friends-pad-empty") {
         section("add_friend", true);
-        fPad = L"1234123";
-        fPadSel = 3;
+        fPad = name == L"friends-pad" ? L"1234123" : L"";
+        fPadSel = name == L"friends-pad" ? 3 : 0;
         fSub = FSub::Pad;
     } else if (name == L"friends-found") {
         section("add_friend", true);

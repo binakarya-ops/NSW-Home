@@ -5,6 +5,10 @@
 #include <wrl/client.h>
 #include <map>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 using Microsoft::WRL::ComPtr;
 
@@ -66,10 +70,30 @@ Color alpha(Color c, float a) {
     return c;
 }
 
+// A picture being decoded ahead of the drawing, on the thread below.
+struct Ahead {
+    std::wstring path;
+    int fitW = 0, fitH = 0;
+    std::vector<uint8_t> px; // premultiplied B, G, R, A, top row first
+    UINT w = 0, h = 0;
+    int state = 0;        // 0 waiting its turn, 1 being decoded, 2 ready, 3 could not be read
+    bool dropped = false; // nobody wants it any more
+};
+static std::mutex aheadLock;
+static std::condition_variable aheadWake, aheadReady;
+static std::deque<std::shared_ptr<Ahead>> aheadQueue;
+static std::thread aheadThread;
+static bool aheadQuit = false;
+
 void Img::reset() {
     if (bmp) bmp->Release();
     bmp = nullptr;
     failed = false;
+    if (ahead) {
+        std::lock_guard<std::mutex> hold(aheadLock);
+        std::static_pointer_cast<Ahead>(ahead)->dropped = true;
+    }
+    ahead.reset();
 }
 
 bool Init() {
@@ -96,6 +120,16 @@ void Shutdown() {
         ComPtr<IDWriteFactory5> f5;
         if (*loader && SUCCEEDED(dw.As(&f5))) f5->UnregisterFontFileLoader(loader->Get());
         loader->Reset();
+    }
+    if (aheadThread.joinable()) {
+        {
+            std::lock_guard<std::mutex> hold(aheadLock);
+            aheadQuit = true;
+        }
+        aheadWake.notify_all();
+        aheadThread.join();
+        aheadQuit = false;
+        aheadQueue.clear();
     }
     brush.Reset();
     rt.Reset();
@@ -365,6 +399,10 @@ void ToDesign(int px, int py, float& x, float& y) {
         x = (x - W / 2) / viewZoom + viewX;
         y = (y - H / 2) / viewZoom + viewY;
     }
+}
+
+float PixelsPerUnit() {
+    return scale;
 }
 
 // The menu's colours as the accessibility setting wants them shown.
@@ -795,7 +833,120 @@ float TextWidth(const std::wstring& text, float size, int weight) {
     return Measure(s, {10000.0f, 100.0f, size, weight, Left, false, 0.0f, false});
 }
 
+// A decoded picture as the colour setting wants it. px: premultiplied B, G, R, A.
+static void FilterPixels(std::vector<uint8_t>& px) {
+    for (size_t i = 0; i + 3 < px.size(); i += 4) {
+        uint8_t* p = &px[i];
+        if (colorFilter == 1) {
+            for (int k = 0; k < 3; k++) p[k] = static_cast<uint8_t>(p[3] - (std::min)(p[k], p[3]));
+        } else {
+            p[0] = p[1] = p[2] = static_cast<uint8_t>((p[2] * 299 + p[1] * 587 + p[0] * 114 + 500) / 1000);
+        }
+    }
+}
+
+// The thread that decodes pictures ahead of the drawing (Preload): one file
+// after the other, each into plain pixels with a WIC factory of its own,
+// exactly as Decode would have made them.
+static void AheadWork() {
+    const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    {
+        ComPtr<IWICImagingFactory> factory;
+        const bool usable = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                                       IID_PPV_ARGS(&factory)));
+        std::unique_lock<std::mutex> hold(aheadLock);
+        for (;;) {
+            aheadWake.wait(hold, [] { return aheadQuit || !aheadQueue.empty(); });
+            if (aheadQuit) break;
+            std::shared_ptr<Ahead> job = aheadQueue.front();
+            aheadQueue.pop_front();
+            if (job->dropped) continue;
+            job->state = 1;
+            hold.unlock();
+            bool ok = false;
+            std::vector<uint8_t> px;
+            UINT w = 0, h = 0;
+            {
+                ComPtr<IWICBitmapDecoder> dec;
+                ComPtr<IWICBitmapFrameDecode> frame;
+                ComPtr<IWICBitmapScaler> scaler;
+                ComPtr<IWICFormatConverter> conv;
+                if (usable &&
+                    SUCCEEDED(factory->CreateDecoderFromFilename(job->path.c_str(), nullptr, GENERIC_READ,
+                                                                 WICDecodeMetadataCacheOnDemand, &dec)) &&
+                    SUCCEEDED(dec->GetFrame(0, &frame)) && SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0) {
+                    ComPtr<IWICBitmapSource> src = frame;
+                    const UINT tw = static_cast<UINT>(job->fitW), th = static_cast<UINT>(job->fitH);
+                    if ((tw != w || th != h) && SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
+                        SUCCEEDED(scaler->Initialize(frame.Get(), tw, th, WICBitmapInterpolationModeFant)))
+                        src = scaler;
+                    if (SUCCEEDED(factory->CreateFormatConverter(&conv)) &&
+                        SUCCEEDED(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                                                   nullptr, 0.0, WICBitmapPaletteTypeMedianCut)) &&
+                        SUCCEEDED(conv->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+                        px.resize(static_cast<size_t>(w) * h * 4);
+                        ok = SUCCEEDED(conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(px.size()), px.data()));
+                    }
+                }
+            }
+            hold.lock();
+            job->px = std::move(px);
+            job->w = w;
+            job->h = h;
+            job->state = ok ? 2 : 3;
+            aheadReady.notify_all();
+        }
+    }
+    if (com) CoUninitialize();
+}
+
+void Preload(Img& img) {
+    if (img.path.empty() || img.fitW <= 0 || img.fitH <= 0) return;
+    if (img.generation != generation) {
+        img.reset();
+        img.generation = generation;
+    }
+    if (img.bmp || img.failed || img.ahead) return;
+    auto job = std::make_shared<Ahead>();
+    job->path = img.path;
+    job->fitW = img.fitW;
+    job->fitH = img.fitH;
+    img.ahead = job;
+    {
+        std::lock_guard<std::mutex> hold(aheadLock);
+        aheadQueue.push_back(job);
+    }
+    if (!aheadThread.joinable()) aheadThread = std::thread(AheadWork);
+    aheadWake.notify_one();
+}
+
+// The bitmap of a picture that Preload started on, when that came to
+// something. False: decode it here.
+static bool TakeAhead(Img& img) {
+    std::shared_ptr<Ahead> job = std::static_pointer_cast<Ahead>(img.ahead);
+    img.ahead.reset();
+    {
+        std::unique_lock<std::mutex> hold(aheadLock);
+        if (job->state == 0) {
+            // Still waiting its turn behind others: quicker done here, now.
+            job->dropped = true;
+            return false;
+        }
+        aheadReady.wait(hold, [&] { return job->state >= 2; });
+    }
+    if (job->state != 2 || job->path != img.path || job->fitW != img.fitW || job->fitH != img.fitH) return false;
+    if (colorFilter) FilterPixels(job->px);
+    return SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(job->w, job->h), job->px.data(), job->w * 4,
+                                      D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                                                               D2D1_ALPHA_MODE_PREMULTIPLIED)),
+                                      &img.bmp));
+}
+
 static void Decode(Img& img) {
+    if (img.ahead && TakeAhead(img)) {
+        img.failed = false;
+        return;
+    }
     img.failed = true;
     ComPtr<IWICBitmapDecoder> dec;
     ComPtr<IWICStream> stream;
@@ -815,7 +966,13 @@ static void Decode(Img& img) {
     UINT w = 0, h = 0;
     frame->GetSize(&w, &h);
     UINT longest = (std::max)(w, h);
-    if (img.maxSize > 0 && longest > static_cast<UINT>(img.maxSize)) {
+    if (img.fitW > 0 && img.fitH > 0) {
+        const UINT tw = static_cast<UINT>(img.fitW), th = static_cast<UINT>(img.fitH);
+        ComPtr<IWICBitmapScaler> scaler;
+        if ((tw != w || th != h) && SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
+            SUCCEEDED(scaler->Initialize(frame.Get(), tw, th, WICBitmapInterpolationModeFant)))
+            src = scaler;
+    } else if (img.maxSize > 0 && longest > static_cast<UINT>(img.maxSize)) {
         ComPtr<IWICBitmapScaler> scaler;
         if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
             SUCCEEDED(scaler->Initialize(frame.Get(), w * img.maxSize / longest, h * img.maxSize / longest,
@@ -834,14 +991,7 @@ static void Decode(Img& img) {
         if (FAILED(conv->GetSize(&cw, &ch)) || cw == 0 || ch == 0 || cw > 16384 || ch > 16384) return;
         std::vector<uint8_t> px(static_cast<size_t>(cw) * ch * 4);
         if (FAILED(conv->CopyPixels(nullptr, cw * 4, static_cast<UINT>(px.size()), px.data()))) return;
-        for (size_t i = 0; i < px.size(); i += 4) {
-            uint8_t* p = &px[i]; // premultiplied B, G, R, A
-            if (colorFilter == 1) {
-                for (int k = 0; k < 3; k++) p[k] = static_cast<uint8_t>(p[3] - (std::min)(p[k], p[3]));
-            } else {
-                p[0] = p[1] = p[2] = static_cast<uint8_t>((p[2] * 299 + p[1] * 587 + p[0] * 114 + 500) / 1000);
-            }
-        }
+        FilterPixels(px);
         if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(cw, ch), px.data(), cw * 4,
                                        D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
                                                                                 D2D1_ALPHA_MODE_PREMULTIPLIED)),
@@ -860,6 +1010,24 @@ void Image(Img& img, float x, float y, float w, float h, float opacity, int shap
     }
     if (!img.bmp && !img.failed) Decode(img);
     if (!img.bmp) return;
+
+    if (img.fitW > 0 && img.fitH > 0 && shape == 0 && radius <= 0.0f) {
+        // A picture decoded for the size it has on the screen: one pixel of
+        // it on each pixel of the target, its corner on the nearest whole
+        // pixel (a picture laid on a fraction of a pixel is blurred by it).
+        D2D1_MATRIX_3X2_F m;
+        rt->GetTransform(&m);
+        const D2D1_SIZE_U px = img.bmp->GetPixelSize();
+        if (m._12 == 0.0f && m._21 == 0.0f && m._11 > 0.0f && m._22 > 0.0f &&
+            fabsf(w * m._11 - px.width) < 0.5f && fabsf(h * m._22 - px.height) < 0.5f) {
+            const float left = floorf(x * m._11 + m._31 + 0.5f), top = floorf(y * m._22 + m._32 + 0.5f);
+            rt->SetTransform(D2D1::Matrix3x2F::Identity());
+            rt->DrawBitmap(img.bmp, D2D1::RectF(left, top, left + px.width, top + px.height), opacity,
+                           D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+            rt->SetTransform(m);
+            return;
+        }
+    }
 
     D2D1_SIZE_F sz = img.bmp->GetSize();
     float s = (std::max)(w / sz.width, h / sz.height); // cover

@@ -6,6 +6,7 @@
 #include <d2d1.h>
 #include <string>
 #include <vector>
+#include <memory>
 #include <cstdint>
 
 namespace gfx {
@@ -28,9 +29,16 @@ struct Img {
     std::wstring path;
     std::vector<uint8_t> mem;
     int maxSize = 0; // decode no larger than this (longest side); 0 = native
+    // Decode to exactly this many pixels (both above 0; maxSize is then not
+    // looked at). For a picture made to be shown at one size on the screen:
+    // on Windows Image() draws it pixel for pixel, its corner on a whole
+    // pixel of the target, whenever the box it is given is that size to
+    // within half a pixel and nothing turns or enlarges the drawing.
+    int fitW = 0, fitH = 0;
     ID2D1Bitmap* bmp = nullptr;
     uint32_t generation = 0;
     bool failed = false;
+    std::shared_ptr<void> ahead; // a decode started by Preload, until Image or ImageSize takes its result
     void reset();
     bool empty() const { return path.empty() && mem.empty(); }
 };
@@ -86,6 +94,10 @@ bool End();
 
 // Design-space <-> window pixels (for mouse hit testing).
 void ToDesign(int px, int py, float& x, float& y);
+// How many pixels of the target one layout unit takes right now: 1.5 on a
+// 1920x1080 screen, 2 at 2560x1440, 3 at 3840x2160 (less with the screen size
+// adjusted down). It changes when the window is resized.
+float PixelsPerUnit();
 
 void Rect(float x, float y, float w, float h, Color c);
 void RRect(float x, float y, float w, float h, float r, Color c);
@@ -126,6 +138,13 @@ bool MakeAvatar(const std::wstring& srcImage, Color bg, const std::wstring& init
 // The picture's size as decoded (pixels after maxSize; on Windows in the
 // bitmap's own units, which keep its proportions). False if it cannot be read.
 bool ImageSize(Img& img, float& w, float& h);
+// Starts decoding a picture that will be drawn shortly (a file with fitW and
+// fitH set), away from the drawing, so that the frame that first shows it
+// does not have to wait for the file to be read. Image and ImageSize take the
+// result when it is there, wait for it when it is being made, and decode the
+// picture themselves otherwise: what is drawn is the same either way. Does
+// nothing where decoding ahead is not available.
+void Preload(Img& img);
 // How a picture sits in a square: turned `quarter` quarter turns clockwise,
 // scaled to cover the square and then `zoom` times more, its centre `panX`,
 // `panY` widths of the square right of / below the square's centre. Measured

@@ -1,3 +1,14 @@
+# Only these files belong at the top of the repository: anything else that appears
+# there (stray output of tools and hooks) is not to be committed.
+/*
+!/*/
+!/.gitignore
+!/CMakeLists.txt
+!/LICENSE
+!/README.md
+!/THIRD_PARTY.md
+!/build.bat
+
 # Build output and scratch
 build/
 shots/
@@ -13,3 +24,4 @@ data/
 .claude/
 .claude-flow/
 *.log
+__pycache__/

@@ -79,6 +79,10 @@ struct Config {
     bool identical = true;
     // The first-start assistant has been completed (or skipped) once.
     bool setupDone = false;
+    // The question about sharing with friends has been answered once at a
+    // start (either way), or the user already shared: it never comes up by
+    // itself again.
+    bool friendsAsked = false;
     // The system-wide key that takes a picture of the game while one is in
     // front: "PrintScreen", "F9", "Ctrl+F9", "Pause", "Insert", "ScrollLock",
     // a letter or a digit, with any of Ctrl+ Alt+ Shift+ before it. Empty: none.
@@ -315,6 +319,9 @@ bool OpenFolder(const std::wstring& dir);
 bool OpenUrl(const std::wstring& url);
 // The text the system clipboard holds (empty when it holds none).
 std::wstring ClipboardText();
+// Puts text on the system clipboard. False when it cannot be done; an
+// offscreen run leaves the clipboard alone and says true.
+bool CopyToClipboard(const std::wstring& text);
 // Starts OBS Studio (or brings the one already open forward): 1 done,
 // 0 not installed, -1 installed but it could not be started. An offscreen
 // run starts nothing and says 1.
@@ -338,7 +345,9 @@ std::vector<bool> ConnectedPads();
 
 namespace ui {
 void Init();
-// Opens the first-start assistant if it has never been completed.
+// Opens the first-start assistant if it has never been completed. Only a real
+// start calls this, so it is also what lets the question about sharing with
+// friends come up once HOME is on screen (cfg.friendsAsked).
 void FirstStart();
 void OnButton(Btn b);
 // True while OnButton is handling a press produced by a held direction
@@ -384,7 +393,10 @@ void OnEmulatorText(const EmuTextAsk& ask, std::function<void(bool ok, const std
 void DebugGoto(const std::wstring& name);
 // Text entry is open: the keyboard types instead of navigating.
 bool WantsText();
-void OnChar(wchar_t c);
+void OnChar(wchar_t c, bool repeat = false); // repeat: sent again by a key held down
 // The mouse moved recently, so the pointer should be visible.
 bool MouseActive();
+// The pointer is over text that a click copies (a friend code): the shell
+// shows the hand there.
+bool MouseWantsHand();
 } // namespace ui

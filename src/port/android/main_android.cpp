@@ -571,7 +571,7 @@ void OnKey(const SDL_Keysym& key, bool autoRepeat) {
         } else if (key.sym == SDLK_ESCAPE || key.sym == SDLK_AC_BACK) {
             if (!autoRepeat) ui::OnChar(27);
         } else if (key.sym == SDLK_BACKSPACE) {
-            ui::OnChar(L'\b');
+            ui::OnChar(L'\b', autoRepeat);
         }
         return;
     }
@@ -963,6 +963,9 @@ std::wstring ClipboardText() {
         SDL_free(t);
     }
     return out;
+}
+bool CopyToClipboard(const std::wstring& text) {
+    return SDL_SetClipboardText(port::Utf8(text).c_str()) == 0;
 }
 bool OpenFolder(const std::wstring&) {
     return false; // the library is a folder grant, not a path a file manager can be pointed at
