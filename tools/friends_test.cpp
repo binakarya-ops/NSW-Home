@@ -974,6 +974,368 @@ void Pictures() {
     }
 }
 
+// ---- game icons: the status' key "y", the bytes that stand for a game, the pieces' places
+
+// A status body read by the rules of the version before icons existed (the
+// picture's two keys known, "y" not): what such a friend makes of a status
+// that announces icons.
+bool PicDecodeBody(const std::string& body, friends::Status& st) {
+    ben::Val d;
+    if (!OldDecodeBody(body, st) || !ben::Decode(body, d)) return false;
+    const int64_t z = d.Int_("z");
+    if (d.Has("x", ben::Val::Str) && d.Has("z", ben::Val::Int) && d.Str_("x").size() == friends::kPicHash && z >= 1 &&
+        z <= static_cast<int64_t>(friends::kPicMaxBytes)) {
+        st.pic = d.Str_("x");
+        st.picSize = static_cast<uint32_t>(z);
+    }
+    return true;
+}
+// A small picture that is not any other: the 32-pixel one with one value of
+// its first quantization table changed (`n` from 0 to 200), and made longer
+// by `pad` bytes of image data when asked.
+std::string IconPic(int n, size_t pad = 0) {
+    std::string j = Pic(kPicSmall);
+    j = With(j, Seg(j, 0xDB) + 12, 20 + n);
+    if (pad) j = Insert(j, j.size() - 2, std::string(pad, '\0'));
+    return j;
+}
+// One record of the key "y".
+std::string IconRecord(const std::string& key, const std::string& hash, unsigned size) {
+    return key + hash + static_cast<char>(size >> 8) + static_cast<char>(size & 0xFF);
+}
+std::string TitleOf(int n) {
+    return "0100000000000" + std::to_string(100 + n);
+}
+
+void Icons() {
+    using namespace friends;
+    const std::string K = frc::Sha256("status key one"), K2 = frc::Sha256("status key two"), nonce = H("000102030405060708090a0b");
+    auto body = [&](const Status& s) { return UnsealLike(K, "status", SealStatus(K, s, false, nonce).substr(1)); };
+    auto sealed = [&](const ben::Val& d) { return std::string(1, 2) + SealLike(K, "status", nonce, ben::Encode(d)); };
+    bool moved = false;
+
+    // ---- the bytes that stand for a game, and where pieces lie
+    const std::string id1 = "0100abcdef012345", id2 = "0100abcdef012346";
+    Check(kIconRecord == 22 && IconKey(id1).size() == kIconKey && IconKey(id1) == IconKey(id1) && IconKey(id1) != IconKey(id2) &&
+              IconKey("0100ABCDEF012345") == IconKey(id1),
+          "icon: four bytes stand for a game, made from its title ID (either case)");
+    Check(IconKey("").empty() && IconKey("0100abcdef01234").empty() && IconKey("0100abcdef0123456").empty() && IconKey("0100abcdef01234g").empty() &&
+              IconKey("pc:1234567890abc").empty() && IconKey(std::string(16, ' ')).empty(),
+          "icon: a game without a title ID of 16 hex digits has none (a PC game never has an icon sent)");
+    const std::string a1 = IconPic(1), a2 = IconPic(2), h1 = PictureHash(a1), h2 = PictureHash(a2);
+    Check(PictureCheck(a1) && PictureCheck(a2) && PictureCheck(IconPic(3, 3000)) && IconPic(3, 3012).size() == kIconSendBytes && h1 != h2 &&
+              h1 != PictureHash(Pic(kPicSmall)),
+          "icon: (the test's icons are pictures of the accepted kind, each its own)");
+    {
+        bool apart = true, never = true, blind = true;
+        std::vector<std::string> all;
+        for (int i = 0; i < 6; i++)
+            for (const std::string& h : {h1, h2})
+                for (const std::string& k : {K, K2}) {
+                    const std::string s = IconSalt(k, h, i);
+                    apart = apart && !s.empty() && s.size() <= 32 && std::find(all.begin(), all.end(), s) == all.end();
+                    all.push_back(s);
+                    for (int p = 0; p < kPicMaxChunks; p++) never = never && s != PicSalt(p);
+                    never = never && s != kStatusSalt && s != kCardSalt && s != kNoteSalt && s != kMsgSalt && s.compare(0, 2, "rq") != 0;
+                    // (Nothing of the hash in it: a node that stores the piece is not told which icon it is.)
+                    blind = blind && s.find(frc::Hex(h).substr(0, 6)) == std::string::npos && s.find(h.substr(0, 4)) == std::string::npos;
+                }
+        Check(apart && IconSalt(K, h1, 0) == IconSalt(K, h1, 0), "icon place: one salt per status key, icon and piece");
+        Check(never, "icon place: never a profile picture's place, nor the status', the card's, a note's, a message's or a request's");
+        Check(blind, "icon place: the salt does not show the icon's hash");
+        Check(IconSalt(K, h1, -1).empty() && IconSalt(K, h1, 6).empty() && IconSalt(K, h1.substr(1), 0).empty() && IconSalt(K.substr(1), h1, 0).empty() &&
+                  IconSalt("", h1, 0).empty() && PicChunks(kIconMaxBytes) == 6 && PicChunks(kIconSendBytes) == 5,
+              "icon place: none for a seventh piece, a hash or a key of another length");
+    }
+
+    // ---- the status' key
+    Status st;
+    st.nick = "Prueba A";
+    st.state = Playing;
+    st.game = "Juego de ejemplo";
+    st.gameId = id1;
+    st.time = 1790000000;
+    st.total = 123456;
+    st.colour = 3;
+    st.games = {{id1, "Juego de ejemplo", 100000}, {"", "Programa de PC", 23456}, {id2, "Otro juego", 500}};
+    st.wake = {"wake01"};
+    st.pic = PictureHash(Pic(kPicReal));
+    st.picSize = static_cast<uint32_t>(sizeof kPicReal);
+    Status gs;
+    {
+        ben::Val d;
+        Check(ben::Decode(body(st), d) && !d.Get("y") && d.dict.size() == 12 && OpenStatus(K, SealStatus(K, st, false, nonce), gs, moved) && gs.icons.empty(),
+              "status: without icons the body has the keys it had, and reads as having none");
+    }
+    st.icons = {{id2, h2, static_cast<uint32_t>(a2.size())}, {id1, h1, static_cast<uint32_t>(a1.size())}};
+    const std::string two = SealStatus(K, st, false, nonce);
+    Check(OpenStatus(K, two, gs, moved) && !moved && gs.icons.size() == 2 && gs.icons[0].id == id2 && gs.icons[0].hash == h2 && gs.icons[0].size == a2.size() &&
+              gs.icons[1].id == id1 && gs.icons[1].hash == h1 && gs.icons[1].size == a1.size(),
+          "status: the icons come back, each with its game, hash and length, in the order given");
+    Check(gs.nick == st.nick && gs.state == Playing && gs.game == st.game && gs.gameId == id1 && gs.total == st.total && gs.colour == 3 &&
+              gs.games.size() == 3 && gs.wake.size() == 1 && gs.pic == st.pic && gs.picSize == st.picSize,
+          "status: and so does everything else");
+    {
+        ben::Val d;
+        const std::string b = body(st);
+        Check(ben::Decode(b, d) && d.Has("y", ben::Val::Str) && d.Str_("y") == IconRecord(IconKey(id2), h2, static_cast<unsigned>(a2.size())) +
+                                                                                    IconRecord(IconKey(id1), h1, static_cast<unsigned>(a1.size())) &&
+                  d.Int_("v") == 2 && two[0] == 2 && d.dict.size() == 13,
+              "status: one key more, y: 22 bytes a record (4 for the game, the hash, the length); the format version unchanged");
+        // What friends who have not updated make of it: the program as
+        // published today, and the version that knows pictures and no icons.
+        Status old, prev;
+        Check(OldDecodeBody(b, old) && old.nick == st.nick && old.state == Playing && old.game == st.game && old.gameId == id1 && old.time == st.time &&
+                  old.total == st.total && old.colour == 3 && old.games.size() == 3 && old.games[2].name == "Otro juego" && old.games[2].seconds == 500 &&
+                  old.wake.size() == 1,
+              "status: a reader of before pictures gets nickname, state, game, play time and the list from a status with icons");
+        Check(PicDecodeBody(b, prev) && prev.nick == st.nick && prev.game == st.game && prev.games.size() == 3 && prev.games[1].name == "Programa de PC" &&
+                  prev.pic == st.pic && prev.picSize == st.picSize && prev.wake.size() == 1 && prev.icons.empty(),
+              "status: a reader of before icons gets all of that and the profile picture");
+        // And the other way round: this version reads theirs.
+        Status mine = st;
+        mine.icons.clear();
+        Check(OpenStatus(K, SealStatus(K, mine, false, nonce), gs, moved) && gs.icons.empty() && gs.pic == st.pic && gs.games.size() == 3,
+              "status: one written without the key (a writer of before icons) reads as having no icons");
+    }
+    {
+        // The cost in bytes: three for the key's name, the length before the
+        // string, 22 a record.
+        Status none = st;
+        none.icons.clear();
+        none.games.clear();
+        for (int i = 0; i < 6; i++) none.games.push_back({TitleOf(i), "Juego " + std::to_string(i), 1000});
+        const size_t base = body(none).size();
+        size_t cost[7] = {};
+        for (int n = 1; n <= 6; n++) {
+            Status with = none;
+            for (int i = 0; i < n; i++) with.icons.push_back({TitleOf(i), PictureHash(IconPic(i)), 3000});
+            cost[n] = body(with).size() - base;
+        }
+        Check(cost[1] == 28 && cost[2] == 50 && cost[4] == 94 && cost[5] == 117 && cost[6] == 139, "status: icons cost 28 bytes for one, 94 for four, 139 for six");
+    }
+    {
+        // What the writer does not announce.
+        struct Case {
+            const char* what;
+            IconRef r;
+        } cases[] = {
+            {"a hash of 15 bytes", {id2, h2.substr(1), 3000}},
+            {"a hash of 17 bytes", {id2, h2 + "x", 3000}},
+            {"a length of 0", {id2, h2, 0}},
+            {"a length below the shortest picture", {id2, h2, 124}},
+            {"a length of 4501", {id2, h2, 4501}},
+            {"a length of 65536 + 3000", {id2, h2, 68536}},
+            {"a game the status does not list", {"0100abcdef012399", h2, 3000}},
+            {"a game without a title ID", {"", h2, 3000}},
+            {"a second icon for a game", {id1, h2, 3000}},
+        };
+        bool none = true;
+        for (const Case& c : cases) {
+            Status bad = st;
+            bad.icons = {{id1, h1, 3000}, c.r};
+            ben::Val d;
+            const bool one = ben::Decode(body(bad), d) && d.Str_("y") == IconRecord(IconKey(id1), h1, 3000);
+            if (!one) printf("  (%s)\n", c.what);
+            none = none && one;
+        }
+        Check(none, "status: an icon with a hash or a length that is not one, of a game not listed or without a title ID, or a game's second, is not written");
+        Status pc = st;
+        pc.state = InMenu;
+        pc.games = {{"", "Programa de PC", 23456}};
+        pc.icons = {{id1, h1, 3000}, {"", h2, 3000}};
+        ben::Val d;
+        Check(ben::Decode(body(pc), d) && !d.Get("y"), "status: with no listed game that has a title ID there is no key at all");
+        // (The game being played counts only while it is being played.)
+        pc.gameId = id1;
+        Check(ben::Decode(body(pc), d) && !d.Get("y"), "status: nor for a game named in the status of someone who is not playing");
+        pc.state = Playing;
+        Check(ben::Decode(body(pc), d) && d.Str_("y").size() == 22, "status: the game being played has its icon without being in the list");
+        Status many = st;
+        many.games.clear();
+        many.icons.clear();
+        for (int i = 0; i < 12; i++) {
+            many.games.push_back({TitleOf(i), "Juego", 1000});
+            many.icons.push_back({TitleOf(i), PictureHash(IconPic(i)), 3000});
+        }
+        Check(ben::Decode(body(many), d) && d.Str_("y").size() == 22 * static_cast<size_t>(kIconMaxAnnounce) && kIconMaxAnnounce == 8 && kIconSend == 6,
+              "status: never more than eight records (the module itself announces six)");
+    }
+
+    // ---- the largest list of games
+    {
+        Status big;
+        big.nick = std::string(200, 'N');
+        big.state = Playing;
+        big.game = "Juego con un nombre bastante largo 0";
+        big.gameId = TitleOf(0);
+        big.time = 1790000000;
+        big.total = 99999999;
+        big.colour = -1;
+        big.wake.assign(12, "wakeup");
+        big.pic = st.pic;
+        big.picSize = st.picSize;
+        for (int i = 0; i < 80; i++)
+            big.games.push_back({TitleOf(i), "Juego con un nombre bastante largo " + std::to_string(i), 1000000u - static_cast<unsigned>(i)});
+        Status plain = big, gp;
+        Check(OpenStatus(K, SealStatus(K, plain, false, nonce), gp, moved) && !gp.games.empty(), "full status: (without icons it carries some games)");
+        const size_t fit = gp.games.size();
+        // Six icons, of the six games listed first: all six fit, and games give way.
+        for (int i = 0; i < 6; i++) big.icons.push_back({TitleOf(i), PictureHash(IconPic(i)), static_cast<uint32_t>(kIconSendBytes)});
+        std::string v = SealStatus(K, big, false, nonce);
+        Check(v.size() <= 800 && ben::Encode(ben::Val(v)).size() <= dht::kMaxValue && body(big).size() <= 771,
+              "full status: with a picture, six icons and a full list of games at most 800 bytes, 1000 allowed (" + std::to_string(v.size()) + ")");
+        Check(OpenStatus(K, v, gs, moved) && gs.pic == st.pic && gs.wake.size() == 12 && gs.nick.size() == 60 && !gs.games.empty() && gs.games.size() <= fit,
+              "full status: opens, picture, marks and nickname in it");
+        bool belong = !gs.icons.empty();
+        for (const IconRef& r : gs.icons) {
+            bool in = r.id == gs.gameId;
+            for (const GameTime& g : gs.games) in = in || g.id == r.id;
+            belong = belong && in;
+        }
+        Check(belong, "full status: every icon in it belongs to a game in it");
+        printf("  a full status with a picture and icons carries %zu games and %zu icons in %zu bytes (%zu games without icons)\n", gs.games.size(),
+               gs.icons.size(), v.size(), fit);
+        Check(gs.games.size() == 5 && gs.icons.size() == 5 && fit == 7, "full status: five games and their five icons where seven games fitted");
+        Status old;
+        Check(OldDecodeBody(body(big), old) && old.games.size() == gs.games.size() && old.nick.size() == 60 && PicDecodeBody(body(big), old) &&
+                  old.pic == st.pic && old.games.size() == gs.games.size(),
+              "full status: and readers of before read the same games from it");
+        // Icons of games at the end of the list: a game that does not fit takes its icon along.
+        big.icons.clear();
+        for (int i = 0; i < 6; i++) big.icons.push_back({TitleOf(79 - i), PictureHash(IconPic(i)), 3000});
+        v = SealStatus(K, big, false, nonce);
+        ben::Val d;
+        Check(v.size() <= 800 && OpenStatus(K, v, gs, moved) && gs.icons.empty() && gs.games.size() == fit && ben::Decode(body(big), d) && !d.Get("y"),
+              "full status: a game dropped for room takes its icon with it, and the room goes to the list");
+        // One icon of the game being played and five of games at the end: the first stays whatever is dropped.
+        big.icons.insert(big.icons.begin(), {TitleOf(0), h1, 3000});
+        v = SealStatus(K, big, false, nonce);
+        Check(v.size() <= 800 && OpenStatus(K, v, gs, moved) && gs.icons.size() == 1 && gs.icons[0].id == TitleOf(0) && gs.icons[0].hash == h1 &&
+                  gs.games.size() + 1 >= fit,
+              "full status: the icon of the game being played stays, at the cost of one game at most");
+        // The worst there is: names of 60 bytes, every game with a title ID,
+        // twelve marks, a picture, playing, and no game of the list fits
+        // beside the icons the writer would like to send.
+        Status worst = big;
+        worst.game = std::string(60, 'G');
+        worst.games.clear();
+        worst.icons.clear();
+        for (int i = 0; i < 20; i++) worst.games.push_back({TitleOf(i), std::string(58, 'J') + std::to_string(10 + i), UINT64_C(4000000000) - static_cast<unsigned>(i)});
+        Status wp;
+        Check(OpenStatus(K, SealStatus(K, worst, false, nonce), wp, moved), "worst status: (opens without icons)");
+        for (int i = 0; i < 6; i++) worst.icons.push_back({TitleOf(i), PictureHash(IconPic(i)), 3750});
+        v = SealStatus(K, worst, false, nonce);
+        Check(v.size() <= 800 && body(worst).size() <= 771 && OpenStatus(K, v, gs, moved) && gs.icons.size() == 3 && gs.games.size() == 3 && wp.games.size() == 5,
+              "worst status: at most 800 bytes; three games and their three icons where five games fitted");
+        printf("  the worst status carries %zu games and %zu icons in %zu bytes (%zu games without icons)\n", gs.games.size(), gs.icons.size(), v.size(),
+               wp.games.size());
+        // No game fits at all: the body is still within its bytes with the one icon it can have.
+        worst.games.clear();
+        v = SealStatus(K, worst, false, nonce);
+        Check(v.size() <= 800 && OpenStatus(K, v, gs, moved) && gs.icons.size() == 1 && gs.games.empty(), "worst status: with no list at all, the one icon of the game being played");
+    }
+
+    // ---- what a reader makes of a key that is not as it must be
+    {
+        auto dict = [&] {
+            ben::Val d = ben::Val::MakeDict();
+            d.Set("v", 2).Set("n", "Prueba A").Set("s", 1).Set("t", int64_t{1790000000}).Set("p", 5).Set("c", 3).Set("g", "Juego").Set("i", frc::Unhex(id1));
+            ben::Val l = ben::Val::MakeList();
+            for (int i = 0; i < 10; i++) {
+                ben::Val g = ben::Val::MakeList();
+                g.list.push_back(frc::Unhex(TitleOf(i)));
+                g.list.push_back("Juego " + std::to_string(i));
+                g.list.push_back(int64_t{100});
+                l.list.push_back(g);
+            }
+            ben::Val pc = ben::Val::MakeList();
+            pc.list.push_back("");
+            pc.list.push_back("Programa de PC");
+            pc.list.push_back(int64_t{100});
+            l.list.push_back(pc);
+            d.Set("l", l);
+            return d;
+        };
+        const std::string good = IconRecord(IconKey(TitleOf(0)), h1, 3000), good2 = IconRecord(IconKey(TitleOf(1)), h2, 3750);
+        // The whole key passed over.
+        struct Whole {
+            const char* what;
+            ben::Val y;
+        } wholes[] = {
+            {"21 bytes", ben::Val(good.substr(0, 21))},
+            {"23 bytes", ben::Val(good + "x")},
+            {"one byte", ben::Val("x")},
+            {"43 bytes (a record and most of another)", ben::Val(good + good2.substr(0, 21))},
+            {"an empty string", ben::Val(std::string())},
+            {"a number", ben::Val(int64_t{22})},
+            {"a list of records", ben::Val::MakeList()},
+            {"a dictionary", ben::Val::MakeDict()},
+        };
+        for (const Whole& w : wholes) {
+            ben::Val d = dict();
+            d.Set("y", w.y);
+            gs.icons = {{"left", "over", 7}};
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.nick == "Prueba A" && gs.game == "Juego" && gs.games.size() == 11 && gs.icons.empty(),
+                  std::string("hostile icons: ") + w.what + " leaves the status without icons, and still read");
+        }
+        // One record passed over, the others taken.
+        struct One {
+            const char* what;
+            std::string rec;
+        } ones[] = {
+            {"a length of 0", IconRecord(IconKey(TitleOf(2)), h2, 0)},
+            {"a length of 124", IconRecord(IconKey(TitleOf(2)), h2, 124)},
+            {"a length of 4501", IconRecord(IconKey(TitleOf(2)), h2, 4501)},
+            {"a length of 65535, the most the record can say", IconRecord(IconKey(TitleOf(2)), h2, 65535)},
+            {"the bytes of no game of the status", IconRecord(IconKey("0100abcdef999999"), h2, 3000)},
+            {"bytes that are no game's at all", IconRecord(std::string(4, '\0'), h2, 3000)},
+            {"a second record for a game", IconRecord(IconKey(TitleOf(0)), h2, 3000)},
+        };
+        for (const One& o : ones) {
+            ben::Val d = dict();
+            d.Set("y", good + o.rec + good2);
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.games.size() == 11 && gs.icons.size() == 2 && gs.icons[0].id == TitleOf(0) && gs.icons[0].hash == h1 &&
+                      gs.icons[0].size == 3000 && gs.icons[1].id == TitleOf(1) && gs.icons[1].hash == h2 && gs.icons[1].size == 3750,
+                  std::string("hostile icons: a record with ") + o.what + " is passed over, the others are taken");
+        }
+        {
+            ben::Val d = dict();
+            d.Set("y", IconRecord(IconKey(TitleOf(0)), h1, 125) + IconRecord(IconKey(TitleOf(1)), h2, 4500));
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.icons.size() == 2 && gs.icons[0].size == 125 && gs.icons[1].size == 4500,
+                  "hostile icons: 125 and 4500 bytes are the shortest and the longest taken");
+            // The game being played and the same game in the list: one icon.
+            d = dict();
+            d.Set("i", frc::Unhex(TitleOf(0))).Set("y", good + good);
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.icons.size() == 1 && gs.icons[0].id == TitleOf(0), "hostile icons: the same record twice is one icon");
+            // Nine records, and sixteen (more do not fit a status): the first eight are looked at.
+            std::string nine, thirty;
+            for (int i = 0; i < 9; i++) nine += IconRecord(IconKey(TitleOf(i)), PictureHash(IconPic(i)), 3000);
+            for (int i = 0; i < 16; i++) thirty += IconRecord(IconKey(TitleOf(i % 10)), PictureHash(IconPic(i)), 3000);
+            d = dict();
+            d.Set("y", nine);
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.icons.size() == 8 && gs.icons[7].id == TitleOf(7) && gs.icons[7].hash == PictureHash(IconPic(7)),
+                  "hostile icons: of nine records the first eight are taken");
+            d.Set("y", thirty);
+            Check(sealed(d).size() <= 800 && OpenStatus(K, sealed(d), gs, moved) && gs.icons.size() == 8, "hostile icons: and of sixteen");
+            d.Set("y", IconRecord(IconKey(TitleOf(0)), h1, 0) + nine);
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.icons.size() == 7 && gs.icons[0].id == TitleOf(0) && gs.icons[6].id == TitleOf(6),
+                  "hostile icons: a record passed over among the first eight is not made up for by a ninth");
+            // No game with a title ID in the status: nothing to tie a record to.
+            ben::Val bare = ben::Val::MakeDict();
+            bare.Set("v", 2).Set("n", "Prueba A").Set("t", int64_t{1790000000}).Set("y", nine);
+            Check(OpenStatus(K, sealed(bare), gs, moved) && gs.icons.empty(), "hostile icons: records in a status that lists no game are all passed over");
+            // A title ID longer than eight bytes is read by its first eight, and that is the game.
+            d = dict();
+            d.Set("i", frc::Unhex(id2) + "more").Set("y", IconRecord(IconKey(id2), h1, 3000));
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.icons.size() == 1 && gs.icons[0].id == id2 && gs.gameId == id2,
+                  "hostile icons: a game is known by the eight bytes of its title ID that are read");
+            d.Set("i", frc::Unhex(id2).substr(0, 7));
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.icons.empty(), "hostile icons: a title ID cut short is no game an icon can belong to");
+        }
+    }
+}
+
 // ---- the protocol, several users of one module over a network in this process
 
 bool WaitFor(const std::function<bool()>& cond, double seconds) {
@@ -2562,6 +2924,7 @@ int main(int argc, char** argv) {
     Bencode();
     Formats();
     Pictures();
+    Icons();
     Stored(argv[0]);
     Protocol();
     printf("%d passed, %d failed\n", passed, failed);

@@ -50,6 +50,15 @@ struct GameTime {
 
 enum State { InMenu = 0, Playing = 1, SignedOff = 2 };
 
+// The small picture of a game a status lists (see "game icons" below): which
+// game (its title ID, 16 hex digits), the icon's hash (kPicHash bytes) and its
+// length in bytes.
+struct IconRef {
+    std::string id;
+    std::string hash;
+    uint32_t size = 0;
+};
+
 struct Status {
     std::string nick; // UTF-8
     int state = InMenu;
@@ -67,6 +76,13 @@ struct Status {
     // Whatever a caller of SetSelf puts here is dropped.
     std::string pic;
     uint32_t picSize = 0;
+    // And the icons of games this status lists (the one being played, or one
+    // of `games`) that friends can fetch, the most wanted first: filled in by
+    // the module too, and whatever a caller of SetSelf puts here is dropped.
+    // In a status that was read, every entry belongs to a game of that status
+    // that has a title ID, no game has two, and there are kIconMaxAnnounce at
+    // most.
+    std::vector<IconRef> icons;
 };
 
 // What anyone who has a code can learn about its owner.
@@ -219,6 +235,32 @@ std::string SealPicChunk(const std::string& key, const std::string& hash, int in
 // picture `hash`. `data` is at most kPicChunk bytes; whether it is as long as
 // that piece has to be is the caller's to check.
 bool OpenPicChunk(const std::string& key, const std::string& value, const std::string& hash, int index, std::string& data);
+
+// ---- game icons (also used by the tests) --------------------------------------
+
+// The icon of a game travels as a profile picture does: the same kind of JPEG
+// (PictureCheck), cut in the same sealed pieces (SealPicChunk), at the status'
+// place. Only games that have a console title ID get one: the picture of any
+// other program may be an image its user chose. The status announces them in
+// its key "y": one record of kIconRecord bytes per icon, the most wanted
+// first: kIconKey bytes that tie it to a game of that same status, the
+// icon's hash (kPicHash bytes) and its length (two bytes, high one first). A
+// reader of before icons existed reads its keys by name and passes over it.
+constexpr size_t kIconKey = 4;          // bytes that tie a record to a game of the same status
+constexpr size_t kIconRecord = kIconKey + kPicHash + 2;
+constexpr int kIconSend = 6;            // icons a writer announces at most
+constexpr int kIconMaxAnnounce = 8;     // records a reader takes from one status
+constexpr size_t kIconSendBytes = 3750; // the longest icon a writer sends (five pieces)
+constexpr size_t kIconMaxBytes = 4500;  // the longest icon a reader fetches (six pieces)
+// The bytes that stand for a game in a record: made from its title ID (16 hex
+// digits, either case). Empty when `idHex` is not one: such a game has no icon.
+std::string IconKey(const std::string& idHex);
+// Where piece `index` of the icon `hash` is stored, at the status' place: a
+// salt made from the hash under the status key, so that whoever holds the key
+// and reads the hash in the status can work it out, and a node that stores
+// the piece cannot tell which icon (and so which game) it is. Empty when the
+// key, the hash or the index is not as it must be.
+std::string IconSalt(const std::string& key, const std::string& hash, int index);
 
 // ---- the service ----------------------------------------------------------
 
