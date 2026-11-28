@@ -61,6 +61,12 @@ struct Status {
     // Filled in by the module: one mark (6 bytes) per friend a message waits
     // for (see SendMessage); only that friend can tell which one is theirs.
     std::vector<std::string> wake;
+    // Filled in by the module as well: the profile picture the user's friends
+    // can fetch (see "the picture" below). `pic` is the picture's hash
+    // (kPicHash bytes) or empty for none, `picSize` its length in bytes.
+    // Whatever a caller of SetSelf puts here is dropped.
+    std::string pic;
+    uint32_t picSize = 0;
 };
 
 // What anyone who has a code can learn about its owner.
@@ -157,6 +163,55 @@ bool OpenMessage(const PairKeys& k, const std::string& value, std::string& body)
 // different at every status (it depends on the status' time), and only
 // someone who holds the pair's keys can tell it is theirs.
 std::string WakeTag(const PairKeys& k, int64_t statusTime);
+
+// ---- the picture (also used by the tests) -----------------------------------
+
+// A profile picture travels as a small JPEG cut in pieces, each piece an item
+// of its own at the status' place, sealed with the status key: whoever can
+// read the status can read the picture, and nobody else. The status names the
+// picture by its hash and length (keys "x" and "z" of its body).
+constexpr size_t kPicHash = 16;        // bytes of the hash that names a picture
+constexpr size_t kPicChunk = 750;      // picture bytes in one piece
+constexpr int kPicMaxChunks = 8;       // pieces a reader fetches at most
+constexpr size_t kPicMinBytes = 125;   // no JPEG of the accepted kind is shorter
+constexpr size_t kPicMaxBytes = 6000;  // the longest picture a reader accepts
+constexpr size_t kPicSendBytes = 4500; // the longest picture a writer sends (six pieces)
+constexpr int kPicMinSide = 32, kPicMaxSide = 256; // pixels; pictures are square
+
+// SHA-256 of the bytes, cut to kPicHash.
+std::string PictureHash(const std::string& jpeg);
+// How many pieces a picture of `size` bytes takes.
+constexpr int PicChunks(size_t size) {
+    return static_cast<int>((size + kPicChunk - 1) / kPicChunk);
+}
+
+// True only for the one kind of JPEG friends exchange, told from the bytes
+// alone before any decoder sees them: kPicMinBytes to kPicMaxBytes long, from
+// the start mark to the end mark with nothing after; before the image data
+// only one JFIF header, 8-bit quantization tables, Huffman tables, a restart
+// interval and exactly one baseline frame (8 bits, square, kPicMinSide to
+// kPicMaxSide, three components, colour at half or full resolution); exactly
+// one scan over all three components, and nothing in its data but the image
+// (and restart marks when an interval was given). Progressive and arithmetic
+// pictures, metadata, comments, a second scan and every length that points
+// past the end are refused.
+bool PictureCheck(const std::string& jpeg);
+// For the writer: the same picture without what PictureCheck refuses but an
+// encoder may add (application segments, comments). False, and `out` empty,
+// when what is left does not pass PictureCheck.
+bool PictureCanon(const std::string& in, std::string& out);
+
+// Where piece `index` (0 to kPicMaxChunks - 1) is stored: this salt, at the status' place.
+std::string PicSalt(int index);
+// One piece, sealed with the status key. The same piece seals to the same
+// bytes, so it can be written again without anything changing. An all-zero
+// hash with no data marks a place as holding no picture any more. Empty when
+// the hash, the index or the length of the data is not as it must be.
+std::string SealPicChunk(const std::string& key, const std::string& hash, int index, const std::string& data);
+// False unless the value opens with the key and is piece `index` of the
+// picture `hash`. `data` is at most kPicChunk bytes; whether it is as long as
+// that piece has to be is the caller's to check.
+bool OpenPicChunk(const std::string& key, const std::string& value, const std::string& hash, int index, std::string& data);
 
 // ---- the service ----------------------------------------------------------
 
