@@ -637,6 +637,23 @@ namespace {
 
 // ---- the module's state ---------------------------------------------------
 
+// A picture of a friend's being fetched (not kept on disk): the profile
+// picture their status names, or the icon of a game it lists. Which one and
+// how long it is, the pieces read so far (an empty one is still to be read),
+// when the next read is due, how long the wait after a miss has become, and
+// whether a piece of it has been asked for yet.
+struct Fetch {
+    bool icon = false;
+    std::string hash;
+    uint32_t size = 0;
+    std::vector<std::string> parts;
+    double at = 0, delay = 0;
+    bool begun = false;
+};
+// Icons of one friend's that arrived whole and were refused: so many are
+// remembered, the latest ones.
+constexpr size_t kIconBadMost = 16;
+
 struct Mate {
     Friend f;
     std::string identity, dh;     // theirs
@@ -664,20 +681,23 @@ struct Mate {
     int msgRetries = 0;
     bool expect = false;
     double expectAt = 0;
-    // The fetching of the picture their status names (not kept on disk): which
-    // one and how long it is, the pieces read so far (an empty one is still to
-    // be read), when the next read is due and how long the wait after a miss
-    // has become. `getBegun`: a piece of this one has been asked for;
-    // `getBeganAt`: when the first piece of the last picture fetched from them
-    // was (another one is not begun for a while after that).
-    std::string getHash;
-    uint32_t getSize = 0;
-    std::vector<std::string> getParts;
-    double getAt = 0, getDelay = 0, getBeganAt = -1e18;
-    bool getBegun = false;
+    // What is being fetched from them (not kept on disk): at most one
+    // profile picture, the first entry when there is one, and the icons of
+    // their status that a page asked for (kIconMaxAnnounce at most). See
+    // SettlePictures. `getBeganAt`: when the first piece of the last profile
+    // picture fetched from them was asked for (another one is not begun for
+    // a while after that).
+    std::vector<Fetch> gets;
+    double getBeganAt = -1e18;
     // A picture of theirs that arrived whole and was not what its hash or a
-    // picture has to be: not fetched again.
+    // picture has to be: not fetched again. And so for icons.
     std::string picBad;
+    std::vector<std::string> iconBad;
+    // How many more icons of theirs may be begun right now, and when that
+    // was worked out: kIconMaxAnnounce at once, then one more every
+    // Tuning::iconStartSeconds. A friend whose status lists other icons every
+    // time costs so many reads and no more.
+    double iconTokens = kIconMaxAnnounce, iconTokenAt = 0;
 };
 
 struct Asking {
@@ -816,7 +836,12 @@ struct Owner {
     // A write that carries a piece of an icon, or a status that names one,
     // is on its way: stopped when the icons are taken back. See WithdrawIcons.
     bool iconFlying = false;
+    // The friends' icons a page asked for (WantPictures): the friend's code
+    // and the icon's hash, the most wanted first. Not kept on disk.
+    std::vector<std::pair<std::string, std::string>> want;
 };
+// How many a page can ask for at a time.
+constexpr size_t kWantMost = 64;
 
 // What the network is: the DHT, or (unit tests) a store inside this process.
 class Net {
@@ -923,11 +948,20 @@ struct Shared {
     bool inited = false, offline = false, memory = false, threadStarted = false;
     std::string dir;
     std::map<std::string, Owner> owners;
-    // Friends' pictures, by hash: every one some friend is shown with, and no
-    // other. Each has passed PictureCheck and has the hash it is filed under
-    // (offline test runs put in what they like: TestSetPicture). The same
-    // bytes are in <data>/friendpics, which only the module's thread touches.
+    // Friends' pictures, by hash: every profile picture some friend is shown
+    // with, every icon held that some friend's status lists, and no other.
+    // Each has passed PictureCheck and has the hash it is filed under
+    // (offline test runs put in what they like: TestSetPicture); the same
+    // content named by two friends is held once. The same bytes are in
+    // <data>/friendpics, which only the module's thread touches.
     std::map<std::string, std::string> pics;
+    // The order they came in (those read from the folder at the start
+    // first): when the folder is over its size, the oldest icon goes first.
+    std::map<std::string, uint64_t> picAge;
+    uint64_t picSerial = 0;
+    // Icons dropped for the folder's size though a page wanted them: not
+    // fetched again until there is room, or the pages want something else.
+    std::set<std::string> capDropped;
 
     Look look = Look::Idle;
     bool lookTaken = false;
@@ -1360,8 +1394,22 @@ std::string StorePath(const Shared& s) {
 // read from the network. Only the module's thread reads, writes or removes
 // them; the pages get the bytes from memory (PictureOf).
 
-// How many names of that folder are looked at (it holds one file per friend with a picture).
+// How many names of that folder are looked at (it holds one file per picture
+// or icon held; at their usual sizes the folder's cap is reached long before).
 constexpr size_t kPicFilesMost = 4096;
+// What a profile picture's fetch and an icon's have in common: see Fetch.
+Fetch* FetchOf(Mate& m, bool icon, const std::string& hash) {
+    for (Fetch& g : m.gets)
+        if (g.icon == icon && g.hash == hash) return &g;
+    return nullptr;
+}
+// Where a friend's icon stands in what the pages asked for (0: the most
+// wanted); kWantMost when nobody asked for it.
+size_t WantRank(const Owner& o, const std::string& code, const std::string& hash) {
+    for (size_t i = 0; i < o.want.size(); i++)
+        if (o.want[i].second == hash && o.want[i].first == code) return i;
+    return kWantMost;
+}
 
 std::string PicDir(const Shared& s) {
     return s.dir + kSlash + "friendpics";
@@ -1412,23 +1460,42 @@ void StorePicture(const Shared& s, const std::string& hash, const std::string& b
     if (!ok || !MoveOver(tmp, path)) RemoveFile(tmp);
 }
 
-// Brings what each friend is shown with in line with what their status names
-// and with the pictures held. Called with the lock, by the module's thread
-// only, once the folder has been read.
+// Brings what each friend is shown with, and what is being fetched from
+// them, in line with what their status says and with the pictures held.
+// Called with the lock, by the module's thread only, once the folder has
+// been read.
+// The profile picture:
 //   - The status names no picture: the disc, at once.
 //   - It names one that is held: that one.
 //   - It names another: the one shown before stays until the new one has
 //     arrived whole; its fetching is begun here (the pieces are read in
 //     section 6 of Run), for a user who shares.
 //   - It names one that arrived and was refused: the disc.
-// Every picture no friend is shown with any more is dropped from memory and
-// named in `gone` (the caller removes its file): a removed friend's, one that
-// was replaced, one that was taken back. True when something the pages show,
-// or friends.dat keeps, has changed.
+// The icons of the games their status lists:
+//   - One that is held (whoever it came from: the same bytes are the same
+//     icon) is there for the pages, and kept.
+//   - One that is not is fetched only if a page asked for that friend's
+//     (WantPictures), for a user who shares, and it was not refused before
+//     nor dropped for the folder's size.
+// Every picture no friend is shown with and no friend's status lists any
+// more is dropped from memory and named in `gone` (the caller removes its
+// file): a removed friend's, one that was replaced or taken back, the icon of
+// a game that left a status. And when what is held is more than
+// Tuning::pictureCacheBytes, icons are dropped until it is not: first those
+// no page asked for, the one that came first first; then those asked for,
+// the least wanted first. A profile picture a friend is shown with is never
+// dropped for that. True when something the pages show, or friends.dat
+// keeps, has changed.
 bool SettlePictures(Shared& s, std::vector<std::string>& gone) {
     bool changed = false;
-    std::set<std::string> used;
+    std::set<std::string> used, faces, busy;
+    // (An icon another friend is delivering piece after piece is not begun a second time.)
+    for (auto& kv : s.owners)
+        for (const Mate& m : kv.second.mates)
+            for (const Fetch& g : m.gets)
+                if (g.icon && g.begun && g.delay <= 0) busy.insert(g.hash);
     for (auto& kv : s.owners) {
+        const Owner& o = kv.second;
         for (Mate& m : kv.second.mates) {
             const Status& st = m.f.st;
             // (Only ever a hash of the right length for a picture a reader accepts: at most kPicMaxChunks pieces.)
@@ -1438,33 +1505,95 @@ bool SettlePictures(Shared& s, std::vector<std::string>& gone) {
             bool fetch = false;
             if (!names || st.pic == m.picBad) shown.clear();
             else if (s.pics.count(st.pic)) shown = st.pic;
-            else fetch = kv.second.sharing;
-            if (!fetch) {
-                m.getHash.clear();
-                m.getParts.clear();
-            } else if (m.getHash != st.pic || m.getSize != st.picSize) {
-                m.getHash = st.pic;
-                m.getSize = st.picSize;
-                m.getParts.assign(static_cast<size_t>(PicChunks(st.picSize)), std::string());
-                m.getAt = m.getDelay = 0;
-                m.getBegun = false;
+            else fetch = o.sharing;
+            // What is to be fetched from this friend from now on: a fetch
+            // under way for the same picture goes on, any other is given up.
+            std::vector<Fetch> gets;
+            auto carry = [&](bool icon, const std::string& hash, uint32_t size) {
+                for (const Fetch& g : gets)
+                    if (g.icon == icon && g.hash == hash) return;
+                Fetch* have = FetchOf(m, icon, hash);
+                if (have && have->size == size) {
+                    gets.push_back(std::move(*have));
+                    have->hash.clear();
+                    return;
+                }
+                if (icon && busy.count(hash)) return;
+                Fetch g;
+                g.icon = icon;
+                g.hash = hash;
+                g.size = size;
+                g.parts.assign(static_cast<size_t>(PicChunks(size)), std::string());
+                // (A profile picture is due at once; an icon after what was waiting already.)
+                g.at = icon ? frn::Now() : 0;
+                gets.push_back(std::move(g));
+            };
+            if (fetch) carry(false, st.pic, st.picSize);
+            size_t looked = 0;
+            for (const IconRef& r : st.icons) {
+                // (As a status that was read has them; a made-up friend of a test run may have anything.)
+                if (!m.f.known || ++looked > static_cast<size_t>(kIconMaxAnnounce) || r.hash.size() != kPicHash || r.size < kPicMinBytes || r.size > kIconMaxBytes)
+                    continue;
+                if (s.pics.count(r.hash)) {
+                    used.insert(r.hash);
+                    continue;
+                }
+                if (!o.sharing || WantRank(o, m.f.code, r.hash) >= kWantMost || s.capDropped.count(r.hash)) continue;
+                if (std::find(m.iconBad.begin(), m.iconBad.end(), r.hash) != m.iconBad.end()) continue;
+                carry(true, r.hash, r.size);
             }
+            m.gets.swap(gets);
             const std::string hex = shown.empty() ? std::string() : frc::Hex(shown);
             if (shown != m.shown || hex != m.f.pic) changed = true;
             m.shown = shown;
             m.f.pic = hex;
-            if (!shown.empty()) used.insert(shown);
+            if (!shown.empty()) used.insert(shown), faces.insert(shown);
         }
     }
+    size_t total = 0;
     for (auto it = s.pics.begin(); it != s.pics.end();) {
         if (used.count(it->first)) {
+            total += it->second.size();
             ++it;
             continue;
         }
         gone.push_back(it->first);
+        s.picAge.erase(it->first);
         it = s.pics.erase(it);
     }
-    return changed;
+    // (Room was made: what was dropped for the size may be fetched again.)
+    if (!gone.empty()) s.capDropped.clear();
+    if (total > s.tune.pictureCacheBytes) {
+        // The icons held, in the order they would go: not asked for by any
+        // page (by when they came), then asked for (the least wanted first).
+        struct Held {
+            bool wanted;
+            uint64_t order;
+            std::string hash;
+        };
+        std::vector<Held> held;
+        for (const auto& kv : s.pics) {
+            if (faces.count(kv.first)) continue;
+            size_t rank = kWantMost;
+            for (const auto& ov : s.owners)
+                for (size_t i = 0; i < ov.second.want.size() && i < rank; i++)
+                    if (ov.second.want[i].second == kv.first) rank = i;
+            const auto age = s.picAge.find(kv.first);
+            held.push_back({rank < kWantMost, rank < kWantMost ? kWantMost - rank : (age == s.picAge.end() ? 0 : age->second), kv.first});
+        }
+        std::sort(held.begin(), held.end(), [](const Held& a, const Held& b) { return a.wanted != b.wanted ? !a.wanted : a.order < b.order; });
+        if (s.capDropped.size() > 4 * kPicFilesMost) s.capDropped.clear();
+        for (const Held& h : held) {
+            if (total <= s.tune.pictureCacheBytes) break;
+            auto it = s.pics.find(h.hash);
+            total -= it->second.size();
+            gone.push_back(h.hash);
+            s.capDropped.insert(h.hash);
+            s.picAge.erase(h.hash);
+            s.pics.erase(it);
+        }
+    }
+    return changed || !gone.empty();
 }
 
 ben::Val CardVal(const Card& c) {
@@ -1842,7 +1971,10 @@ void Run(std::shared_ptr<Shared> sp) {
         return e.seed == o.seed && o.sharing && o.selfSet && !o.mates.empty() && o.dirty;
     };
     std::unique_lock<std::mutex> lk(s.m);
-    for (auto& kv : kept) s.pics.emplace(kv.first, std::move(kv.second));
+    for (auto& kv : kept) {
+        s.picAge[kv.first] = ++s.picSerial;
+        s.pics.emplace(kv.first, std::move(kv.second));
+    }
     for (;;) {
         // ---- 0. Friends' pictures: what each is shown with follows their
         // status and the pictures held (whatever happened since the last
@@ -2245,8 +2377,8 @@ void Run(std::shared_ptr<Shared> sp) {
                     m.readAt = 0;
                     if (m.key.empty()) m.noteReadAt = 0;
                     else s.refreshing++;
-                    // (A picture being fetched: its next piece now, without the wait a miss left.)
-                    m.getAt = m.getDelay = 0;
+                    // (A picture or an icon being fetched: its next piece now, without the wait a miss left.)
+                    for (Fetch& g : m.gets) g.at = g.delay = 0;
                 }
                 for (Asking& a : kv.second.sent) a.pollAt = now;
                 for (auto& x : kv.second.inboxAt) x.second = -1e9;
@@ -2405,43 +2537,95 @@ void Run(std::shared_ptr<Shared> sp) {
                 }
             }
         }
-        // A friend's picture: one fetch per friend, the most overdue first. One
-        // not yet begun waits until pictureChangeSeconds after that friend's
-        // last was begun: a friend whose status names another picture every
-        // time costs a handful of reads now and then, no more.
-        struct {
-            std::string owner, who;
+        // Friends' pictures and icons, for a user who shares. A profile
+        // picture: the most overdue first; one not yet begun waits until
+        // pictureChangeSeconds after that friend's last was begun: a friend
+        // whose status names another picture every time costs a handful of
+        // reads now and then, no more. An icon: of those due, the one the
+        // pages want most; one not yet begun waits while that friend's
+        // allowance of new icons is used up (see Mate::iconTokens).
+        struct Target {
+            std::string owner, who, hash;
+            bool icon = false;
             double due = 1e18;
-        } fetch;
+            size_t rank = 0;
+        } fetch, ifetch;
         double fetchSoonest = 1e18;
+        const double perIcon = tune.iconStartSeconds;
+        // (An icon one friend is delivering piece after piece is not begun from another meanwhile.)
+        std::set<std::string> arriving;
+        for (auto& kv : s.owners)
+            for (const Mate& m : kv.second.mates)
+                for (const Fetch& g : m.gets)
+                    if (g.icon && g.begun && g.delay <= 0) arriving.insert(g.hash);
         for (auto& kv : s.owners) {
             if (!kv.second.sharing) continue;
             for (const Mate& m : kv.second.mates) {
-                if (m.getHash.empty() || m.key.empty()) continue;
-                const double due = m.getBegun ? m.getAt : (std::max)(m.getAt, m.getBeganAt + tune.pictureChangeSeconds);
-                fetchSoonest = (std::min)(fetchSoonest, due);
-                if (due <= now && due < fetch.due) fetch.owner = kv.first, fetch.who = m.identity, fetch.due = due;
+                if (m.key.empty()) continue;
+                const double tokens = perIcon <= 0 ? kIconMaxAnnounce : (std::min)(static_cast<double>(kIconMaxAnnounce), m.iconTokens + (now - m.iconTokenAt) / perIcon);
+                for (const Fetch& g : m.gets) {
+                    if (g.icon && !g.begun && arriving.count(g.hash)) continue;
+                    double due = g.at;
+                    if (!g.begun && !g.icon) due = (std::max)(g.at, m.getBeganAt + tune.pictureChangeSeconds);
+                    if (!g.begun && g.icon && tokens < 1) due = (std::max)(g.at, now + (1 - tokens) * perIcon);
+                    fetchSoonest = (std::min)(fetchSoonest, due);
+                    if (due > now) continue;
+                    if (!g.icon) {
+                        if (due < fetch.due) fetch.owner = kv.first, fetch.who = m.identity, fetch.hash = g.hash, fetch.due = due;
+                        continue;
+                    }
+                    const size_t rank = WantRank(kv.second, m.f.code, g.hash);
+                    if (!ifetch.owner.empty() && (rank > ifetch.rank || (rank == ifetch.rank && due >= ifetch.due))) continue;
+                    ifetch.owner = kv.first, ifetch.who = m.identity, ifetch.hash = g.hash, ifetch.icon = true, ifetch.due = due, ifetch.rank = rank;
+                }
             }
         }
-        if (!fetch.owner.empty() && (piece.index < 0 || fetch.due < piece.due) && (pick.kind == 0 || sincePic >= 3)) {
+        // Which of the four, when it is their turn at all: a friend's
+        // profile picture or the own one's piece, whichever is due longer;
+        // then a friend's icon or the own icons' piece likewise.
+        int doing = 0; // 1: a friend's picture; 2: the own picture; 3: a friend's icon; 4: an own icon
+        if (pick.kind == 0 || sincePic >= 3) {
+            if (!fetch.owner.empty() && (piece.index < 0 || fetch.due < piece.due)) doing = 1;
+            else if (piece.index >= 0) doing = 2;
+            else if (!ifetch.owner.empty() && (ipiece.index < 0 || ifetch.due <= ipiece.due)) doing = 3;
+            else if (ipiece.index >= 0) doing = 4;
+        }
+        if (doing == 1 || doing == 3) {
             sincePic = 0;
-            Mate& m = *MateOf(s.owners[fetch.owner], fetch.who);
+            const Target& tgt = doing == 1 ? fetch : ifetch;
+            const bool icon = tgt.icon;
+            const char* const what = icon ? "icon" : "picture";
+            Mate& m = *MateOf(s.owners[tgt.owner], tgt.who);
+            Fetch* f = FetchOf(m, icon, tgt.hash);
+            if (!f) continue;
             // The first piece not read yet. Its length follows from the
-            // picture's, which the status gave: 1 to kPicMaxBytes, so at
-            // most kPicMaxChunks pieces of kPicChunk bytes or less.
+            // picture's, which the status gave: 1 to kPicMaxBytes (an icon's:
+            // to kIconMaxBytes), so at most kPicMaxChunks (kIconChunks)
+            // pieces of kPicChunk bytes or less.
             size_t i = 0;
-            while (i < m.getParts.size() && !m.getParts[i].empty()) i++;
-            const size_t n = m.getParts.size(), size = m.getSize;
-            if (i >= n || n != static_cast<size_t>(PicChunks(size)) || n > static_cast<size_t>(kPicMaxChunks)) {
-                m.getHash.clear(); // (never so: begun again from the status)
-                m.getParts.clear();
+            while (i < f->parts.size() && !f->parts[i].empty()) i++;
+            const size_t n = f->parts.size(), size = f->size;
+            if (i >= n || n != static_cast<size_t>(PicChunks(size)) || n > static_cast<size_t>(icon ? kIconChunks : kPicMaxChunks)) {
+                // (Never so: begun again from the status.)
+                m.gets.erase(m.gets.begin() + (f - m.gets.data()));
                 continue;
             }
             const size_t length = (std::min)(kPicChunk, size - kPicChunk * i);
-            if (!m.getBegun) m.getBegun = true, m.getBeganAt = now;
-            const std::string owner = fetch.owner, identity = m.identity, code = m.f.code, place = m.place, key = m.key, hash = m.getHash;
+            if (!f->begun) {
+                f->begun = true;
+                if (icon) {
+                    m.iconTokens = (perIcon <= 0 ? kIconMaxAnnounce : (std::min)(static_cast<double>(kIconMaxAnnounce), m.iconTokens + (now - m.iconTokenAt) / perIcon)) - 1;
+                    m.iconTokenAt = now;
+                } else {
+                    m.getBeganAt = now;
+                }
+            }
+            const std::string owner = tgt.owner, identity = m.identity, code = m.f.code, place = m.place, key = m.key, hash = f->hash;
             lk.unlock();
-            dht::GetResult g = get(place, PicSalt(static_cast<int>(i)), -1, 20);
+            // (An icon's place is made from its hash under the friend's status key.)
+            const std::string salt = icon ? IconSalt(key, hash, static_cast<int>(i)) : PicSalt(static_cast<int>(i));
+            dht::GetResult g;
+            if (!salt.empty()) g = get(place, salt, -1, 20);
             // Of what the nodes hold there, the value that opens with the
             // friend's status key as this piece of this picture and is as
             // long as this piece has to be. Anything else is passed over: an
@@ -2455,37 +2639,45 @@ void Run(std::shared_ptr<Shared> sp) {
                 data = d;
                 hit = true;
             }
-            Log(s, "get picture from=" + code + " piece=" + std::to_string(i) + "/" + std::to_string(n) + " reached=" + std::to_string(g.reached) +
-                       " found=" + std::to_string(hit ? 1 : 0) + " values=" + std::to_string(g.items.size()) + " queries=" + std::to_string(g.queried) +
-                       " seconds=" + std::to_string(g.seconds));
+            Log(s, std::string("get ") + what + " from=" + code + (icon ? " hash=" + frc::Hex(hash.substr(0, 4)) : "") + " piece=" + std::to_string(i) + "/" +
+                       std::to_string(n) + " reached=" + std::to_string(g.reached) + " found=" + std::to_string(hit ? 1 : 0) + " values=" +
+                       std::to_string(g.items.size()) + " queries=" + std::to_string(g.queried) + " seconds=" + std::to_string(g.seconds));
             lk.lock();
             auto oit = s.owners.find(owner);
             Mate* mm = oit != s.owners.end() ? MateOf(oit->second, identity) : nullptr;
-            // (Nothing if the friend is gone, or their status names another picture by now.)
-            if (!mm || mm->getHash != hash || mm->getSize != size || mm->getParts.size() != n) continue;
+            Fetch* ff = mm ? FetchOf(*mm, icon, hash) : nullptr;
+            // (Nothing if the friend is gone, or their status names another
+            // picture by now, or no page wants the icon any more.)
+            if (!ff || ff->size != size || ff->parts.size() != n || !ff->parts[i].empty()) continue;
             if (!hit) {
                 // Not there (yet: the pieces follow the status after a start
                 // and at a new place), or not reached: again after a wait
                 // that doubles, and never given up for good.
-                mm->getDelay = mm->getDelay <= 0 ? tune.pictureRetrySeconds : (std::min)(2 * mm->getDelay, 90 * tune.pictureRetrySeconds);
-                mm->getAt = frn::Now() + mm->getDelay;
+                ff->delay = ff->delay <= 0 ? tune.pictureRetrySeconds : (std::min)(2 * ff->delay, 90 * tune.pictureRetrySeconds);
+                ff->at = frn::Now() + ff->delay;
                 continue;
             }
-            mm->getParts[i] = data;
-            mm->getDelay = 0;
-            mm->getAt = frn::Now();
+            ff->parts[i] = data;
+            ff->delay = 0;
+            ff->at = frn::Now();
             if (i + 1 < n) continue;
             // All of it: taken only if it is as long as the status said, has
             // the hash the status named and is the one kind of JPEG friends
             // exchange (told from the bytes: no decoder has seen them).
             std::string whole;
-            for (const std::string& part : mm->getParts) whole += part;
-            mm->getHash.clear();
-            mm->getParts.clear();
-            const bool good = whole.size() == size && frc::SameBytes(PictureHash(whole), hash) && PictureCheck(whole);
-            Log(s, "picture from=" + code + " hash=" + frc::Hex(hash.substr(0, 4)) + " bytes=" + std::to_string(whole.size()) + (good ? " taken" : " refused"));
+            for (const std::string& part : ff->parts) whole += part;
+            mm->gets.erase(mm->gets.begin() + (ff - mm->gets.data()));
+            const bool good = whole.size() == size && whole.size() <= (icon ? kIconMaxBytes : kPicMaxBytes) && frc::SameBytes(PictureHash(whole), hash) &&
+                              PictureCheck(whole);
+            Log(s, std::string(what) + " from=" + code + " hash=" + frc::Hex(hash.substr(0, 4)) + " bytes=" + std::to_string(whole.size()) + (good ? " taken" : " refused"));
             if (!good) {
-                mm->picBad = hash; // (the disc; not fetched again)
+                // (The disc, or no icon; not fetched again from this friend.)
+                if (icon) {
+                    if (mm->iconBad.size() >= kIconBadMost) mm->iconBad.erase(mm->iconBad.begin());
+                    mm->iconBad.push_back(hash);
+                } else {
+                    mm->picBad = hash;
+                }
                 continue;
             }
             lk.unlock();
@@ -2493,10 +2685,12 @@ void Run(std::shared_ptr<Shared> sp) {
             lk.lock();
             // (Shown at the top of the next pass, or dropped there if the
             // friend is gone or names another by now.)
+            if (!s.pics.count(hash)) s.picAge[hash] = ++s.picSerial;
             s.pics[hash] = whole;
+            s.version++;
             continue;
         }
-        if (piece.index >= 0 && (pick.kind == 0 || sincePic >= 3)) {
+        if (doing == 2) {
             sincePic = 0;
             Owner& o = s.owners[piece.owner];
             const int i = piece.index, n = PicChunks(o.pic.size());
@@ -2584,7 +2778,7 @@ void Run(std::shared_ptr<Shared> sp) {
             if (save) Save(s);
             continue;
         }
-        if (ipiece.index >= 0 && (pick.kind == 0 || sincePic >= 3)) {
+        if (doing == 4) {
             sincePic = 0;
             Owner& o = s.owners[ipiece.owner];
             IconUp* u = IconUpOf(o, ipiece.hash);
@@ -2676,7 +2870,7 @@ void Run(std::shared_ptr<Shared> sp) {
             double wait = (std::max)(0.02, (std::min)(1.0, soonest - now));
             if (piece.index < 0) wait = (std::min)(wait, (std::max)(0.02, pieceSoonest - now));
             if (ipiece.index < 0) wait = (std::min)(wait, (std::max)(0.02, ipieceSoonest - now));
-            if (fetch.owner.empty()) wait = (std::min)(wait, (std::max)(0.02, fetchSoonest - now));
+            if (fetch.owner.empty() && ifetch.owner.empty()) wait = (std::min)(wait, (std::max)(0.02, fetchSoonest - now));
             // (An empty piece is due whether its user shares or not; one that
             // waits for its user's status is covered by that status below.)
             if (blank.owner.empty()) wait = (std::min)(wait, (std::max)(0.02, blankSoonest - now));
@@ -2782,7 +2976,8 @@ void Run(std::shared_ptr<Shared> sp) {
                             // not: a version of before pictures read it and
                             // kept it without that.)
                             if (!mm->f.known || best.time > mm->f.st.time ||
-                                (best.time == mm->f.st.time && mm->f.st.pic.empty() && !best.pic.empty())) {
+                                (best.time == mm->f.st.time && mm->f.st.pic.empty() && !best.pic.empty()) ||
+                                (best.time == mm->f.st.time && mm->f.st.icons.empty() && !best.icons.empty())) {
                                 // A message waits for us there: read at once.
                                 if (!best.wake.empty() && !mm->shared.empty()) {
                                     const std::string tag = WakeTag(PairKeysOf(mm->shared, mm->identity), best.time);
@@ -3093,8 +3288,40 @@ std::vector<Friend> List(const std::string& owner) {
     std::lock_guard<std::mutex> lk(sp->m);
     std::vector<Friend> out;
     if (Owner* o = Find(*sp, owner))
-        for (const Mate& m : o->mates) out.push_back(m.f);
+        for (const Mate& m : o->mates) {
+            out.push_back(m.f);
+            // The icons of the games their status lists, and whether each is held.
+            size_t looked = 0;
+            for (const IconRef& r : m.f.st.icons) {
+                if (++looked > static_cast<size_t>(kIconMaxAnnounce) || r.hash.size() != kPicHash || !TitleId(r.id)) continue;
+                FriendIcon icon;
+                icon.id = LowerId(r.id);
+                icon.pic = frc::Hex(r.hash);
+                icon.ready = sp->pics.count(r.hash) != 0;
+                out.back().icons.push_back(std::move(icon));
+            }
+        }
     return out;
+}
+
+void WantPictures(const std::string& owner, const std::vector<std::pair<std::string, std::string>>& codeAndPic) {
+    std::vector<std::pair<std::string, std::string>> want;
+    size_t looked = 0;
+    for (const auto& w : codeAndPic) {
+        if (++looked > 4 * kWantMost || want.size() >= kWantMost) break;
+        const std::string hash = w.second.size() == 2 * kPicHash ? frc::Unhex(w.second) : std::string();
+        if (!ValidCode(w.first) || hash.size() != kPicHash) continue;
+        if (std::find(want.begin(), want.end(), std::make_pair(w.first, hash)) != want.end()) continue;
+        want.emplace_back(w.first, hash);
+    }
+    auto& sp = G();
+    std::lock_guard<std::mutex> lk(sp->m);
+    Owner* o = Find(*sp, owner);
+    if (!o || o->want == want) return;
+    o->want = std::move(want);
+    // (What was dropped for the folder's size may be what is wanted most now.)
+    sp->capDropped.clear();
+    Kick(sp);
 }
 
 void Remove(const std::string& owner, const std::string& code) {
