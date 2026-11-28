@@ -13658,14 +13658,23 @@ struct UNote {
     int bullet = 0; // 1: a "◆" line, 2: its continuation
 };
 struct URow {
-    enum Kind { Head, Item, Para, Small, Gap } kind = Item;
+    // Played: a game of a friend's history, laid out as a row of the user's
+    // own (DrawUserProfile): the game's picture, its name (`label`) and the
+    // play time (`value`) under it.
+    enum Kind { Head, Item, Para, Small, Gap, Played } kind = Item;
     std::wstring label, value;
     bool picture = false;            // the value is the user's picture
     std::vector<std::wstring> lines; // Para: the text, wrapped
     std::vector<UNote> notes;        // the grey explanation under the row
     std::function<void()> act;
     float y = 0, h = 0;
-    bool Focusable() const { return kind == Item; }
+    // Played: whose history (alive while the rows are drawn), the game's title
+    // ID as their status gave it (may be empty or anything at all), and
+    // whether no game of theirs has more play time (the line is in the accent colour).
+    const friends::Friend* who = nullptr;
+    std::string gameId;
+    bool most = false;
+    bool Focusable() const { return kind == Item || kind == Played; }
 };
 
 // Measured on walkthrough.mp4, 314.7-320.6 s, in layout units (px / 1.5):
@@ -13678,6 +13687,10 @@ constexpr float kUNoteTop = 20.33f, kUNotePitch = 26.67f, kUNoteEnd = 44.33f;
 constexpr float kUParaTop = 16, kUParaPitch = 33.33f, kUParaNote = 35.33f, kUParaEnd = 11.33f;
 constexpr float kULabel = 22, kUValue = 21, kUHead = 19.5f, kUNote = 17.6f;
 constexpr float kUTextW = 651; // labels and notes run from x 728 to 1704 px
+// A row of a friend's history: as high as one of the user's own (kUserRowH below, 139 px).
+constexpr float kUPlayedH = Px(139);
+// The picture of a game in a friend's history (ui_friends.inc).
+void DrawFriendGameArt(const friends::Friend& f, const std::string& titleId, float x, float y, float size);
 
 std::vector<UNote> WrapNote(const std::wstring& noteEs) {
     const std::wstring note = lang::Tr(noteEs); // whole, before it is cut into lines
@@ -13818,6 +13831,7 @@ float LayoutURows(std::vector<URow>& rows) {
             break;
         case URow::Small: r.h = 40; break;
         case URow::Gap: r.h = kUGap; break;
+        case URow::Played: r.h = kUPlayedH; break;
         }
         y += r.h;
     }
@@ -13961,6 +13975,33 @@ void DrawUserRows(std::vector<URow>& rows, int u, bool live) {
             Text(r.label, L.rowX, ry + 5, L.rowW - 16, 30, kUNote, T.sub, Right);
             break;
         case URow::Gap: break;
+        case URow::Played: {
+            // The numbers of a row of the user's own history (DrawUserProfile):
+            // the outline 5 px above the rule over the row and 6 below the
+            // one under it, the picture 112 px square with square corners
+            // from 14 px under the rule, the name and one line under it.
+            bool focused = live && userInRows && idx == userRow;
+            const CursorRect frame = {bx, Snap(ry) - Px(2), bw, kUPlayedH + Px(5), L.radius};
+            HRule(L.rowX, L.rowX + L.rowW, ry, T.sep);
+            HRule(L.rowX, L.rowX + L.rowW, ry + kUPlayedH, T.sep);
+            if (focused) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
+            if (r.who) DrawFriendGameArt(*r.who, r.gameId, L.rowX + 16, Snap(ry) + Px(14), Px(112));
+            Text(r.label, L.rowX + 112.67f, ry + 12, 550, 36, 24.5f, T.text);
+            Text(L"Tiempo de juego: " + r.value, L.rowX + 112.67f, ry + 50, 550, 28, 17.8f, r.most ? T.accent : T.sub);
+            if (focused) {
+                CursorFill(T.focusBg);
+                Cursor(frame.x, frame.y, frame.w, frame.h, frame.r);
+            }
+            if (live)
+                AddHit(L.rowX, ry, L.rowW, kUPlayedH, [idx] {
+                    bool was = userInRows && userRow == idx;
+                    userInRows = true;
+                    userRow = idx;
+                    if (was) OnButtonImpl(Btn::A);
+                    else PlaySfx(Sfx::Move);
+                });
+            break;
+        }
         }
     }
     PopClip();
