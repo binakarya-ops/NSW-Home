@@ -251,6 +251,28 @@ void SetPictureOn(const std::string& owner, bool on);
 // itself, whatever it is handed; a page asks this to know whether making a
 // picture is worth the work.
 bool PictureWanted(const std::string& owner);
+// Hands over the user's picture as its friends are to get it: a JPEG that
+// passes PictureCheck, kPicSendBytes at most (PictureCanon makes an encoder's
+// output fit). Empty: the user has none (a disc), and one sent before is
+// taken back. False when the bytes are refused; nothing changes then, a
+// picture handed over before stays the user's. The bytes are held in memory
+// only, never in friends.dat, and are handed over again after every start.
+//
+// What goes out, and when (only ever while PictureWanted is true, the user
+// has at least one friend and a status is set):
+//   - A new picture's pieces are all stored first; only then does the status
+//     name it. Until then the status goes on naming the one before.
+//   - After a start, and after the status has moved to a new place (a friend
+//     was removed), the status names the picture it named before at once and
+//     the pieces are written right after: friends hold it already.
+//   - Every piece is written again every Tuning::pictureSeconds.
+//   - The moment the user stops sharing, turns the switch off, is back under
+//     terms that do not name the picture or hands over no picture, the status
+//     stops naming it and every place that held a piece is written over with
+//     an empty one. (What a friend has already fetched stays with them.)
+//   - The "signing off" status written at exit still names the picture, so
+//     that friends keep it while the user is away.
+bool SetPicture(const std::string& owner, const std::string& jpeg);
 
 // The status of a user; published (while the user shares and has friends)
 // whenever it changes and every ten minutes. `time` is filled in here.
@@ -329,6 +351,7 @@ struct Tuning {
     double resendSeconds = 1800;   // a request still waiting written again
     double messageSeconds = 4;     // a friend's message place read this often while an answer is awaited
     double wakeSeconds = 900;      // how long the status carries the mark of a message written
+    double pictureSeconds = 1800;  // each piece of the own picture written again
 };
 void SetTuning(const Tuning& t);
 // One line per network operation, from the module's thread.

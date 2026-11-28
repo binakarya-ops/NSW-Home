@@ -565,11 +565,15 @@ struct Asking {
 
 // Writes that have to happen whatever else goes on: kind 1, a withdrawn
 // request's notice into its recipient's inbox; 2, "the friendship is over"
-// in our note to someone; 3, "moved" at a status place no longer used.
+// in our note to someone; 3, "moved" at a status place no longer used; 4, an
+// empty piece over each place that held a piece of a picture taken back: the
+// places `from` to `from + left - 1` at `seed`, the highest first, under the
+// number `time`. (At most one of kind 4 per place: see QueueBlanks.)
 struct Errand {
     int kind = 0;
     Card to;
     std::string seed, key;
+    int from = 0;
     int left = 1;
     int64_t time = 0;
     double at = 0;
@@ -609,6 +613,25 @@ struct Owner {
     std::string liveSeed, liveKey;
     int64_t statusTime = 0; // of the last status written: the next one is always later
     Status liveSt;
+    // The picture. What SetPicture handed over and its hash (not kept on disk):
+    std::string pic, picHash;
+    // The picture the status names, by hash and length: one whose pieces were
+    // all stored. Empty whenever PictureAllowed is false.
+    std::string annHash;
+    uint32_t annSize = 0;
+    // The number pieces are written under (it only ever goes up); the place
+    // (its seed) where pieces may lie, the picture that number stands for
+    // there, and how many places from p0 on may hold one. All kept on disk.
+    int64_t picSeq = 0;
+    std::string picSeed, picFor;
+    int picPlaces = 0;
+    // The writing of the pieces (not kept on disk): for which picture and
+    // place the rest holds; per piece whether it was stored, under which
+    // number, and when it is written next.
+    std::string upHash, upSeed;
+    bool upOk[kPicMaxChunks] = {};
+    int64_t upSeq[kPicMaxChunks] = {};
+    double upAt[kPicMaxChunks] = {};
 };
 
 // What the network is: the DHT, or (unit tests) a store inside this process.
@@ -768,6 +791,51 @@ bool PictureAllowed(const Owner& o) {
     return o.sharing && o.terms >= kTermsVersion && o.picOn;
 }
 
+// Has the places `from` to `to - 1` at the user's status place of now written
+// over with empty pieces, under `seq`. Joined with what was still to be
+// written over there, so that there is one such errand per place at most.
+void QueueBlanks(Owner& o, int from, int to, int64_t seq) {
+    for (auto it = o.errands.begin(); it != o.errands.end();) {
+        if (it->kind == 4 && it->seed == o.seed) {
+            to = (std::max)(to, it->from + it->left);
+            it = o.errands.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    to = (std::min)(to, kPicMaxChunks);
+    if (from < 0 || to <= from || o.seed.size() != 32 || o.key.size() != 32) return;
+    Errand e;
+    e.kind = 4;
+    e.seed = o.seed;
+    e.key = o.key;
+    e.from = from;
+    e.left = to - from;
+    e.time = seq;
+    o.errands.push_back(e);
+}
+
+// Takes the user's picture back: the status stops naming it at once (the
+// caller sees to its being written) and every place that may hold a piece is
+// written over with an empty one, under a number above the pieces'. The
+// bytes handed over stay in memory. Pieces at a place the status has left
+// (a friend was removed) are not touched: nobody is given that place any
+// more, and they expire there.
+void WithdrawPicture(Owner& o) {
+    if (!o.annHash.empty()) {
+        o.annHash.clear();
+        o.annSize = 0;
+        o.dirty = true;
+        o.dirtyAt = frn::Now();
+    }
+    if (o.picSeed == o.seed && o.picPlaces > 0) QueueBlanks(o, 0, o.picPlaces, ++o.picSeq);
+    o.picSeed.clear();
+    o.picFor.clear();
+    o.picPlaces = 0;
+    o.upHash.clear();
+    o.upSeed.clear();
+}
+
 Mate* MateOf(Owner& o, const std::string& identity) {
     for (Mate& m : o.mates)
         if (m.identity == identity) return &m;
@@ -898,6 +966,11 @@ void Save(Shared& s) {
         u.Set("g", o.gen).Set("gk", o.key).Set("gs", o.seed);
         // (Two keys a version of before does not know and passes over.)
         u.Set("tv", o.terms).Set("px", o.picOn ? 1 : 0);
+        // The picture: what the status names, the pieces' number, and where
+        // pieces may lie. Never the picture itself.
+        if (!o.annHash.empty()) u.Set("ph", o.annHash).Set("pz", static_cast<int64_t>(o.annSize));
+        if (o.picSeq > 0) u.Set("pq", o.picSeq);
+        if (!o.picSeed.empty()) u.Set("pd", o.picSeed).Set("pu", o.picFor).Set("pn", o.picPlaces);
         ben::Val f = ben::Val::MakeList();
         for (const Mate& m : o.mates) {
             Card c;
@@ -923,8 +996,10 @@ void Save(Shared& s) {
         for (const auto& x : o.declined) d.list.push_back(ben::Val::MakeDict().Set("i", x.first).Set("t", x.second));
         u.Set("d", std::move(d));
         ben::Val e = ben::Val::MakeList();
-        for (const Errand& x : o.errands)
+        for (const Errand& x : o.errands) {
             e.list.push_back(CardVal(x.to).Set("k", x.kind).Set("sd", x.seed).Set("ky", x.key).Set("l", x.left).Set("t", x.time));
+            if (x.kind == 4) e.list.back().Set("fr", x.from);
+        }
         u.Set("e", std::move(e));
         users.Set(kv.first, std::move(u));
     }
@@ -973,6 +1048,19 @@ void Load(Shared& s) {
             o.gen = u.Int_("g");
             o.key = u.Str_("gk");
             o.seed = u.Str_("gs");
+            // The picture's keys, each only as the module writes it.
+            const int64_t pz = u.Int_("pz"), pn = u.Int_("pn");
+            if (u.Str_("ph").size() == kPicHash && pz >= 1 && pz <= static_cast<int64_t>(kPicMaxBytes)) {
+                o.annHash = u.Str_("ph");
+                o.annSize = static_cast<uint32_t>(pz);
+            }
+            // (Far below the largest number: one is added to it at times.)
+            o.picSeq = (std::min)(INT64_C(1) << 60, (std::max)(int64_t{0}, u.Int_("pq")));
+            if (u.Str_("pd").size() == 32 && u.Str_("pu").size() == kPicHash && pn >= 0 && pn <= kPicMaxChunks) {
+                o.picSeed = u.Str_("pd");
+                o.picFor = u.Str_("pu");
+                o.picPlaces = static_cast<int>(pn);
+            }
         }
         Complete(o);
         if (o.idSeed != u.Str_("id")) o.code.clear();
@@ -1029,10 +1117,19 @@ void Load(Shared& s) {
                 x.kind = static_cast<int>(e.Int_("k"));
                 x.seed = e.Str_("sd");
                 x.key = e.Str_("ky");
-                x.left = static_cast<int>(e.Int_("l", 1));
+                const int64_t left = e.Int_("l", 1), from = e.Int_("fr");
                 x.time = e.Int_("t");
-                if (x.kind >= 1 && x.kind <= 3 && x.left > 0) o.errands.push_back(x);
+                if (x.kind < 1 || x.kind > 4 || left < 1 || left > 1000) continue;
+                x.left = static_cast<int>(left);
+                if (x.kind == 4) {
+                    if (x.seed.size() != 32 || x.key.size() != 32 || from < 0 || from >= kPicMaxChunks || left > kPicMaxChunks - from) continue;
+                    x.from = static_cast<int>(from);
+                }
+                o.errands.push_back(x);
             }
+        // A file that names a picture for a user who may not show one (never
+        // written so by the module): taken back like any other.
+        if (!PictureAllowed(o)) WithdrawPicture(o);
         s.owners[kv.first] = std::move(o);
     }
 }
@@ -1125,6 +1222,7 @@ void Run(std::shared_ptr<Shared> sp) {
                    InboxSalt(day, slot), value, seq, 20);
     };
 
+    int sincePic = 0; // operations since a piece of a picture was last written (see 6 below)
     std::unique_lock<std::mutex> lk(s.m);
     for (;;) {
         net->SetRate(s.tune.queriesPerSecond);
@@ -1142,13 +1240,24 @@ void Run(std::shared_ptr<Shared> sp) {
             if (o.live && (quitting || !o.sharing)) {
                 Status st = o.liveSt;
                 st.state = SignedOff;
-                st.time = unow;
+                // (Later than the last status written, as every status is: a
+                // reader passes over one that is not newer than what it holds,
+                // and this one must be taken.)
+                st.time = (std::max)(unow, o.statusTime + 1);
+                o.statusTime = st.time;
                 st.game.clear();
+                // At exit the picture stays named, for friends to keep while
+                // the user is away; for a user who stopped sharing, or may not
+                // show one for any other reason, it is gone from here as well.
+                const bool named = PictureAllowed(o) && o.annHash.size() == kPicHash;
+                st.pic = named ? o.annHash : std::string();
+                st.picSize = named ? o.annSize : 0;
                 const std::string seed = o.liveSeed, key = o.liveKey;
                 o.live = false;
                 lk.unlock();
                 s.abortOp = false;
-                put("status state=2", seed, kStatusSalt, SealStatus(key, st, false, frc::RandomBytes(kNonce)), -1, quitting ? 2.5 : 8);
+                put("status state=2" + (st.pic.empty() ? "" : " pic=" + frc::Hex(st.pic.substr(0, 4))), seed, kStatusSalt,
+                    SealStatus(key, st, false, frc::RandomBytes(kNonce)), -1, quitting ? 2.5 : 8);
                 lk.lock();
                 did = true;
                 break;
@@ -1214,16 +1323,20 @@ void Run(std::shared_ptr<Shared> sp) {
                 s.lookResult = best;
                 s.version++;
             }
+            sincePic++;
             continue;
         }
 
         // ---- 3. Writes the user is waiting for, or that must happen.
         // Messages first (someone is waiting at the screen, maybe on both
         // sides), then errands, then our notes to friends, then new requests.
+        // (For a user who does not share, only the empty pieces over a picture
+        // taken back: turning sharing off is one way of taking it back.)
         for (auto& kv : s.owners) {
             Owner& o = kv.second;
-            if (!o.sharing) continue;
+            const bool on = o.sharing;
             for (Mate& m : o.mates) {
+                if (!on) break;
                 if (!m.msgDirty || m.msgWriteAt > now || m.shared.empty()) continue;
                 const PairKeys pk = PairKeysOf(m.shared, o.idPub);
                 const std::string owner = kv.first, identity = m.identity, code = m.f.code, body = m.msgOut;
@@ -1257,12 +1370,14 @@ void Run(std::shared_ptr<Shared> sp) {
             }
             if (did) break;
             for (size_t i = 0; i < o.errands.size() && !did; i++) {
-                if (o.errands[i].at > now) continue;
+                if (o.errands[i].at > now || (!on && o.errands[i].kind != 4)) continue;
                 Errand e = o.errands[i];
                 const std::string owner = kv.first, idSeed = o.idSeed, idPub = o.idPub, dhSecret = o.dhSecret;
-                Card me = CardOf(o);
+                Card me;
+                if (e.kind == 1) me = CardOf(o);
                 lk.unlock();
                 bool ok = false;
+                const int piece = e.from + e.left - 1;
                 if (e.kind == 1) {
                     Envelope env;
                     env.kind = 2;
@@ -1287,10 +1402,27 @@ void Run(std::shared_ptr<Shared> sp) {
                     st.state = SignedOff;
                     st.time = UnixNow();
                     ok = put("status moved", e.seed, kStatusSalt, SealStatus(e.key, st, true, frc::RandomBytes(kNonce)), -1, 20);
+                } else if (e.kind == 4) {
+                    const std::string value = SealPicChunk(e.key, std::string(kPicHash, '\0'), piece, "");
+                    ok = !value.empty() && put("picture blank piece=" + std::to_string(piece), e.seed, PicSalt(piece), value, e.time, 20);
                 }
                 lk.lock();
                 auto oit = s.owners.find(owner);
-                if (oit != s.owners.end()) {
+                if (oit != s.owners.end() && e.kind == 4) {
+                    Owner& p = oit->second;
+                    // (Above this, and above whatever number the write had to take, goes the next picture.)
+                    p.picSeq = (std::max)(p.picSeq, lastSeq[frc::Ed25519Public(e.seed) + PicSalt(piece)]);
+                    // One place after the other, without waiting in between;
+                    // nothing if the errand was replaced meanwhile (that one starts over).
+                    for (auto it = p.errands.begin(); it != p.errands.end(); ++it) {
+                        if (it->kind != 4 || it->seed != e.seed || it->time != e.time || it->from != e.from || it->left != e.left) continue;
+                        if (ok) it->left--;
+                        it->at = frn::Now() + (ok ? 0 : 30);
+                        if (it->left <= 0) p.errands.erase(it);
+                        break;
+                    }
+                    Save(s);
+                } else if (oit != s.owners.end()) {
                     for (auto it = oit->second.errands.begin(); it != oit->second.errands.end(); ++it) {
                         if (it->kind != e.kind || it->to.identity != e.to.identity || it->seed != e.seed) continue;
                         // Repeated a few times, apart: one write can be missed
@@ -1305,6 +1437,7 @@ void Run(std::shared_ptr<Shared> sp) {
                 did = true;
             }
             if (did) break;
+            if (!on) continue;
             for (Mate& m : o.mates) {
                 if (!(m.noteDirty || m.noteWriteAt <= now) || m.shared.empty()) continue;
                 if (!m.noteDirty && m.noteWriteAt == 0) {
@@ -1369,7 +1502,10 @@ void Run(std::shared_ptr<Shared> sp) {
             }
             if (did) break;
         }
-        if (did) continue;
+        if (did) {
+            sincePic++;
+            continue;
+        }
 
         // ---- 4. The status: whenever it changes and every ten minutes, while
         // there is anyone to read it.
@@ -1388,16 +1524,19 @@ void Run(std::shared_ptr<Shared> sp) {
             o.statusTime = st.time;
             if (o.colour != -2) st.colour = o.colour;
             st.wake.clear();
-            // No picture is announced: nothing here sends one yet, and what a
-            // caller left in these two fields never goes out.
-            st.pic.clear();
-            st.picSize = 0;
+            // The picture: only one whose pieces were all stored, and only for
+            // a user who may show one. (What a caller left in these two fields
+            // never goes out: SetSelf has dropped it.)
+            const bool named = PictureAllowed(o) && o.annHash.size() == kPicHash;
+            st.pic = named ? o.annHash : std::string();
+            st.picSize = named ? o.annSize : 0;
             for (const Mate& m : o.mates)
                 if (m.msgState == MsgState::Stored && m.msgAt > 0 && unow - m.msgAt < tune.wakeSeconds && !m.shared.empty())
                     st.wake.push_back(WakeTag(PairKeysOf(m.shared, o.idPub), st.time));
             const std::string seed = o.seed, key = o.key, owner = kv.first;
             lk.unlock();
-            bool ok = put("status state=" + std::to_string(st.state), seed, kStatusSalt, SealStatus(key, st, false, frc::RandomBytes(kNonce)), -1, 20);
+            bool ok = put("status state=" + std::to_string(st.state) + (st.pic.empty() ? "" : " pic=" + frc::Hex(st.pic.substr(0, 4))), seed, kStatusSalt,
+                          SealStatus(key, st, false, frc::RandomBytes(kNonce)), -1, 20);
             lk.lock();
             auto oit = s.owners.find(owner);
             if (oit != s.owners.end()) {
@@ -1415,7 +1554,10 @@ void Run(std::shared_ptr<Shared> sp) {
             did = true;
             break;
         }
-        if (did) continue;
+        if (did) {
+            sincePic++;
+            continue;
+        }
 
         // ---- 5. Reads, the most overdue first.
         struct Pick {
@@ -1474,8 +1616,119 @@ void Run(std::shared_ptr<Shared> sp) {
                 }
             }
         }
+
+        // ---- 6. The own picture's pieces, one at a time: when nothing else
+        // is due, and otherwise after every third operation of another kind,
+        // so that neither holds the other up for long.
+        struct {
+            std::string owner;
+            int index = -1;
+            double due = 1e18;
+        } piece;
+        double pieceSoonest = 1e18;
+        for (auto& kv : s.owners) {
+            Owner& o = kv.second;
+            if (!PictureAllowed(o) || !o.selfSet || o.mates.empty() || o.pic.empty()) continue;
+            if (o.upHash != o.picHash || o.upSeed != o.seed) {
+                // Another picture, or another place: every piece is to be written.
+                o.upHash = o.picHash;
+                o.upSeed = o.seed;
+                for (int i = 0; i < kPicMaxChunks; i++) o.upOk[i] = false, o.upSeq[i] = -1, o.upAt[i] = 0;
+            }
+            for (int i = 0; i < PicChunks(o.pic.size()) && i < kPicMaxChunks; i++) {
+                if (o.upAt[i] <= now && o.upAt[i] < piece.due) piece.owner = kv.first, piece.index = i, piece.due = o.upAt[i];
+                pieceSoonest = (std::min)(pieceSoonest, o.upAt[i]);
+            }
+        }
+        if (piece.index >= 0 && (pick.kind == 0 || sincePic >= 3)) {
+            sincePic = 0;
+            Owner& o = s.owners[piece.owner];
+            const int i = piece.index, n = PicChunks(o.pic.size());
+            bool save = false;
+            if (o.picSeed != o.seed || o.picFor != o.picHash) {
+                // The number at this place stands for another picture, or for
+                // none: a new number, above every one used before (an empty
+                // piece's included). Only the same picture at the same place
+                // (after a start) goes under the number it had, and so as the
+                // very same bytes.
+                if (o.picSeed != o.seed) o.picPlaces = 0;
+                o.picSeq = (std::max)(unow, o.picSeq + 1);
+                o.picSeed = o.seed;
+                o.picFor = o.picHash;
+                // Empty pieces still to be written here would go over the new
+                // ones: only those beyond this picture's last piece stay due.
+                for (auto it = o.errands.begin(); it != o.errands.end();) {
+                    if (it->kind == 4 && it->seed == o.seed) {
+                        const int end = it->from + it->left;
+                        it->from = (std::max)(it->from, n);
+                        it->left = end - it->from;
+                        if (it->left <= 0) {
+                            it = o.errands.erase(it);
+                            continue;
+                        }
+                    }
+                    ++it;
+                }
+                save = true;
+            }
+            // (Noted before the piece is written: should the picture be taken
+            // back while it is on its way, this place is written over too.)
+            if (o.picPlaces < i + 1) o.picPlaces = i + 1, save = true;
+            if (save) Save(s);
+            const std::string owner = piece.owner, seed = o.seed, key = o.key, hash = o.picHash;
+            const std::string data = o.pic.substr(static_cast<size_t>(i) * kPicChunk, kPicChunk);
+            const int64_t seq = o.upSeq[i] >= 0 ? o.upSeq[i] : o.picSeq;
+            const size_t size = o.pic.size();
+            lk.unlock();
+            // (Written "again" every time: under one number a place only ever
+            // gets the same bytes, so a piece some nodes already hold is kept
+            // alive there and stored on the others.)
+            const std::string value = SealPicChunk(key, hash, i, data);
+            const bool ok = !value.empty() && put("picture piece=" + std::to_string(i) + "/" + std::to_string(n) + " bytes=" + std::to_string(data.size()),
+                                                  seed, PicSalt(i), value, seq, 20, true);
+            lk.lock();
+            auto oit = s.owners.find(owner);
+            if (oit == s.owners.end()) continue;
+            Owner& p = oit->second;
+            const int64_t wrote = lastSeq[frc::Ed25519Public(seed) + PicSalt(i)];
+            save = wrote > p.picSeq;
+            p.picSeq = (std::max)(p.picSeq, wrote);
+            // (Not if the picture, the place or the user's choice changed meanwhile.)
+            if (PictureAllowed(p) && p.upHash == hash && p.upSeed == seed && p.picHash == hash && p.seed == seed) {
+                if (ok) p.upOk[i] = true, p.upSeq[i] = wrote;
+                // Nodes drop a piece a couple of hours after its last write; a
+                // write that reached nobody is tried again soon.
+                p.upAt[i] = frn::Now() + (ok ? tune.pictureSeconds : 30);
+                bool all = true;
+                for (int k = 0; k < n; k++) all = all && p.upOk[k];
+                if (all && (p.annHash != hash || p.picPlaces > n)) {
+                    // Every piece is stored: now the status may name the
+                    // picture. Places a longer picture of before used beyond
+                    // this one's last piece are written over with empty ones.
+                    if (p.annHash != hash) {
+                        p.annHash = hash;
+                        p.annSize = static_cast<uint32_t>(size);
+                        p.dirty = true;
+                        p.dirtyAt = 0;
+                    }
+                    if (p.picPlaces > n) {
+                        QueueBlanks(p, n, p.picPlaces, p.picSeq);
+                        p.picPlaces = n;
+                    }
+                    save = true;
+                }
+            }
+            if (save) Save(s);
+            continue;
+        }
+
         if (pick.kind == 0) {
             double wait = (std::max)(0.02, (std::min)(1.0, soonest - now));
+            if (piece.index < 0) wait = (std::min)(wait, (std::max)(0.02, pieceSoonest - now));
+            // (An empty piece is due whether its user shares or not.)
+            for (auto& kv : s.owners)
+                for (const Errand& e : kv.second.errands)
+                    if (e.kind == 4) wait = (std::min)(wait, (std::max)(0.02, e.at - now));
             for (auto& kv : s.owners) {
                 const Owner& o = kv.second;
                 if (!o.sharing) continue;
@@ -1488,6 +1741,7 @@ void Run(std::shared_ptr<Shared> sp) {
             continue;
         }
 
+        sincePic++;
         Owner& o = s.owners[pick.owner];
         const std::string owner = pick.owner;
         if (pick.kind == 6) {
@@ -1871,6 +2125,7 @@ void SetSharing(const std::string& owner, bool on) {
     o.dirty = true;
     o.dirtyAt = frn::Now();
     o.cardDirty = true;
+    if (!PictureAllowed(o)) WithdrawPicture(o);
     Changed(sp);
 }
 
@@ -1936,6 +2191,7 @@ void SetTerms(const std::string& owner, int version) {
     version = (std::max)(version, 1);
     if (o.terms == version) return;
     o.terms = version;
+    if (!PictureAllowed(o)) WithdrawPicture(o);
     Changed(sp);
 }
 
@@ -1952,6 +2208,7 @@ void SetPictureOn(const std::string& owner, bool on) {
     Owner& o = OwnerOf(*sp, owner);
     if (o.picOn == on) return;
     o.picOn = on;
+    if (!PictureAllowed(o)) WithdrawPicture(o);
     Changed(sp);
 }
 
@@ -1960,6 +2217,32 @@ bool PictureWanted(const std::string& owner) {
     std::lock_guard<std::mutex> lk(sp->m);
     Owner* o = Find(*sp, owner);
     return o && PictureAllowed(*o);
+}
+
+bool SetPicture(const std::string& owner, const std::string& jpeg) {
+    auto& sp = G();
+    std::lock_guard<std::mutex> lk(sp->m);
+    Owner& o = OwnerOf(*sp, owner);
+    if (jpeg.empty()) {
+        // No picture: the one sent before, or being sent, is taken back.
+        o.pic.clear();
+        o.picHash.clear();
+        if (!o.annHash.empty() || !o.picSeed.empty()) {
+            WithdrawPicture(o);
+            Save(*sp);
+            Kick(sp);
+        }
+        return true;
+    }
+    if (jpeg.size() > kPicSendBytes || !PictureCheck(jpeg)) return false;
+    const std::string hash = PictureHash(jpeg);
+    if (hash == o.picHash) return true;
+    // Held for the network thread, which writes the pieces when and if the
+    // user may show a picture (section 6 of Run); nothing is decided here.
+    o.pic = jpeg;
+    o.picHash = hash;
+    Kick(sp);
+    return true;
 }
 
 void SetSelf(const std::string& owner, const Status& st) {
@@ -2037,7 +2320,7 @@ Sent SendRequest(const std::string& owner, const Card& to) {
     a.r.time = a.r.at = UnixNow();
     o.sent.push_back(a);
     // A request sent again after being withdrawn is a new one.
-    o.errands.erase(std::remove_if(o.errands.begin(), o.errands.end(), [&](const Errand& e) { return e.kind != 3 && e.to.identity == to.identity; }),
+    o.errands.erase(std::remove_if(o.errands.begin(), o.errands.end(), [&](const Errand& e) { return e.kind <= 2 && e.to.identity == to.identity; }),
                     o.errands.end());
     Changed(sp);
     return Sent::Sent;
