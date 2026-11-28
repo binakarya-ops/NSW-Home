@@ -9,6 +9,9 @@
 //   HKDF-SHA-256                RFC 5869, A.1 and A.3
 //   BEP 44                      the specification's two mutable-item examples
 //   bencoding; the card, request, note and status formats and their forgeries;
+//   the picture: its two keys in the status (and what a reader of before
+//   pictures makes of them), its pieces, and which bytes pass as a picture
+//   (real JPEG files in friends_test_pics.h, and hostile ones made from them);
 //   and the whole protocol between several users of one module over a network
 //   inside the process: request, accept, both see each other, removal,
 //   decline, withdrawal, two requests at once, someone who only has the code,
@@ -21,12 +24,16 @@
 #include "../src/fr_crypto.h"
 #include "../src/fr_dht.h"
 #include "../src/friends.h"
+#include "friends_test_pics.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <initializer_list>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -426,6 +433,510 @@ void Formats() {
     Check(!Online(f, 1000001), "online: not after signing off");
 }
 
+// ---- pictures: the status' two keys, the pieces, and which bytes pass as a picture
+
+template <size_t N> std::string Pic(const unsigned char (&a)[N]) {
+    return std::string(reinterpret_cast<const char*>(a), N);
+}
+std::string Bytes(std::initializer_list<int> list) {
+    std::string out;
+    for (int b : list) out += static_cast<char>(b);
+    return out;
+}
+// Where the nth segment with this marker starts (at its FF) among the
+// segments up to the scan's; npos when there is none.
+size_t Seg(const std::string& j, int marker, int nth = 0) {
+    size_t p = 2;
+    while (p + 4 <= j.size() && static_cast<unsigned char>(j[p]) == 0xFF) {
+        const int m = static_cast<unsigned char>(j[p + 1]);
+        if (m == marker && nth-- == 0) return p;
+        if (m == 0xDA) break;
+        p += 2 + static_cast<unsigned char>(j[p + 2]) * 256u + static_cast<unsigned char>(j[p + 3]);
+    }
+    return std::string::npos;
+}
+// Bytes a segment takes, marker included.
+size_t SegSize(const std::string& j, size_t at) {
+    return 2 + static_cast<unsigned char>(j[at + 2]) * 256u + static_cast<unsigned char>(j[at + 3]);
+}
+// Where the image data starts.
+size_t ScanData(const std::string& j) {
+    const size_t at = Seg(j, 0xDA);
+    return at + SegSize(j, at);
+}
+std::string With(std::string j, size_t at, int value) {
+    j[at] = static_cast<char>(value);
+    return j;
+}
+std::string Insert(std::string j, size_t at, const std::string& what) {
+    j.insert(at, what);
+    return j;
+}
+std::string Cut(std::string j, size_t at, size_t n) {
+    j.erase(at, n);
+    return j;
+}
+void Refused(const std::string& j, const std::string& what) {
+    std::string out = "x";
+    Check(!friends::PictureCheck(j), "picture: " + what + " is refused");
+    Check(!friends::PictureCanon(j, out) && out.empty(), "picture: " + what + " is not made into a picture either");
+}
+
+// A status body read by the rules of before pictures existed (DecodeBody as
+// it was then, names not clipped): what a friend who has not updated makes
+// of a status that announces a picture.
+bool OldDecodeBody(const std::string& body, friends::Status& st) {
+    using namespace friends;
+    ben::Val d;
+    if (!ben::Decode(body, d) || d.type != ben::Val::Dict || d.Int_("v") != 2) return false;
+    if (!d.Has("n", ben::Val::Str) || !d.Has("t", ben::Val::Int)) return false;
+    st = Status();
+    st.nick = d.Str_("n");
+    int64_t state = d.Int_("s");
+    st.state = state == Playing ? Playing : state == SignedOff ? SignedOff : InMenu;
+    st.time = d.Int_("t");
+    st.total = static_cast<uint64_t>((std::max)(int64_t{0}, d.Int_("p")));
+    int64_t colour = d.Int_("c", -1);
+    st.colour = colour >= 0 && colour < 64 ? static_cast<int>(colour) : -1;
+    st.game = d.Str_("g");
+    st.gameId = frc::Hex(d.Str_("i").substr(0, 8));
+    if (const ben::Val* l = d.Get("l"))
+        if (l->type == ben::Val::List)
+            for (const auto& g : l->list) {
+                if (g.type != ben::Val::List || g.list.size() != 3 || g.list[0].type != ben::Val::Str ||
+                    g.list[1].type != ben::Val::Str || g.list[2].type != ben::Val::Int)
+                    continue;
+                GameTime t;
+                t.id = frc::Hex(g.list[0].s.substr(0, 8));
+                t.name = g.list[1].s;
+                t.seconds = static_cast<uint64_t>((std::max)(int64_t{0}, g.list[2].i));
+                st.games.push_back(std::move(t));
+            }
+    if (const ben::Val* w = d.Get("w"))
+        if (w->type == ben::Val::List)
+            for (const auto& t : w->list)
+                if (t.type == ben::Val::Str && t.s.size() == 6 && st.wake.size() < 12) st.wake.push_back(t.s);
+    return true;
+}
+
+void Pictures() {
+    using namespace friends;
+    const std::string small = Pic(kPicSmall), full = Pic(kPicFull), restart = Pic(kPicRestart), real = Pic(kPicReal), real2 = Pic(kPicReal2);
+    const std::string K = frc::Sha256("status key one"), K2 = frc::Sha256("status key two"), nonce = H("000102030405060708090a0b");
+
+    // ---- the status' two keys
+    Status st;
+    st.nick = "Prueba A";
+    st.state = Playing;
+    st.game = "Juego de ejemplo";
+    st.gameId = "0100abcdef012345";
+    st.time = 1790000000;
+    st.total = 123456;
+    st.colour = 3;
+    st.games = {{"0100abcdef012345", "Juego de ejemplo", 100000}, {"", "Otro juego", 23456}};
+    st.wake = {"wake01"};
+    Status gs;
+    bool moved = true;
+    {
+        // A status of today: neither key is in it, and it reads as "no picture".
+        ben::Val d;
+        Check(ben::Decode(UnsealLike(K, "status", SealStatus(K, st, false, nonce).substr(1)), d) && !d.Get("x") && !d.Get("z") &&
+                  d.dict.size() == 10,
+              "status: without a picture the body has the keys it always had");
+        Check(OpenStatus(K, SealStatus(K, st, false, nonce), gs, moved) && gs.pic.empty() && gs.picSize == 0 && gs.game == st.game,
+              "status: one without a picture reads as having none");
+    }
+    const std::string hash = PictureHash(real);
+    Check(hash.size() == kPicHash && hash == frc::Sha256(real).substr(0, 16) && hash != PictureHash(real2), "picture: named by SHA-256 cut to 16 bytes");
+    st.pic = hash;
+    st.picSize = static_cast<uint32_t>(real.size());
+    const std::string withPic = SealStatus(K, st, false, nonce);
+    Check(OpenStatus(K, withPic, gs, moved) && !moved && gs.pic == hash && gs.picSize == real.size() && gs.nick == st.nick &&
+              gs.state == Playing && gs.game == st.game && gs.gameId == st.gameId && gs.total == st.total && gs.colour == 3 &&
+              gs.games.size() == 2 && gs.wake.size() == 1,
+          "status: the picture's hash and length come back with everything else");
+    {
+        ben::Val d;
+        const std::string body = UnsealLike(K, "status", withPic.substr(1));
+        Check(ben::Decode(body, d) && d.Str_("x") == hash && d.Int_("z") == static_cast<int64_t>(real.size()) && d.Int_("v") == 2 &&
+                  withPic[0] == 2,
+              "status: keys x and z, the format version unchanged");
+        Status old;
+        Check(OldDecodeBody(body, old) && old.nick == st.nick && old.state == Playing && old.game == st.game && old.gameId == st.gameId &&
+                  old.time == st.time && old.total == st.total && old.colour == 3 && old.games.size() == 2 &&
+                  old.games[0].name == "Juego de ejemplo" && old.games[1].seconds == 23456 && old.wake.size() == 1,
+              "status: a reader of before pictures still gets nickname, state, game and play time from it");
+    }
+    {
+        // The largest list of games: the picture's keys take the room of at most one game.
+        Status big = st;
+        big.nick = std::string(200, 'N');
+        big.wake.assign(12, "wakeup");
+        big.games.clear();
+        for (int i = 0; i < 80; i++)
+            big.games.push_back({"0100000000000" + std::to_string(100 + i), "Juego con un nombre bastante largo " + std::to_string(i),
+                                 1000000u - static_cast<unsigned>(i)});
+        const std::string sealed = SealStatus(K, big, false, nonce);
+        Status plain = big;
+        plain.pic.clear();
+        plain.picSize = 0;
+        Status gp;
+        ben::Val v(sealed);
+        Check(sealed.size() <= 800 && ben::Encode(v).size() <= dht::kMaxValue,
+              "status: with a picture and a full list of games still at most 800 bytes, 1000 allowed (" + std::to_string(sealed.size()) + ")");
+        Check(OpenStatus(K, sealed, gs, moved) && gs.pic == hash && gs.picSize == real.size() && gs.wake.size() == 12 &&
+                  OpenStatus(K, SealStatus(K, plain, false, nonce), gp, moved) && !gs.games.empty() && gs.games.size() + 1 >= gp.games.size() &&
+                  gs.games.size() <= gp.games.size(),
+              "status: the picture costs at most one game of the list");
+        Status old;
+        Check(OldDecodeBody(UnsealLike(K, "status", sealed.substr(1)), old) && old.games.size() == gs.games.size() && old.nick.size() == 60,
+              "status: and the full one is read by a reader of before as well");
+        printf("  a full status with a picture carries %zu games in %zu bytes (%zu without)\n", gs.games.size(), sealed.size(), gp.games.size());
+    }
+    {
+        // What the writer does not announce: a hash or a length that is not one.
+        Status bad = st;
+        ben::Val d;
+        bool none = true;
+        for (int i = 0; i < 5; i++) {
+            bad = st;
+            if (i == 0) bad.pic = hash.substr(0, 15);
+            if (i == 1) bad.pic = hash + "x";
+            if (i == 2) bad.picSize = 0;
+            if (i == 3) bad.picSize = static_cast<uint32_t>(kPicMaxBytes + 1);
+            if (i == 4) bad.pic.clear();
+            none = none && ben::Decode(UnsealLike(K, "status", SealStatus(K, bad, false, nonce).substr(1)), d) && !d.Get("x") && !d.Get("z");
+        }
+        Check(none, "status: a hash of another length or a length out of range is not written at all");
+    }
+    {
+        // What a reader makes of the two keys when they are not as they must be:
+        // the status is read, without a picture.
+        struct Case {
+            const char* what;
+            bool hasX, hasZ;
+            ben::Val x, z;
+        } cases[] = {
+            {"a hash of 15 bytes", true, true, ben::Val(hash.substr(0, 15)), ben::Val(int64_t{3000})},
+            {"a hash of 17 bytes", true, true, ben::Val(hash + "x"), ben::Val(int64_t{3000})},
+            {"an empty hash", true, true, ben::Val(std::string()), ben::Val(int64_t{3000})},
+            {"a hash that is a number", true, true, ben::Val(int64_t{16}), ben::Val(int64_t{3000})},
+            {"a hash that is a list", true, true, ben::Val::MakeList(), ben::Val(int64_t{3000})},
+            {"a length of 0", true, true, ben::Val(hash), ben::Val(int64_t{0})},
+            {"a length of 6001", true, true, ben::Val(hash), ben::Val(int64_t{6001})},
+            {"a negative length", true, true, ben::Val(hash), ben::Val(int64_t{-1})},
+            {"a length of 2^32 + 3000", true, true, ben::Val(hash), ben::Val(INT64_C(4294970296))},
+            {"the largest length there is", true, true, ben::Val(hash), ben::Val(INT64_MAX)},
+            {"a length that is text", true, true, ben::Val(hash), ben::Val("3000")},
+            {"a hash without a length", true, false, ben::Val(hash), ben::Val()},
+            {"a length without a hash", false, true, ben::Val(), ben::Val(int64_t{3000})},
+        };
+        for (const Case& c : cases) {
+            ben::Val d = ben::Val::MakeDict();
+            d.Set("v", 2).Set("n", "Prueba A").Set("s", 1).Set("t", int64_t{1790000000}).Set("p", 5).Set("c", 3).Set("g", "Juego");
+            if (c.hasX) d.Set("x", c.x);
+            if (c.hasZ) d.Set("z", c.z);
+            const std::string v = std::string(1, 2) + SealLike(K, "status", nonce, ben::Encode(d));
+            gs.pic = "left over";
+            gs.picSize = 7;
+            Check(OpenStatus(K, v, gs, moved) && gs.nick == "Prueba A" && gs.game == "Juego" && gs.pic.empty() && gs.picSize == 0,
+                  std::string("status: ") + c.what + " leaves the status without a picture, and still read");
+        }
+        ben::Val d = ben::Val::MakeDict();
+        d.Set("v", 2).Set("n", "Prueba A").Set("t", int64_t{1790000000}).Set("x", hash).Set("z", int64_t{6000});
+        Check(OpenStatus(K, std::string(1, 2) + SealLike(K, "status", nonce, ben::Encode(d)), gs, moved) && gs.pic == hash && gs.picSize == 6000,
+              "status: a length of 6000 is the longest taken");
+        d.Set("z", 1);
+        Check(OpenStatus(K, std::string(1, 2) + SealLike(K, "status", nonce, ben::Encode(d)), gs, moved) && gs.pic == hash && gs.picSize == 1,
+              "status: a length of 1 is the shortest");
+    }
+
+    // ---- the pieces
+    Check(PicSalt(0) == "p0" && PicSalt(7) == "p7" && PicChunks(1) == 1 && PicChunks(750) == 1 && PicChunks(751) == 2 &&
+              PicChunks(kPicSendBytes) == 6 && PicChunks(kPicMaxBytes) == kPicMaxChunks && PicChunks(real.size()) == 6 && PicChunks(real2.size()) == 2,
+          "piece: 750 bytes each under salts p0 to p7; 4500 bytes are six, 6000 are eight");
+    {
+        std::string back;
+        bool allOpen = true, allSmall = true, same = true, unreadable = true;
+        std::vector<std::string> sealed;
+        for (int i = 0; i < PicChunks(real.size()); i++) {
+            const std::string data = real.substr(static_cast<size_t>(i) * kPicChunk, kPicChunk);
+            sealed.push_back(SealPicChunk(K, hash, i, data));
+            std::string got;
+            allOpen = allOpen && OpenPicChunk(K, sealed.back(), hash, i, got) && got == data;
+            allSmall = allSmall && !sealed.back().empty() && sealed.back().size() <= 800 && ben::Encode(ben::Val(sealed.back())).size() <= dht::kMaxValue;
+            same = same && SealPicChunk(K, hash, i, data) == sealed.back();
+            unreadable = unreadable && sealed.back().find("JFIF") == std::string::npos && sealed.back().find(hash) == std::string::npos &&
+                         sealed.back().find(data.substr(0, 8)) == std::string::npos;
+            back += got;
+        }
+        Check(allOpen && back == real && PictureHash(back) == hash && PictureCheck(back), "piece: sealed, opened and put together again: the same picture");
+        Check(allSmall, "piece: each at most 800 bytes (" + std::to_string(sealed[0].size()) + "), 1000 allowed");
+        Check(same, "piece: the same piece seals to the same bytes (kept alive without a visible change)");
+        Check(unreadable, "piece: nothing readable in the stored bytes, not even which picture it is");
+        Check(sealed[0] != sealed[1] && sealed[0].substr(1, 12) != sealed[1].substr(1, 12) &&
+                  SealPicChunk(K, hash, 1, real.substr(0, kPicChunk)).substr(1, 12) != sealed[0].substr(1, 12),
+              "piece: another piece, or the same bytes as another piece, never under the same nonce");
+        std::string got = "x";
+        Check(!OpenPicChunk(K2, sealed[0], hash, 0, got) && got.empty(), "piece: does not open with another status key (after a new key, the old one opens nothing)");
+        Check(!OpenPicChunk(K, SealPicChunk(K2, hash, 0, real.substr(0, kPicChunk)), hash, 0, got), "piece: one sealed with another key is refused");
+        Check(!OpenPicChunk(K, sealed[0], hash, 1, got) && !OpenPicChunk(K, sealed[1], hash, 0, got) && !OpenPicChunk(K, sealed[5], hash, 7, got),
+              "piece: one piece does not pass for another (a node cannot move it to another salt)");
+        Check(!OpenPicChunk(K, sealed[0], PictureHash(real2), 0, got) && !OpenPicChunk(K, sealed[0], std::string(16, '\0'), 0, got) &&
+                  !OpenPicChunk(K, sealed[0], hash.substr(0, 15), 0, got) && !OpenPicChunk(K, sealed[0], hash + "x", 0, got),
+              "piece: one of another picture is refused");
+        Check(!OpenPicChunk(K, sealed[0], hash, -1, got) && !OpenPicChunk(K, sealed[0], hash, 8, got) && !OpenPicChunk(K, sealed[0], hash, 256, got),
+              "piece: no piece before the first or after the eighth");
+        bool anyOpened = false;
+        for (size_t at : {size_t{0}, size_t{1}, size_t{12}, size_t{13}, size_t{14}, size_t{30}, size_t{31}, size_t{400}, sealed[0].size() - 17,
+                          sealed[0].size() - 1}) {
+            std::string bad = sealed[0];
+            bad[at] ^= 0x01;
+            anyOpened = anyOpened || OpenPicChunk(K, bad, hash, 0, got);
+        }
+        Check(!anyOpened, "piece: any byte changed is refused");
+        anyOpened = false;
+        for (size_t n = 0; n < sealed[0].size(); n++) anyOpened = anyOpened || OpenPicChunk(K, sealed[0].substr(0, n), hash, 0, got);
+        Check(!anyOpened && !OpenPicChunk(K, std::string(), hash, 0, got) && !OpenPicChunk(K, sealed[0] + std::string(1, '\0'), hash, 0, got),
+              "piece: cut short at any length, or with a byte added, is refused");
+        // Made by someone who has the key (a friend), outside the format.
+        auto forge = [&](const std::string& plain) { return std::string(1, 2) + SealLike(K, "pic", nonce, plain); };
+        const std::string head = Bytes({1}) + hash + Bytes({0});
+        Check(OpenPicChunk(K, forge(head + std::string(750, 'd')), hash, 0, got) && got.size() == 750, "piece: 750 bytes of data are the most");
+        Check(forge(head + std::string(751, 'd')).size() == 798 && !OpenPicChunk(K, forge(head + std::string(751, 'd')), hash, 0, got) && got.empty(),
+              "piece: 751 bytes of data are refused");
+        Check(forge(head + std::string(753, 'd')).size() == 800 && !OpenPicChunk(K, forge(head + std::string(753, 'd')), hash, 0, got),
+              "piece: a value of 800 bytes with more data than a piece holds is refused");
+        Check(forge(head + std::string(754, 'd')).size() == 801 && !OpenPicChunk(K, forge(head + std::string(754, 'd')), hash, 0, got) &&
+                  !OpenPicChunk(K, forge(head + std::string(5000, 'd')), hash, 0, got),
+              "piece: a value of 801 bytes is refused");
+        Check(!OpenPicChunk(K, forge(Bytes({2}) + hash + Bytes({0}) + "data"), hash, 0, got) &&
+                  !OpenPicChunk(K, forge(Bytes({0}) + hash + Bytes({0}) + "data"), hash, 0, got),
+              "piece: another layout byte is refused");
+        Check(!OpenPicChunk(K, forge(Bytes({1}) + hash), hash, 0, got) && !OpenPicChunk(K, forge(Bytes({1})), hash, 0, got) &&
+                  !OpenPicChunk(K, forge(std::string()), hash, 0, got),
+              "piece: one too short to say which piece it is is refused");
+        Check(!OpenPicChunk(K, std::string(1, 1) + sealed[0].substr(1), hash, 0, got) && !OpenPicChunk(K, std::string(1, 3) + sealed[0].substr(1), hash, 0, got),
+              "piece: another format version is refused");
+        // The status and the pieces lie at the same place under the same key: neither passes for the other.
+        Check(!OpenStatus(K, sealed[0], gs, moved) && !OpenPicChunk(K, withPic, hash, 0, got) &&
+                  !OpenPicChunk(K, std::string(1, 2) + SealLike(K, "status", nonce, head + "data"), hash, 0, got),
+              "piece: a status is not a piece and a piece is not a status");
+        Check(SealPicChunk(K, hash.substr(0, 15), 0, "d").empty() && SealPicChunk(K, hash, 8, "d").empty() && SealPicChunk(K, hash, -1, "d").empty() &&
+                  SealPicChunk(K, hash, 0, std::string(751, 'd')).empty(),
+              "piece: none is made with a wrong hash, index or length");
+        // The mark that a place holds no picture any more.
+        const std::string blank = SealPicChunk(K, std::string(16, '\0'), 3, std::string());
+        Check(!blank.empty() && OpenPicChunk(K, blank, std::string(16, '\0'), 3, got) && got.empty() && !OpenPicChunk(K, blank, hash, 3, got),
+              "piece: the blank mark opens as no data of no picture, never as a piece of one");
+    }
+
+    // ---- which bytes pass as a picture
+    Check(PictureCheck(small) && PictureCheck(full) && PictureCheck(restart) && PictureCheck(real) && PictureCheck(real2),
+          "picture: baseline JPEGs pass (4:2:0, 4:4:4, with restart marks, 128 pixels)");
+    Refused(Pic(kPicProgressive), "a progressive JPEG (SOF2)");
+    Refused(Pic(kPicWide), "one that is not square (48x32)");
+    Refused(Pic(kPicGrey), "one of a single component");
+    Check(!PictureCheck(Pic(kPicMeta)), "picture: one with Exif data and a comment is refused");
+    const size_t sof = Seg(small, 0xC0), sos = Seg(small, 0xDA), data = ScanData(small), dqt = Seg(small, 0xDB), dht = Seg(small, 0xC4);
+    Check(sof != std::string::npos && sos != std::string::npos && dqt != std::string::npos && dht != std::string::npos && Seg(small, 0xE0) == 2 &&
+              Seg(restart, 0xDD) != std::string::npos && data < small.size() - 2,
+          "picture: the test finds the segments it changes");
+    // The frame. (FF C0, length, precision, height, width, components, then id, sampling, table of each.)
+    for (int m = 0xC1; m <= 0xCF; m++)
+        if (m != 0xC4) Refused(With(small, sof + 1, m), "a frame of kind " + frc::Hex(Bytes({m})));
+    Refused(With(With(With(With(small, sof + 5, 0xFF), sof + 6, 0xFF), sof + 7, 0xFF), sof + 8, 0xFF), "65535x65535");
+    Refused(With(With(With(With(small, sof + 5, 0), sof + 6, 0), sof + 7, 0), sof + 8, 0), "0x0");
+    Refused(With(With(small, sof + 6, 31), sof + 8, 31), "31x31");
+    Refused(With(With(With(With(small, sof + 5, 1), sof + 6, 1), sof + 7, 1), sof + 8, 1), "257x257");
+    Refused(With(small, sof + 6, 33), "32 wide and 33 high");
+    Refused(With(small, sof + 5, 1), "32 wide and 288 high");
+    Check(PictureCheck(With(With(With(With(small, sof + 5, 1), sof + 6, 0), sof + 7, 1), sof + 8, 0)), "picture: 256x256 is the largest that passes");
+    Refused(With(small, sof + 4, 12), "12 bits a sample");
+    Refused(With(small, sof + 4, 16), "16 bits a sample");
+    {
+        std::string four = small;
+        four[sof + 3] = 20;
+        four[sof + 9] = 4;
+        four.insert(sof + 19, Bytes({4, 0x11, 0}));
+        const size_t s4 = Seg(four, 0xDA);
+        four[s4 + 3] = 14;
+        four[s4 + 4] = 4;
+        four.insert(s4 + 11, Bytes({4, 0x00}));
+        Refused(four, "four components");
+        Refused(With(small, sof + 9, 4), "four components claimed in a frame of three");
+        Refused(With(small, sof + 9, 1), "one component claimed in a frame of three");
+    }
+    Refused(With(small, sof + 11, 0x21), "brightness at 2x1");
+    Refused(With(small, sof + 11, 0x12), "brightness at 1x2");
+    Refused(With(small, sof + 11, 0x44), "brightness at 4x4");
+    Refused(With(small, sof + 11, 0x00), "brightness at 0x0");
+    Refused(With(small, sof + 14, 0x22), "colour at 2x2");
+    Refused(With(small, sof + 17, 0x21), "colour at 2x1");
+    Refused(With(small, sof + 12, 4), "a component with quantization table 4");
+    Refused(With(small, sof + 12, 2), "a component with a quantization table that was not given");
+    Refused(With(small, sof + 13, static_cast<unsigned char>(small[sof + 10])), "two components of the same name");
+    Refused(Insert(small, sof, small.substr(sof, SegSize(small, sof))), "two frames");
+    Refused(Cut(small, sof, SegSize(small, sof)), "no frame");
+    Refused(With(small, sof + 3, 16), "a frame segment shorter than its components");
+    // The scan. (FF DA, length, components, then name and tables of each, first and last coefficient, bits.)
+    Refused(With(small, sos + 11, 1), "a scan that starts at coefficient 1");
+    Refused(With(small, sos + 12, 62), "a scan that ends at coefficient 62");
+    Refused(With(small, sos + 12, 0), "a scan of the first coefficient only");
+    Refused(With(small, sos + 13, 0x10), "a scan of some bits only");
+    Refused(With(small, sos + 13, 0x01), "a scan of all but the last bit");
+    Refused(With(small, sos + 4, 1), "a scan of one component");
+    Refused(With(small, sos + 5, 9), "a scan of a component the frame does not have");
+    Refused(With(small, sos + 6, 0x20), "a scan with Huffman table 2");
+    Refused(With(small, sos + 6, 0x02), "a scan with AC table 2");
+    Refused(Insert(small, small.size() - 2, small.substr(sos, SegSize(small, sos)) + "more"), "two scans");
+    Refused(Insert(small, sof, small.substr(sos, SegSize(small, sos))), "a scan before the frame");
+    Refused(Cut(small, data, small.size() - 2 - data), "a scan without image data");
+    // The tables.
+    Refused(With(small, dqt + 4, 0x10), "a quantization table of 16 bits");
+    Refused(With(small, dqt + 4, 0x04), "quantization table 4");
+    Refused(With(small, dqt + 3, 66), "a quantization segment cut inside its table");
+    Refused(Cut(small, Seg(small, 0xDB, 1), SegSize(small, Seg(small, 0xDB, 1))), "a quantization table missing");
+    Refused(Insert(small, dqt, Bytes({0xFF, 0xDB, 0, 2})), "an empty quantization segment");
+    Refused(With(small, dht + 4, 0x20), "a Huffman table of class 2");
+    Refused(With(small, dht + 4, 0x02), "Huffman table 2");
+    Refused(With(small, dht + 4 + 16, 100), "a Huffman table with more symbols than its segment holds");
+    Refused(With(small, dht + 4 + 16, 255), "a Huffman table with more than 256 symbols");
+    Refused(With(small, dht + 4 + 1, 3), "a Huffman table with three codes of one bit");
+    Refused(With(small, dht + 4 + 17, 12), "a DC table with a symbol above 11");
+    Refused(Cut(small, Seg(small, 0xC4, 3), SegSize(small, Seg(small, 0xC4, 3))), "a Huffman table missing");
+    Refused(Insert(small, dht, Bytes({0xFF, 0xC4, 0, 2})), "an empty Huffman segment");
+    Refused(Insert(small, dht, Bytes({0xFF, 0xC4, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})), "a Huffman table without codes");
+    {
+        // The last table's counts run past the end of everything.
+        const size_t last = Seg(small, 0xC4, 3);
+        std::string cut = small.substr(0, last + SegSize(small, last));
+        Refused(With(cut, last + 4 + 16, 120), "a Huffman table that would be read past the end of the bytes");
+        Refused(With(With(small, last + 2, 0xFF), last + 3, 0xFF), "a segment whose length points past the end");
+        Refused(With(With(small, last + 2, 0), last + 3, 1), "a segment of length 1");
+        Refused(With(With(small, last + 2, 0), last + 3, 0), "a segment of length 0");
+    }
+    // What has no place in it.
+    const std::string exif = Bytes({0xFF, 0xE1, 0, 8}) + std::string("Exif\0\0", 6), comment = Bytes({0xFF, 0xFE, 0, 7}) + "hello";
+    const size_t afterHeader = 2 + SegSize(small, 2);
+    Check(!PictureCheck(Insert(small, afterHeader, exif)), "picture: an APP1 segment (Exif) is refused");
+    Check(!PictureCheck(Insert(small, afterHeader, comment)), "picture: a comment is refused");
+    Check(!PictureCheck(Insert(small, sos, comment)), "picture: a comment before the scan is refused");
+    for (int m = 0xE1; m <= 0xEF; m++)
+        Check(!PictureCheck(Insert(small, afterHeader, Bytes({0xFF, m, 0, 4, 1, 2}))), "picture: an APP" + std::to_string(m - 0xE0) + " segment is refused");
+    Check(!PictureCheck(Insert(small, afterHeader, small.substr(2, afterHeader - 2))), "picture: a second JFIF header is refused");
+    Check(!PictureCheck(Insert(Cut(small, 2, afterHeader - 2), dqt - (afterHeader - 2) + SegSize(small, dqt), small.substr(2, afterHeader - 2))),
+          "picture: a JFIF header that is not the first segment is refused");
+    Check(!PictureCheck(With(small, 6, 'X')) && !PictureCheck(With(small, 19, 1)) &&
+              !PictureCheck(Insert(With(small, 5, 19), afterHeader, std::string(3, '\0'))),
+          "picture: a header that is not plain JFIF, or carries a thumbnail, is refused");
+    Check(PictureCheck(Cut(small, 2, afterHeader - 2)), "picture: one without the JFIF header passes");
+    Refused(Insert(small, sos, Bytes({0xFF, 0xDC, 0, 4, 0, 32})), "a line count (DNL)");
+    Refused(Insert(small, sos, Bytes({0xFF, 0xCC, 0, 4, 0, 0})), "arithmetic coding (DAC)");
+    Refused(Insert(small, sos, Bytes({0xFF, 0xDD, 0, 6, 0, 0, 0, 4})), "a restart interval of four bytes");
+    Refused(Insert(small, sos, Bytes({0xFF, 0x01})), "a marker without a length among the segments");
+    Refused(Insert(small, sos, Bytes({0xFF, 0xFF})), "fill bytes between segments");
+    Refused(Insert(small, sos, Bytes({0x00})), "a byte that is no marker between segments");
+    Refused(Insert(small, 2, Bytes({0xFF, 0xD8})), "two start marks");
+    // The image data.
+    for (int m : {0xC0, 0xC4, 0xD8, 0xDA, 0xDB, 0xE1, 0xFE, 0xFF, 0x01, 0xD0, 0xD7})
+        Refused(Insert(small, data + 5, Bytes({0xFF, m})), "a marker " + frc::Hex(Bytes({m})) + " in the image data");
+    Check(PictureCheck(Insert(small, data + 5, Bytes({0xFF, 0x00}))), "picture: a data byte FF (written FF 00) in the image data passes");
+    Refused(Insert(small, data + 5, Bytes({0xFF, 0xD9})), "an end mark in the middle");
+    {
+        const size_t rdata = ScanData(restart), first = restart.find(Bytes({0xFF, 0xD0}), rdata);
+        Check(first != std::string::npos && restart.find(Bytes({0xFF, 0xD1}), first) != std::string::npos, "picture: the fixture has restart marks");
+        Refused(With(restart, first + 1, 0xD1), "restart marks out of their order");
+        Refused(Insert(restart, first, Bytes({0xFF, 0xD0})), "a restart mark too many");
+        const size_t dri = Seg(restart, 0xDD);
+        Refused(With(With(restart, dri + 4, 0), dri + 5, 0), "restart marks after an interval of zero");
+        Refused(Cut(restart, dri, SegSize(restart, dri)), "restart marks without an interval");
+    }
+    // The ends.
+    Refused(small + std::string(1, '\0'), "a byte after the end mark");
+    Refused(small + "x", "text after the end mark");
+    Refused(small + small, "two pictures one after the other");
+    Refused(small + Bytes({0xFF, 0xD9}), "two end marks");
+    Refused(With(With(small, small.size() - 2, 0), small.size() - 1, 0), "one without the end mark");
+    Refused(Cut(small, 0, 1), "one without its first byte");
+    Refused(With(small, 1, 0xD9), "one that starts with an end mark");
+    for (const std::string& whole : {small, full, restart, real}) {
+        bool any = false;
+        std::string out;
+        for (size_t n = 0; n < whole.size(); n++) any = any || PictureCheck(whole.substr(0, n)) || PictureCanon(whole.substr(0, n), out);
+        Check(!any, "picture: cut short at any of its " + std::to_string(whole.size()) + " lengths is refused");
+    }
+    {
+        // The length: image data made longer until the whole is 6000 bytes, then 6001.
+        const std::string longest = Insert(small, small.size() - 2, std::string(kPicMaxBytes - small.size(), '\0'));
+        Check(longest.size() == 6000 && PictureCheck(longest), "picture: 6000 bytes pass");
+        Refused(Insert(longest, longest.size() - 2, std::string(1, '\0')), "6001 bytes");
+        Refused(Insert(longest, longest.size() - 2, std::string(70000, '\0')), "76000 bytes");
+        Refused(std::string(), "nothing");
+        Refused(Bytes({0xFF, 0xD8, 0xFF, 0xD9}), "a start and an end mark alone");
+        Refused(std::string(124, '\xFF'), "124 bytes FF");
+        Refused(std::string(6000, '\xFF'), "6000 bytes FF");
+        Refused(Bytes({0xFF, 0xD8}) + std::string(5998, '\xFF'), "a start mark and 5998 bytes FF");
+        Refused(std::string(3000, '\0'), "3000 bytes zero");
+    }
+    // Other kinds of file.
+    Refused(std::string("\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x80\0\0\0\x80\x08\x02\0\0\0", 25) + std::string(400, '\x55'), "a PNG file");
+    Refused(std::string("GIF89a\x80\0\x80\0\xF7\0\0", 13) + std::string(400, '\x55'), "a GIF file");
+    Refused(std::string("BM", 2) + std::string(400, '\0'), "a BMP file");
+    Refused(std::string("RIFF\x24\x01\0\0WEBPVP8 ", 16) + std::string(400, '\x55'), "a WebP file");
+    {
+        // Every byte of real pictures changed in turn, to several values: no
+        // read outside the bytes (the test runs under a memory checker too),
+        // and the two functions agree with each other.
+        bool agree = true, sound = true;
+        size_t tried = 0, stillPass = 0;
+        for (const std::string& whole : {small, full, restart}) {
+            for (size_t at = 0; at < whole.size(); at++)
+                for (int v : {0x00, 0xFF, 0xD9, 0xDA, 0xC4, static_cast<unsigned char>(whole[at]) ^ 0x01, static_cast<unsigned char>(whole[at]) ^ 0x80,
+                              static_cast<unsigned char>(whole[at]) + 1}) {
+                    const std::string m = With(whole, at, v);
+                    std::string out;
+                    const bool ok = PictureCheck(m), made = PictureCanon(m, out);
+                    tried++;
+                    stillPass += ok ? 1 : 0;
+                    // What passes is left as it is; what is made passes.
+                    agree = agree && (!ok || (made && out == m));
+                    sound = sound && (made ? PictureCheck(out) && out.size() <= m.size() : out.empty());
+                }
+        }
+        Check(agree && sound, "picture: with any one byte changed, what the writer makes always passes the reader's check");
+        printf("  %zu pictures with one byte changed: %zu still pass the marker check (changes inside tables and image data)\n", tried, stillPass);
+    }
+
+    // ---- what the writer makes of an encoder's output
+    {
+        std::string out;
+        Check(PictureCanon(Pic(kPicMeta), out) && out == small && PictureCheck(out),
+              "canon: Exif data and a comment are taken out, and what is left is the plain picture, byte for byte");
+        Check(PictureCanon(small, out) && out == small && PictureCanon(real, out) && out == real && PictureCanon(restart, out) && out == restart,
+              "canon: a picture that passes is left as it is");
+        std::string busy = small;
+        busy = Insert(busy, Seg(busy, 0xDA), comment);
+        busy = Insert(busy, Seg(busy, 0xC0), Bytes({0xFF, 0xEE, 0, 14}) + std::string("Adobe\0d\0\0\0\0\1", 12));
+        busy = Insert(busy, afterHeader, Bytes({0xFF, 0xE2, 0, 16}) + std::string("ICC_PROFILE\0\1\1", 14));
+        busy = Insert(busy, afterHeader, Bytes({0xFF, 0xE0, 0, 8}) + std::string("JFXX\0\x10", 6));
+        busy = Insert(busy, 2, exif);
+        Check(!PictureCheck(busy) && PictureCanon(busy, out) && out == small,
+              "canon: application segments and comments anywhere before the scan are taken out, the JFIF header goes first");
+        Check(PictureCanon(Cut(small, 2, afterHeader - 2), out) && PictureCheck(out) && out.size() == small.size() - 18,
+              "canon: a picture without a JFIF header stays without one");
+        Check(PictureCanon(Insert(With(small, 5, 19), afterHeader, std::string(3, '\0')), out) && out == Cut(small, 2, afterHeader - 2),
+              "canon: a JFIF header with a thumbnail is taken out whole");
+        const std::string heavy = Insert(small, afterHeader, Bytes({0xFF, 0xE1, 0xFF, 0xFF}) + std::string(65533, 'e'));
+        Check(heavy.size() > 65536 && !PictureCanon(heavy, out) && out.empty(), "canon: more than 64 KB is not looked at");
+        const std::string fits = Insert(small, afterHeader, Bytes({0xFF, 0xE1, 0xF0, 0x00}) + std::string(0xF000 - 2, 'e'));
+        Check(PictureCanon(fits, out) && out == small, "canon: 60 KB of metadata around a small picture are taken out");
+        out = "left over";
+        Check(!PictureCanon(Insert(small, small.size() - 2, std::string(kPicMaxBytes, '\0')), out) && out.empty(),
+              "canon: a picture that is too long is not made shorter");
+    }
+}
+
 // ---- the protocol, several users of one module over a network in this process
 
 bool WaitFor(const std::function<bool()>& cond, double seconds) {
@@ -558,6 +1069,34 @@ void Protocol() {
     Check(WaitFor([&] { return GameOf("B", a) == "Ronda 1"; }, 10), "flow: a change is seen by the friend");
     printf("  a change seen after %.2f s (read every %.1f s)\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
            t.pollSeconds);
+
+    // ---- pictures: what a caller leaves in the status' picture fields never goes out
+    {
+        Status st;
+        st.nick = "Prueba A";
+        st.state = Playing;
+        st.game = "Ronda 1b";
+        st.total = 3600;
+        st.pic = PictureHash(Pic(kPicReal));
+        st.picSize = static_cast<uint32_t>(sizeof kPicReal);
+        SetSelf("A", st);
+        Check(WaitFor([&] { return GameOf("B", a) == "Ronda 1b"; }, 10), "picture: a status set with a picture's hash in it is published");
+        Friend fa;
+        std::string key, place, v;
+        int64_t seq = 0;
+        Status got;
+        bool moved = false;
+        ben::Val d;
+        Check(FindFriend("B", a, fa) && fa.st.pic.empty() && fa.st.picSize == 0 && TestPeek("B", a, key, place) && MemGet(place, kStatusSalt, v, seq) &&
+                  OpenStatus(key, v, got, moved) && got.game == "Ronda 1b" && got.pic.empty() && got.picSize == 0 &&
+                  ben::Decode(UnsealLike(key, "status", v.substr(1)), d) && !d.Get("x") && !d.Get("z"),
+              "picture: ...without the hash and the length: those are not the caller's to send");
+        bool any = false;
+        for (int i = 0; i < kPicMaxChunks; i++) any = any || MemGet(place, PicSalt(i), v, seq);
+        Check(!any, "picture: no piece of a picture is stored anywhere at the status' place");
+        play("A", "Prueba A", "Ronda 1");
+        Check(WaitFor([&] { return GameOf("B", a) == "Ronda 1"; }, 10), "picture: (back to the status of before)");
+    }
 
     // ---- someone who only has A's code
     const Keys kA = DeriveKeys(a);
@@ -734,6 +1273,7 @@ int main() {
     Bep44();
     Bencode();
     Formats();
+    Pictures();
     Protocol();
     printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

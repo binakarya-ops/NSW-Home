@@ -44,6 +44,14 @@ constexpr int64_t kDay = 86400;
 // A status' marks for waiting messages: six bytes each (one chance in 2^48 of
 // mistaking another's for one's own), and at most a dozen.
 constexpr size_t kWakeTag = 6, kMaxWake = 12;
+// The first byte of a picture piece's plain text: which layout follows.
+constexpr char kPicFormat = 1;
+// The longest input PictureCanon looks at (an encoder's output for a picture
+// this small, metadata included, is far below it).
+constexpr size_t kPicCanonIn = 65536;
+// A whole sealed piece (version, nonce, format, hash, index, data, tag) fits a stored value.
+static_assert(1 + kNonce + 1 + kPicHash + 1 + kPicChunk + kTag <= kMaxSealed, "a picture piece fits one item");
+static_assert(kPicMaxChunks * kPicChunk >= kPicMaxBytes && kPicSendBytes <= kPicMaxBytes, "the pieces hold the longest picture");
 
 // Cuts UTF-8 text to at most n bytes without splitting a character.
 std::string Clip(const std::string& s, size_t n) {
@@ -102,6 +110,12 @@ ben::Val BodyOf(const Status& st, size_t games, bool moved) {
         for (size_t i = 0; i < st.wake.size() && i < kMaxWake; i++) w.list.push_back(st.wake[i].substr(0, kWakeTag));
         d.Set("w", std::move(w));
     }
+    // The picture's hash and length, both or neither. (A reader of before
+    // pictures existed reads its keys by name and passes over these two.)
+    if (st.pic.size() == kPicHash && st.picSize >= 1 && st.picSize <= kPicMaxBytes) {
+        d.Set("x", st.pic);
+        d.Set("z", static_cast<int64_t>(st.picSize));
+    }
     return d;
 }
 
@@ -146,6 +160,14 @@ bool DecodeBody(const std::string& body, Status& st, bool* moved = nullptr) {
         if (w->type == ben::Val::List)
             for (const auto& t : w->list)
                 if (t.type == ben::Val::Str && t.s.size() == kWakeTag && st.wake.size() < kMaxWake) st.wake.push_back(t.s);
+    // A picture is only announced by a hash of the right length together with
+    // a length in range; anything else there and the status has no picture.
+    const int64_t z = d.Int_("z");
+    if (d.Has("x", ben::Val::Str) && d.Has("z", ben::Val::Int) && d.Str_("x").size() == kPicHash && z >= 1 &&
+        z <= static_cast<int64_t>(kPicMaxBytes)) {
+        st.pic = d.Str_("x");
+        st.picSize = static_cast<uint32_t>(z);
+    }
     return true;
 }
 
@@ -315,6 +337,184 @@ bool OpenMessage(const PairKeys& k, const std::string& value, std::string& body)
 
 std::string WakeTag(const PairKeys& k, int64_t statusTime) {
     return frc::HmacSha256(k.seal, "dockside-wake-v2 " + std::to_string(statusTime)).substr(0, kWakeTag);
+}
+
+// ---- the picture ------------------------------------------------------------
+
+std::string PictureHash(const std::string& jpeg) {
+    return frc::Sha256(jpeg).substr(0, kPicHash);
+}
+
+// A JPEG is a row of segments: FF, a marker byte, a two-byte length that
+// counts itself, the content. After the "start of scan" segment comes the
+// image data, in which FF is always followed by 00 (a data byte FF) or by a
+// marker. Every position read below is checked against the end first, and a
+// length is believed only when it stays inside the bytes.
+bool PictureCheck(const std::string& jpeg) {
+    const size_t n = jpeg.size();
+    if (n < kPicMinBytes || n > kPicMaxBytes) return false;
+    auto b = [&](size_t i) { return static_cast<unsigned>(static_cast<unsigned char>(jpeg[i])); };
+    if (b(0) != 0xFF || b(1) != 0xD8) return false;
+    bool frame = false;
+    bool quant[4] = {false, false, false, false}, huff[2][2] = {{false, false}, {false, false}};
+    unsigned restart = 0, compId[3] = {0, 0, 0}, compQuant[3] = {0, 0, 0};
+    size_t p = 2;
+    for (;;) {
+        // (p never passes n: it only moves to the end of a segment checked to lie inside.)
+        if (n - p < 4 || b(p) != 0xFF) return false;
+        const unsigned marker = b(p + 1);
+        const size_t len = (b(p + 2) << 8) | b(p + 3);
+        if (len < 2 || len > n - p - 2) return false;
+        const size_t d = p + 4, end = p + 2 + len, size = len - 2; // the content is [d, end)
+        if (marker == 0xE0) {
+            // The JFIF header: only as the first segment, and without a thumbnail.
+            if (p != 2 || size != 14 || jpeg.compare(d, 5, "JFIF\0", 5) != 0 || b(d + 12) != 0 || b(d + 13) != 0) return false;
+        } else if (marker == 0xDB) {
+            // Quantization tables: each a byte (precision, number) and 64 values of 8 bits.
+            if (size == 0 || size % 65 != 0) return false;
+            for (size_t q = d; q < end; q += 65) {
+                if (b(q) > 3) return false; // (precision in the high half: 0 is 8 bits)
+                quant[b(q)] = true;
+            }
+        } else if (marker == 0xC4) {
+            // Huffman tables: each a byte (class, number), how many codes there
+            // are of each length from 1 to 16 bits, then that many symbols.
+            if (size == 0) return false;
+            for (size_t q = d; q < end;) {
+                if (end - q < 17) return false;
+                const unsigned cls = b(q) >> 4, id = b(q) & 15;
+                if (cls > 1 || id > 1) return false;
+                size_t total = 0;
+                unsigned left = 1; // codes still free at this length: more codes than that is no table
+                for (size_t l = 1; l <= 16; l++) {
+                    const unsigned count = b(q + l);
+                    left <<= 1;
+                    if (count > left) return false;
+                    left -= count;
+                    total += count;
+                }
+                if (total == 0 || total > 256 || total > end - q - 17) return false;
+                // (A DC symbol is a number of bits, at most 11 for 8-bit pictures.)
+                if (cls == 0)
+                    for (size_t i = 0; i < total; i++)
+                        if (b(q + 17 + i) > 11) return false;
+                huff[cls][id] = true;
+                q += 17 + total;
+            }
+        } else if (marker == 0xDD) {
+            if (size != 2) return false;
+            restart = (b(d) << 8) | b(d + 1);
+        } else if (marker == 0xC0) {
+            // The frame: baseline, 8 bits, square, three components.
+            if (frame || size != 15 || b(d) != 8 || b(d + 5) != 3) return false;
+            const unsigned height = (b(d + 1) << 8) | b(d + 2), width = (b(d + 3) << 8) | b(d + 4);
+            if (width != height || width < static_cast<unsigned>(kPicMinSide) || width > static_cast<unsigned>(kPicMaxSide)) return false;
+            for (size_t c = 0; c < 3; c++) {
+                compId[c] = b(d + 6 + 3 * c);
+                const unsigned sampling = b(d + 7 + 3 * c);
+                compQuant[c] = b(d + 8 + 3 * c);
+                // Brightness at 1x1 or 2x2, colour at 1x1.
+                if (c == 0 ? (sampling != 0x11 && sampling != 0x22) : sampling != 0x11) return false;
+                if (compQuant[c] > 3) return false;
+            }
+            if (compId[0] == compId[1] || compId[0] == compId[2] || compId[1] == compId[2]) return false;
+            frame = true;
+        } else if (marker == 0xDA) {
+            // The one scan: all three components in the frame's order, the
+            // whole range of coefficients at once, with tables that were given.
+            if (!frame || size != 10 || b(d) != 3) return false;
+            for (size_t c = 0; c < 3; c++) {
+                const unsigned tables = b(d + 2 + 2 * c);
+                if (b(d + 1 + 2 * c) != compId[c] || (tables >> 4) > 1 || (tables & 15) > 1) return false;
+                if (!huff[0][tables >> 4] || !huff[1][tables & 15] || !quant[compQuant[c]]) return false;
+            }
+            if (b(d + 7) != 0 || b(d + 8) != 63 || b(d + 9) != 0) return false;
+            p = end;
+            break;
+        } else {
+            // Every other marker: progressive, extended, lossless and
+            // arithmetic frames, application segments, comments, a line count,
+            // or a marker that has no place here at all.
+            return false;
+        }
+        p = end;
+    }
+    // The image data, up to the end mark that must be the last two bytes.
+    const size_t first = p;
+    unsigned nextRestart = 0;
+    for (;;) {
+        if (p >= n) return false;
+        if (b(p) != 0xFF) {
+            p++;
+            continue;
+        }
+        if (n - p < 2) return false;
+        const unsigned marker = b(p + 1);
+        if (marker == 0x00 || (restart != 0 && marker == 0xD0 + nextRestart)) {
+            // (Restart marks only when an interval was given, and in their order, 0 to 7 and around.)
+            if (marker != 0x00) nextRestart = (nextRestart + 1) & 7;
+            p += 2;
+            continue;
+        }
+        return marker == 0xD9 && p + 2 == n && p > first;
+    }
+}
+
+bool PictureCanon(const std::string& in, std::string& out) {
+    out.clear();
+    const size_t n = in.size();
+    if (n < 4 || n > kPicCanonIn) return false;
+    auto b = [&](size_t i) { return static_cast<unsigned>(static_cast<unsigned char>(in[i])); };
+    if (b(0) != 0xFF || b(1) != 0xD8) return false;
+    std::string header, rest;
+    size_t p = 2;
+    for (;;) {
+        if (n - p < 4 || b(p) != 0xFF) return false;
+        const unsigned marker = b(p + 1);
+        const size_t len = (b(p + 2) << 8) | b(p + 3);
+        if (len < 2 || len > n - p - 2) return false;
+        if (marker == 0xDA) {
+            // From the scan on, everything as it is (PictureCheck looks at it).
+            rest.append(in, p, n - p);
+            break;
+        }
+        if (marker == 0xE0 && header.empty() && len == 16 && in.compare(p + 4, 5, "JFIF\0", 5) == 0) {
+            header = in.substr(p, 2 + len); // the first plain JFIF header is kept, and goes first
+        } else if ((marker >= 0xE0 && marker <= 0xEF) || marker == 0xFE) {
+            // Application segments (Exif, colour profiles, thumbnails) and comments: dropped.
+        } else {
+            rest.append(in, p, 2 + len);
+        }
+        p += 2 + len;
+    }
+    std::string made = in.substr(0, 2) + header + rest;
+    if (!PictureCheck(made)) return false;
+    out.swap(made);
+    return true;
+}
+
+std::string PicSalt(int index) {
+    return "p" + std::to_string(index);
+}
+
+std::string SealPicChunk(const std::string& key, const std::string& hash, int index, const std::string& data) {
+    if (hash.size() != kPicHash || index < 0 || index >= kPicMaxChunks || data.size() > kPicChunk) return {};
+    const std::string plain = std::string(1, kPicFormat) + hash + std::string(1, static_cast<char>(index)) + data;
+    // The nonce follows from the content, as the card's does: written again, a piece is the same bytes.
+    return std::string(1, kVersion) + Seal(key, "pic", frc::HmacSha256(key, plain).substr(0, kNonce), plain);
+}
+
+bool OpenPicChunk(const std::string& key, const std::string& value, const std::string& hash, int index, std::string& data) {
+    data.clear();
+    const size_t head = 1 + kPicHash + 1;
+    if (hash.size() != kPicHash || index < 0 || index >= kPicMaxChunks) return false;
+    if (value.size() < 1 + kNonce + kTag + head || value.size() > kMaxSealed || value[0] != kVersion) return false;
+    std::string plain;
+    if (!Unseal(key, "pic", value.substr(1), plain) || plain.size() < head || plain.size() > head + kPicChunk) return false;
+    if (plain[0] != kPicFormat || !frc::SameBytes(plain.substr(1, kPicHash), hash) || static_cast<unsigned char>(plain[1 + kPicHash]) != index)
+        return false;
+    data = plain.substr(head);
+    return true;
 }
 
 int64_t UnixNow() {
@@ -1171,6 +1371,10 @@ void Run(std::shared_ptr<Shared> sp) {
             o.statusTime = st.time;
             if (o.colour != -2) st.colour = o.colour;
             st.wake.clear();
+            // No picture is announced: nothing here sends one yet, and what a
+            // caller left in these two fields never goes out.
+            st.pic.clear();
+            st.picSize = 0;
             for (const Mate& m : o.mates)
                 if (m.msgState == MsgState::Stored && m.msgAt > 0 && unow - m.msgAt < tune.wakeSeconds && !m.shared.empty())
                     st.wake.push_back(WakeTag(PairKeysOf(m.shared, o.idPub), st.time));
@@ -1718,6 +1922,9 @@ void SetSelf(const std::string& owner, const Status& st) {
     if (!o.selfSet || o.self.nick != st.nick || o.self.colour != st.colour) o.cardDirty = true;
     o.selfSet = true;
     o.self = st;
+    // (The picture's hash and length are the module's to fill in; they are not compared above either.)
+    o.self.pic.clear();
+    o.self.picSize = 0;
     o.dirty = true;
     // A moment's patience: a change is often followed by another at once
     // (a game ends: the state and the play time).
