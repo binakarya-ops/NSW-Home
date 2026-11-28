@@ -356,6 +356,7 @@ bool listening = false, faking = false;
 std::vector<std::string> chords;
 double lastHidPress = -1e9;
 uint32_t prevHid = 0;
+std::string inHand; // the device (or "xinput:<slot>") a button last went down on; see Active()
 
 // Remapping and the pages that read pads themselves (see pads.h).
 int remap[kActions] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
@@ -579,6 +580,7 @@ void Feed(uint64_t handle, const uint8_t* report, size_t size) {
         d.st = next;
         d.latch |= next.buttons & ~was.buttons;
         d.shown |= next.buttons & ~was.buttons;
+        if (next.buttons & ~was.buttons) inHand = d.info.id;
         WatchChord(d, was);
         return;
     }
@@ -643,6 +645,58 @@ std::vector<Pad> Numbered(const std::vector<Logical>& all) {
 std::vector<Pad> List() {
     std::lock_guard<std::mutex> lock(mu);
     return Numbered(Build(Take::None));
+}
+
+namespace {
+
+// Caller holds the lock. Which pad of `all` the device in hand is (two
+// Joy-Con used together are one pad); -1 when none.
+int InHand(const std::vector<Pad>& all) {
+    if (inHand.empty()) return -1;
+    for (size_t i = 0; i < all.size(); i++) {
+        const Pad& p = all[i];
+        if (p.kind == Kind::Keyboard) continue;
+        if (p.id == inHand) return static_cast<int>(i);
+        if (p.kind != Kind::JoyConPair) continue;
+        const size_t plus = p.id.find('+');
+        if (plus != std::string::npos && (p.id.substr(5, plus - 5) == inHand || p.id.substr(plus + 1) == inHand))
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+} // namespace
+
+std::string Active() {
+    std::lock_guard<std::mutex> lock(mu);
+    const std::vector<Pad> all = Numbered(Build(Take::None));
+    const int at = InHand(all);
+    return at < 0 ? std::string() : all[at].id;
+}
+
+void KeyboardUsed() {
+    std::lock_guard<std::mutex> lock(mu);
+    inHand.clear();
+}
+
+std::vector<Pad> ListForGame() {
+    std::lock_guard<std::mutex> lock(mu);
+    std::vector<Pad> all = Numbered(Build(Take::None)); // the pads in player order, then the keyboard
+    const int at = InHand(all);
+    if (at < 0 || all[at].player == 1) return all;
+    // Everybody who has a number, in that order (the keyboard may be one of
+    // them), with the pad in hand put first; then numbered again.
+    std::vector<size_t> seats;
+    for (int n = 1; n <= 4; n++)
+        for (size_t i = 0; i < all.size(); i++)
+            if (all[i].player == n && static_cast<int>(i) != at) seats.push_back(i);
+    seats.insert(seats.begin(), static_cast<size_t>(at));
+    for (auto& p : all) p.player = 0;
+    for (size_t k = 0; k < seats.size() && k < 4; k++) all[seats[k]].player = static_cast<int>(k) + 1;
+    const Pad hand = all[at];
+    all.erase(all.begin() + at);
+    all.insert(all.begin(), hand);
+    return all;
 }
 
 void SetOrder(const std::vector<std::string>& ids) {
@@ -809,7 +863,7 @@ Menu Poll(bool swapAB) {
         s.prev = s.buttons;
         if (fresh) {
             if (now - lastHidPress < 100.0) s.suppress |= fresh, s.echo++;
-            else s.own++;
+            else s.own++, inHand = "xinput:" + std::to_string(&s - slots);
         }
         s.suppress &= s.buttons;
         State st;
@@ -889,6 +943,7 @@ bool ProWired() {
 void DebugFake(const std::string& spec) {
     std::lock_guard<std::mutex> lock(mu);
     faking = true;
+    inHand.clear();
     devs.clear();
     for (auto& s : slots) s = Slot();
     size_t at = 0;
@@ -945,6 +1000,7 @@ void DebugHold(int index, const State& held) {
         next.battery = d.st.battery, next.charging = d.st.charging;
         d.latch |= next.buttons & ~d.st.buttons;
         d.shown |= next.buttons & ~d.st.buttons;
+        if (next.buttons & ~d.st.buttons) inHand = d.info.id;
         d.st = next;
         return;
     }

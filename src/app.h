@@ -180,7 +180,9 @@ void RemovePcGame(const std::string& id);
 // Turns off the emulator's own start-up windows (log console, update check)
 // and makes it open at (screenX, screenY), i.e. behind the launch screen, so
 // nothing of it shows before the game does.
-void PrepareEmulator(const std::string& emuId, int screenX, int screenY);
+// `titleId`: the game about to start, when it is known (its controller
+// settings may be a file of its own; see PadsForGame).
+void PrepareEmulator(const std::string& emuId, int screenX, int screenY, const std::string& titleId = {});
 // The yuzu family opens its window where it last closed it, and a program that
 // is always ended never records that: this writes the place into its window
 // file (only that entry; backup kept), so the window opens under the launch
@@ -338,12 +340,18 @@ std::string NowIso();
 // Controllers (pads.h is the interface to the pads themselves). The players'
 // order is kept in the configuration ("pads.order") and handed to the
 // emulator's own settings by PrepareEmulator; see padcfg.h for what is written.
+// For a game, the pad it was started with comes first (pads::ListForGame)
+// unless the configuration has "pads.follow" = "off".
 void PadOrderLoad(); // once; later calls do nothing
 void PadOrderSave(const std::vector<std::string>& ids);
 // The players whose pad the emulator games start with has no entry for (to
 // be set up there once), and that emulator's name. False when its settings
 // cannot be read.
 bool PadsUnknown(std::vector<int>& players, std::wstring& emulator);
+// The controller part of PrepareEmulator on its own: that emulator's settings
+// (each install has its own; "" = the emulator games start with) are given
+// the players a game started now would have.
+void PadsForGame(const std::string& emuId, const std::string& titleId);
 
 // ---- app (main.cpp) -------------------------------------------------------
 

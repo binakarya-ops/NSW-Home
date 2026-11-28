@@ -70,7 +70,7 @@ needed for them.
   you go to HOME.
 - Users mirrored into every emulator; separate saves per user.
 - Controllers read by NSW-Home itself (DualSense, DualShock 4, Switch Pro, Joy-Con, XInput) with
-  player order passed to the emulator.
+  player order passed to the emulator; the controller a game is started with is its player 1.
 - Screenshots taken by NSW-Home, an album, and a capture key.
 - Friends without a server, by request and acceptance, over the public BitTorrent DHT; online play
   with friends for games with a local wireless mode (Ryubing / Kenji-NX).
