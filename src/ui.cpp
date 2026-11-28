@@ -18339,9 +18339,39 @@ bool DebugLangRows(const std::wstring& full) {
 } // namespace
 // ---- end of the language tool's walk ----
 
+// "padgame:<who>:<title id>:<pads>::<state>": any other test state, after the
+// default emulator's controller settings were written as for a game started
+// now. <pads> are made-up pads as pads::DebugFake takes them; <who> is the
+// one a button was last pressed on (0 = the first of them, XInput ones after
+// the others), "k" for a key of the keyboard pressed after that, "-" for
+// nobody.
+bool DebugPadGame(const std::wstring& full) {
+    if (full.rfind(L"padgame:", 0) != 0) return false;
+    const size_t a = full.find(L':', 8), b = a == std::wstring::npos ? a : full.find(L':', a + 1);
+    const size_t sep = b == std::wstring::npos ? b : full.find(L"::", b + 1);
+    if (sep == std::wstring::npos) return false;
+    const std::wstring who = full.substr(8, a - 8);
+    PadOrderLoad();
+    pads::DebugFake(Narrow(full.substr(b + 1, sep - b - 1)));
+    if (who != L"-") {
+        pads::State held;
+        held.buttons = pads::kSouth;
+        const int n = who == L"k" ? 0 : static_cast<int>(wcstol(who.c_str(), nullptr, 10));
+        pads::DebugHold(n, held);
+        pads::Poll(cfg.swapAB);
+        pads::DebugHold(n, pads::State());
+        pads::Poll(cfg.swapAB);
+        if (who == L"k") pads::KeyboardUsed();
+    }
+    PadsForGame({}, Narrow(full.substr(a + 1, b - a - 1)));
+    DebugGoto(full.substr(sep + 2));
+    return true;
+}
+
 void DebugGoto(const std::wstring& name) {
     PcTestBegin();
     if (DebugFeed(name)) return;
+    if (DebugPadGame(name)) return;
     if (DebugEmus(name)) {
         fade = 0;
         return;

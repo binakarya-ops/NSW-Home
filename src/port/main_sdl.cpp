@@ -1081,7 +1081,7 @@ std::string LaunchGame(const std::string& id) {
         Display screen = TargetDisplay();
         // Both only touch an emulator's files where its folders exist; the window
         // place is a request the desktop may overrule (Wayland places windows itself).
-        PrepareEmulator(emuId, screen.bounds.x, screen.bounds.y);
+        PrepareEmulator(emuId, screen.bounds.x, screen.bounds.y, game->titleId);
         PlaceEmulatorWindow(emuId, screen.bounds.x, screen.bounds.y, screen.bounds.w, screen.index);
 
         // The same arguments as on Windows (the user by name or by index, the

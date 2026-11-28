@@ -2766,7 +2766,7 @@ std::string GameCommand(const Game& game, bool dry, const EmuDef*& def, std::wst
         if (!def || (!dry && GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES)) return "EMULATOR_MISSING";
         if (!dry) {
             RECT screen = TargetMonitor();
-            PrepareEmulator(emuId, screen.left, screen.top);
+            PrepareEmulator(emuId, screen.left, screen.top, game.titleId);
             int number = 0, dpi = 96;
             QtScreen(screen, number, dpi);
             PlaceEmulatorWindow(emuId, screen.left, screen.top, MulDiv(screen.right - screen.left, 96, dpi), number);
@@ -3167,6 +3167,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_KEYDOWN: {
         sfxPress++;
+        pads::KeyboardUsed(); // whoever starts a game from the keyboard has no pad in hand
         // A key that opens a text box (Enter on "change nickname") also sends
         // its character; that character belongs to the press, not to the box.
         bool typing = ui::WantsText();

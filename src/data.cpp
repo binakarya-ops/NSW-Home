@@ -2009,15 +2009,51 @@ void PadOrderSave(const std::vector<std::string>& ids) {
 }
 
 // Makes the emulator's own controller entries follow NSW-Home's players
-// (padcfg.h: entries are only moved, never made). Returns the players whose
-// pad the emulator has no entry for.
-static padcfg::Result PadOrderApply(const EmuDef& e, bool checkOnly) {
+// (padcfg.h says what is written). Returns the players whose pad the emulator
+// has no entry for.
+// `forGame`: a game is about to start, so the pad in hand is player 1 and the
+// others follow in their order (pads::ListForGame); "pads.follow" = "off" in
+// the configuration keeps the remembered order for games too.
+// `titleId`: that game. Ryubing runs a game with games\<title id>\Config.json
+// when there is one (MainWindowViewModel.InitializeUserConfig), input
+// included unless that file says "use_input_global_config"; it is given the
+// same players as the main file.
+static padcfg::Result PadOrderApply(const EmuDef& e, bool checkOnly, bool forGame = false, const std::string& titleId = {}) {
     PadOrderLoad();
     if (NoFiles(e)) return {}; // [android]
-    const std::vector<padcfg::Want> wants = padcfg::WantsFrom(pads::List());
+    const auto follow = cfg.console.find("pads.follow");
+    const bool hand = forGame && !(follow != cfg.console.end() && follow->second == "off");
+    const std::vector<pads::Pad> list = hand ? pads::ListForGame() : pads::List();
+    // No pad to be seen (none is connected, or this front end reads pads its
+    // own way and has not said which are there): the emulator's settings
+    // stay as the user left them.
+    bool any = false;
+    for (const auto& p : list) any = any || p.kind != pads::Kind::Keyboard;
+    if (!any) {
+        padcfg::Result none;
+        none.ok = true;
+        return none;
+    }
+    const std::vector<padcfg::Want> wants = padcfg::WantsFrom(list);
     const std::wstring dir = EmuFiles(e);
-    return e.family == 'r' ? padcfg::ApplyRyujinx(dir + L"\\Config.json", wants, checkOnly)
-                           : padcfg::ApplyYuzu(dir + L"\\config\\qt-config.ini", wants, checkOnly);
+    if (e.family != 'r') return padcfg::ApplyYuzu(dir + L"\\config\\qt-config.ini", wants, checkOnly);
+    padcfg::Result r = padcfg::ApplyRyujinx(dir + L"\\Config.json", wants, checkOnly);
+    std::string id = titleId;
+    for (auto& c : id) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    const std::wstring own = dir + L"\\games\\" + Widen(id) + L"\\Config.json";
+    if (id.size() == 16 && Exists(own)) {
+        const padcfg::Result g = padcfg::ApplyRyujinx(own, wants, checkOnly);
+        r.changed = r.changed || g.changed;
+        r.made += g.made;
+        for (int p : g.missing)
+            if (std::find(r.missing.begin(), r.missing.end(), p) == r.missing.end()) r.missing.push_back(p);
+    }
+    return r;
+}
+
+void PadsForGame(const std::string& emuId, const std::string& titleId) {
+    const EmuDef* def = emuId.empty() ? &MainEmu() : FindEmu(emuId);
+    if (def) PadOrderApply(*def, false, true, titleId);
 }
 
 bool PadsUnknown(std::vector<int>& players, std::wstring& emulator) {
@@ -2069,13 +2105,14 @@ std::wstring EmuFilesFor(const std::string& emuId) {
     return e ? EmuFiles(*e) : std::wstring();
 }
 
-void PrepareEmulator(const std::string& emuId, int screenX, int screenY) {
+void PrepareEmulator(const std::string& emuId, int screenX, int screenY, const std::string& titleId) {
     const EmuDef* def = FindEmu(emuId);
     if (!def || NoFiles(*def)) return; // [android]
     // The user the game is about to be started as has to be in its list.
     SyncEmu(*def, nullptr, true);
-    // Player 1 to 4 are the pads NSW-Home says they are.
-    PadOrderApply(*def, false);
+    // Player 1 is the pad the game was started with; the others follow in
+    // the order NSW-Home has them.
+    PadsForGame(emuId, titleId);
     // Vibration, keyboard and mouse as chosen in Settings while a game was open.
     if (def == &MainEmu()) PadWishesApplyMain();
     else PadWishesApply(*def);

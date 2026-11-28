@@ -9,7 +9,9 @@
 //
 // The data folder (default: data) is only read: the settings files of the six
 // emulators under it are copied into the work folder (default
-// build\pads_test) and changed there.
+// build\pads_test) and changed there. Without it those checks are skipped;
+// the ones on the pad in hand and on entries made for a pad the file does not
+// know write their own files and always run.
 // `probe` sends nothing to any device.
 #include "../src/padcfg.h"
 #include "../src/pads.h"
@@ -236,6 +238,7 @@ void TestIds(const std::wstring& data) {
     SdlGuid(0x054C, 0x0CE6, 0x0100, SdlName(Kind::DualSense, 0x0CE6), usb);
     SdlGuid(0x054C, 0x0CE6, 0x0000, SdlName(Kind::DualSense, 0x0CE6), other);
     std::string ryu, ini;
+    if (!Exists(data)) return; // (said once, further down)
     if (Slurp(data + L"\\ryujinx\\Config.json", ryu)) {
         // The owner's own entry: the id of the first SDL pad in input_config.
         size_t at = ryu.find("\"backend\": \"GamepadSDL2\"");
@@ -534,10 +537,10 @@ void TestRyujinx(const std::wstring& src, const std::wstring& work) {
     if (!CopyFileW(src.c_str(), file.c_str(), FALSE) || !Slurp(file, original)) return Check(false, "copying Config.json");
 
     // The owner's file: keyboard player 1, DualSense (USB identifier) player 2.
-    padcfg::Result r = padcfg::ApplyRyujinx(file, {Sdl(1, 0x0000)});
+    padcfg::Result r = padcfg::ApplyRyujinx(file, {Sdl(1, 0x0001, false, 0x2009, 0x057E)});
     Slurp(file, now);
     Check(r.ok && !r.changed && r.missing == std::vector<int>{1} && now == original && !Exists(backup),
-          "a pad the file has no entry for (other version number): reported, file and folder untouched");
+          "a pad the file has no entry for, and none to copy (a Pro Controller): reported, file and folder untouched");
     r = padcfg::ApplyRyujinx(file, {Sdl(1, 0x0100)}, true);
     Slurp(file, now);
     Check(r.ok && r.changed && now == original && !Exists(backup), "checking only writes nothing");
@@ -574,7 +577,7 @@ void TestRyujinx(const std::wstring& src, const std::wstring& work) {
     if (be != std::string::npos) edited.replace(be, 11, "GamepadSDL3");
     if (!_wfopen_s(&f, file.c_str(), L"wb") && f) fwrite(edited.data(), 1, edited.size(), f), fclose(f);
     r = padcfg::ApplyRyujinx(file, {Sdl(1, 0x0100, true)}, true);
-    Check(r.ok && !r.changed && r.missing.size() == 1, "SDL 3 entry made over USB, pad now on Bluetooth: not taken for it");
+    Check(r.ok && r.changed && r.made == 1 && r.missing.empty(), "SDL 3 entry made over USB, pad now on Bluetooth: not taken for it, a copy would be made");
     r = padcfg::ApplyRyujinx(file, {Sdl(1, 0x0100, false)}, true);
     Check(r.ok && r.changed, "SDL 3 entry made over USB, pad on USB: recognised");
 }
@@ -606,10 +609,9 @@ void TestYuzu(const std::wstring& citron, const std::wstring& eden, const std::w
     Check(r.ok && !r.changed && !Exists(backup), "the order the file already has: nothing written");
     r = padcfg::ApplyYuzu(file, {Sdl(1, 0x0000, false, 0x2009, 0x057E)});
     Slurp(file, now);
-    Check(r.ok && r.missing == std::vector<int>{1}, "a Pro Controller the file has no entry for is reported");
+    Check(r.ok && !r.changed && r.missing == std::vector<int>{1}, "a Pro Controller the file has no entry for is reported");
     int lines = 0;
-    Check(OnlyPlayers(original, now, "1", lines) && lines == 1 && now.find("player_1_connected=false") != std::string::npos,
-          "... its player keeps what the file says; the only change is player 2 (no pad) set to not connected");
+    Check(now == original && !Exists(backup), "... and with no pad that has an entry, the file is left as it is");
     CopyFileW(citron.c_str(), file.c_str(), FALSE);
     DeleteFileW(backup.c_str());
 
@@ -815,6 +817,430 @@ void TestValues(const std::wstring& data, const std::wstring& work) {
     }
 }
 
+
+// ---- the pad in hand, and entries made for it -------------------------------------
+//
+// These write their own files (nothing of the data folder is needed).
+
+bool Spit(const std::wstring& path, const std::string& text) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"wb") || !f) return false;
+    const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+    fclose(f);
+    return ok;
+}
+
+size_t Count(const std::string& text, const std::string& what) {
+    size_t n = 0;
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) n++;
+    return n;
+}
+
+std::string Swap(std::string text, const std::string& from, const std::string& to) {
+    for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) text.replace(at, from.size(), to);
+    return text;
+}
+
+void TestInHand() {
+    printf("the pad in hand\n");
+    SetOrder({});
+    DebugFake("ds5 pro xbox");
+    State a, none;
+    a.buttons = kSouth;
+    const auto ids = [](const std::vector<Pad>& l) {
+        std::string s;
+        for (const auto& p : l) s += p.id + "=" + std::to_string(p.player) + " ";
+        return s;
+    };
+    const std::string plain = ids(List());
+    Check(plain == "fake:0=1 fake:1=2 xinput:0=3 keyboard=0 ", "three pads in the order they came (" + plain + ")");
+    Check(Active().empty() && ids(ListForGame()) == plain, "nothing pressed yet: a game gets the same players");
+    DebugHold(1, a);
+    Poll(false);
+    DebugHold(1, none);
+    Poll(false);
+    Check(Active() == "fake:1", "a button on the Pro Controller: it is the pad in hand");
+    Check(ids(ListForGame()) == "fake:1=1 fake:0=2 xinput:0=3 keyboard=0 ", "... and player 1 of a game, the others behind it in their order (" + ids(ListForGame()) + ")");
+    Check(ids(List()) == plain, "... while the menu's own order is what it was");
+    State stick;
+    stick.lx = 1.0f;
+    DebugHold(0, stick);
+    Poll(false);
+    DebugHold(0, none);
+    Check(Active() == "fake:1", "a stick moved on another pad does not take over");
+    Sleep(150); // (an XInput press right after another pad's counts as that pad's echo)
+    DebugHold(2, a);
+    Poll(false);
+    DebugHold(2, none);
+    Poll(false);
+    Check(Active() == "xinput:0" && ids(ListForGame()) == "xinput:0=1 fake:0=2 fake:1=3 keyboard=0 ", "a button on the XInput pad: it comes first");
+    KeyboardUsed();
+    Check(Active().empty() && ids(ListForGame()) == plain, "a key pressed after that: no pad is in hand, the menu's order stands");
+
+    SetOrder({"fake:1", "keyboard"});
+    Check(ids(List()) == "fake:1=1 fake:0=3 xinput:0=4 keyboard=2 ", "a remembered order with the keyboard second");
+    DebugHold(0, a);
+    Poll(false);
+    DebugHold(0, none);
+    Poll(false);
+    Check(ids(ListForGame()) == "fake:0=1 fake:1=2 xinput:0=4 keyboard=3 ", "the DualSense in hand: first, then the remembered order, keyboard included (" + ids(ListForGame()) + ")");
+    Check(JoinOrder(Order()) == "fake:1|keyboard", "... and the remembered order is not rewritten");
+    DebugHold(1, a);
+    Poll(false);
+    DebugHold(1, none);
+    Poll(false);
+    Check(ids(ListForGame()) == ids(List()), "the pad that already is player 1 in hand: nothing changes");
+
+    SetOrder({});
+    DebugFake("ds5 jc");
+    Check(Active().empty(), "other pads: nobody in hand");
+    DebugHold(2, a); // the right Joy-Con of the pair
+    Poll(false);
+    DebugHold(2, none);
+    Poll(false);
+    Check(Active() == "pair:fake:1+fake:2" && ids(ListForGame()) == "pair:fake:1+fake:2=1 fake:0=2 keyboard=0 ",
+          "a button on one Joy-Con of a pair: the pair is the pad in hand (" + ids(ListForGame()) + ")");
+    DebugFake("ds5");
+    Check(Active().empty() && ids(ListForGame()) == "fake:0=1 keyboard=0 ", "the pad in hand gone: the menu's order");
+    DebugFake("");
+    Check(ids(ListForGame()) == "keyboard=1 ", "no pad at all: the keyboard");
+}
+
+// A Config.json shaped like Ryujinx's own, with these controller entries.
+struct RyuPad {
+    const char* backend;
+    std::string id;
+    const char* player;
+    const char* a = "B"; // what "button_a" is mapped to (a way to tell mappings apart)
+};
+
+std::string RyuObject(const RyuPad& p, const std::string& in, const std::string& eol) {
+    const std::string i2 = in + in, i3 = i2 + in, i4 = i3 + in;
+    std::string s = i2 + "{" + eol;
+    s += i3 + "\"left_joycon_stick\": {" + eol + i4 + "\"joystick\": \"Left\"," + eol + i4 + "\"invert_stick_x\": false," + eol + i4 + "\"stick_button\": \"LeftStick\"" + eol + i3 + "}," + eol;
+    s += i3 + "\"deadzone_left\": 0.25," + eol + i3 + "\"deadzone_right\": 0.1," + eol + i3 + "\"trigger_threshold\": 0.5," + eol;
+    s += i3 + "\"motion\": {" + eol + i4 + "\"motion_backend\": \"GamepadDriver\"," + eol + i4 + "\"sensitivity\": 85," + eol + i4 + "\"enable_motion\": true" + eol + i3 + "}," + eol;
+    s += i3 + "\"rumble\": {" + eol + i4 + "\"strong_rumble\": 2," + eol + i4 + "\"weak_rumble\": 1," + eol + i4 + "\"enable_rumble\": true" + eol + i3 + "}," + eol;
+    s += i3 + "\"right_joycon\": {" + eol + i4 + "\"button_plus\": \"Plus\"," + eol + i4 + "\"button_x\": \"Y\"," + eol + i4 + "\"button_a\": \"" + p.a + "\"" + eol + i3 + "}," + eol;
+    s += i3 + "\"version\": 1," + eol + i3 + "\"backend\": \"" + p.backend + "\"," + eol + i3 + "\"id\": \"" + p.id + "\"," + eol;
+    s += i3 + "\"name\": \"a pad {with} [brackets], \\\"quotes\\\"\"," + eol;
+    s += i3 + "\"controller_type\": \"ProController\"," + eol + i3 + "\"player_index\": \"" + p.player + "\"" + eol + i2 + "}";
+    return s;
+}
+
+std::string RyuFile(const std::vector<RyuPad>& pads, const std::string& in = "  ", const std::string& eol = "\n", const char* extra = "") {
+    std::string s = "{" + eol + in + "\"version\": 70," + eol + in + "\"enable_keyboard\": false," + eol + extra + in + "\"input_config\": [" + eol;
+    for (size_t i = 0; i < pads.size(); i++) s += RyuObject(pads[i], in, eol) + (i + 1 < pads.size() ? "," : "") + eol;
+    return s + in + "]," + eol + in + "\"enable_mouse\": false" + eol + "}" + eol;
+}
+
+padcfg::Want PadWant(int player, Kind kind, Link link, uint16_t product, uint16_t version, int index = 0) {
+    pads::Pad p;
+    p.kind = kind, p.link = link, p.player = player;
+    p.vendor = kind == Kind::SwitchPro ? 0x057E : 0x054C, p.product = product, p.version = version, p.sameIndex = index;
+    return padcfg::WantsFrom({p})[0];
+}
+
+padcfg::Want Anonymous(int player, Kind kind) {
+    pads::Pad p;
+    p.kind = kind, p.player = player, p.link = kind == Kind::Xbox ? Link::XInput : Link::Bluetooth;
+    return padcfg::WantsFrom({p})[0];
+}
+
+// The owner's own pad as his emulators wrote it: Ryujinx's id and the yuzu
+// family's identifier of a DualSense on a cable (version 0100), and the same
+// pad on Bluetooth (version 0000) as SDL 2 names it.
+const char* const kDsUsb = "0-56570003-054c-0000-e60c-000000016800";
+const char* const kDsBt = "0-56570003-054c-0000-e60c-000000006800";
+
+void TestRyuMade(const std::wstring& work) {
+    printf("Ryujinx family: a pad the file does not know\n");
+    const std::wstring file = work + L"\\made.json", backup = file + L".dockside-backup";
+    const padcfg::Want usb1 = PadWant(1, Kind::DualSense, Link::Usb, 0x0CE6, 0x0100), bt1 = PadWant(1, Kind::DualSense, Link::Bluetooth, 0x0CE6, 0x0000);
+    const padcfg::Want usb2 = PadWant(2, Kind::DualSense, Link::Usb, 0x0CE6, 0x0100);
+    std::string now;
+    padcfg::Result r;
+
+    for (const char* eol : {"\n", "\r\n"})
+        for (const char* in : {"  ", "    "}) {
+            const std::string e = eol, tag = std::string(e == "\n" ? "LF" : "CRLF") + ", " + std::to_string(strlen(in)) + " spaces: ";
+            const std::string original = RyuFile({{"GamepadSDL2", kDsUsb, "Player1"}}, in, e);
+            DeleteFileW(backup.c_str());
+            Spit(file, original);
+            r = padcfg::ApplyRyujinx(file, {usb1});
+            Check(r.ok && !r.changed && r.made == 0 && !Exists(backup), tag + "the pad the file is set up for: nothing written");
+            r = padcfg::ApplyRyujinx(file, {bt1}, true);
+            Slurp(file, now);
+            Check(r.ok && r.changed && r.made == 1 && r.missing.empty() && now == original && !Exists(backup),
+                  tag + "the same DualSense on Bluetooth, checking only: an entry would be made, nothing written, no backup");
+            r = padcfg::ApplyRyujinx(file, {bt1});
+            Slurp(file, now);
+            Check(r.ok && r.changed && r.made == 1 && r.missing.empty(), tag + "... for real: written");
+            // What the file must be now: the old entry with Player2, and after
+            // it a copy of it with the other id and Player1.
+            const std::string entry = RyuObject({"GamepadSDL2", kDsUsb, "Player1"}, in, e);
+            const std::string moved = RyuObject({"GamepadSDL2", kDsUsb, "Player2"}, in, e), made = RyuObject({"GamepadSDL2", kDsBt, "Player1"}, in, e);
+            const size_t at = original.find(entry);
+            std::string expect = original;
+            if (at != std::string::npos) expect.replace(at, entry.size(), moved + "," + e + made);
+            Check(at != std::string::npos && now == expect,
+                  tag + "the file is the old one with one more entry: a copy of the user's (mapping, motion, vibration, dead zones), id " + kDsBt + ", Player1; the old entry says Player2");
+            Check(e == "\n" ? now.find('\r') == std::string::npos : Count(now, "\r\n") == Count(now, "\n"), tag + "line endings are the file's own");
+            std::string kept;
+            Check(Slurp(backup, kept) && kept == original, tag + "the backup holds the file as it was");
+            r = padcfg::ApplyRyujinx(file, {bt1});
+            Check(r.ok && !r.changed && r.made == 0, tag + "asked again: read back, nothing more to write");
+            r = padcfg::ApplyRyujinx(file, {usb1});
+            Slurp(file, now);
+            expect = original;
+            if (at != std::string::npos) expect.replace(at, entry.size(), entry + "," + e + RyuObject({"GamepadSDL2", kDsBt, "Player2"}, in, e));
+            Check(r.ok && r.changed && r.made == 0 && now == expect, tag + "the old pad in hand again: it is Player1 as before, the added entry stays as Player2");
+            r = padcfg::ApplyRyujinx(file, {bt1, usb2});
+            Slurp(file, now);
+            Check(r.ok && r.changed && Count(now, "\"Player1\"") == 1 && Count(now, "\"Player2\"") == 1 &&
+                  now.find(std::string(kDsBt) + "\"," + e) < now.find("\"Player1\"") && now.find("\"Player1\"") > now.find("\"Player2\""),
+                  tag + "both connected, the Bluetooth one first: players 1 and 2, in that order");
+        }
+
+    // Both pads there, the new one first and without an entry: never an empty player 1.
+    DeleteFileW(backup.c_str());
+    std::string original = RyuFile({{"GamepadSDL2", kDsUsb, "Player1"}});
+    Spit(file, original);
+    r = padcfg::ApplyRyujinx(file, {bt1, usb2});
+    Slurp(file, now);
+    Check(r.ok && r.made == 1 && Count(now, "\"Player1\"") == 1 && Count(now, "\"Player2\"") == 1 && now.find(kDsUsb) < now.find("\"Player2\"") &&
+          now.find("\"Player2\"") < now.find(kDsBt), "the new pad first and the configured one second: an entry made, players 1 and 2");
+
+    // Pads no entry can be made for.
+    const padcfg::Want pro1 = PadWant(1, Kind::SwitchPro, Link::Bluetooth, 0x2009, 0x0001);
+    Spit(file, original);
+    r = padcfg::ApplyRyujinx(file, {pro1});
+    Slurp(file, now);
+    Check(r.ok && !r.changed && r.made == 0 && r.missing == std::vector<int>{1} && now == original,
+          "a Pro Controller where only a Sony pad is set up (letters sit differently): reported, file untouched");
+    r = padcfg::ApplyRyujinx(file, {pro1, usb2});
+    Slurp(file, now);
+    Check(r.ok && !r.changed && r.missing == std::vector<int>{1} && now == original,
+          "... with the configured pad second: that one stays Player1 (no empty player 1), file untouched");
+    r = padcfg::ApplyRyujinx(file, {Anonymous(1, Kind::Xbox), usb2});
+    Slurp(file, now);
+    Check(r.ok && !r.changed && r.missing == std::vector<int>{1} && now == original, "an XInput pad first, the configured pad second: the same");
+    r = padcfg::ApplyRyujinx(file, {Anonymous(1, Kind::JoyConPair), usb2});
+    Slurp(file, now);
+    Check(r.ok && !r.changed && r.missing == std::vector<int>{1} && now == original, "Joy-Con first, the configured pad second: the same");
+    // Joy-Con the user set up in the emulator (an id this module cannot read) keep their player.
+    original = RyuFile({{"GamepadSDL2", "0-00000005-057e-0000-0620-000001006801_0-00000005-057e-0000-0720-000001006802", "Player1"}, {"GamepadSDL2", kDsUsb, "Player2"}});
+    Spit(file, original);
+    r = padcfg::ApplyRyujinx(file, {Anonymous(1, Kind::JoyConPair), usb2});
+    Slurp(file, now);
+    Check(r.ok && !r.changed && now == original, "Joy-Con with an entry of their own at Player1, a pad at Player2: both stay");
+    r = padcfg::ApplyRyujinx(file, {usb1, Anonymous(2, Kind::JoyConPair)});
+    Slurp(file, now);
+    Check(r.ok && r.changed && now.find(kDsUsb) < now.find("\"Player1\"") && Count(now, "\"Player2\"") == 1, "the pad in hand instead: it is Player1, the Joy-Con entry Player2");
+
+    // A DualShock 4 takes the DualSense's entry (same sort of pad); its id is
+    // SDL's for it, name part included.
+    original = RyuFile({{"GamepadSDL2", kDsUsb, "Player1", "A"}});
+    Spit(file, original);
+    r = padcfg::ApplyRyujinx(file, {PadWant(1, Kind::DualShock4, Link::Usb, 0x09CC, 0x0100)});
+    Slurp(file, now);
+    uint8_t g[16];
+    SdlGuid(0x054C, 0x09CC, 0x0100, "PS4 Controller", g);
+    Check(r.ok && r.made == 1 && now.find("\"id\": \"" + RyujinxId(g, 0) + "\"") != std::string::npos && Count(now, "\"button_a\": \"A\"") == 2,
+          "a DUALSHOCK 4 where a DualSense is set up: a copy of that entry under " + RyujinxId(g, 0));
+    // The second of two identical pads.
+    Spit(file, original);
+    r = padcfg::ApplyRyujinx(file, {usb1, PadWant(2, Kind::DualSense, Link::Usb, 0x0CE6, 0x0100, 1)});
+    Slurp(file, now);
+    Check(r.ok && r.made == 1 && now.find("\"id\": \"1-56570003-054c-0000-e60c-000000016800\"") != std::string::npos && now.find(kDsUsb) < now.find("\"Player1\""),
+          "a second identical DualSense: a copy with index 1, as Player2");
+
+    // The forks clear the name part; SDL 3 says Bluetooth in the bus.
+    uint8_t p[16];
+    SdlGuid(0x057E, 0x2009, 0x0001, nullptr, p);
+    p[0] = 5, p[15] = 3;
+    const std::string proBt = RyujinxId(p, 0);
+    Check(proBt == "0-00000005-057e-0000-0920-000001006803", "a Pro Controller on Bluetooth as Ryubing (SDL 3) names it: " + proBt);
+    original = RyuFile({{"GamepadSDL3", proBt, "Player1"}, {"GamepadSDL3", "0-00000003-054c-0000-e60c-000000016800", "Player2", "A"}});
+    Spit(file, original);
+    r = padcfg::ApplyRyujinx(file, {pro1});
+    Check(r.ok && !r.changed && r.made == 0 && r.missing.empty(), "... its entry is recognised (the kind of pad SDL ends the identifier with)");
+    r = padcfg::ApplyRyujinx(file, {PadWant(1, Kind::SwitchPro, Link::Usb, 0x2009, 0x0210)});
+    Slurp(file, now);
+    Check(r.ok && r.made == 1 && now.find("\"id\": \"0-00000003-057e-0000-0920-000010026803\"") != std::string::npos && Count(now, "\"button_a\": \"B\"") == 2,
+          "the same Pro Controller on a cable: a copy of the Nintendo entry (not of the Sony one), name part cleared, bus 3");
+    Spit(file, original);
+    r = padcfg::ApplyRyujinx(file, {bt1});
+    Slurp(file, now);
+    Check(r.ok && r.made == 1 && now.find("\"id\": \"0-00000005-054c-0000-e60c-000000006800\"") != std::string::npos && Count(now, "\"button_a\": \"A\"") == 2,
+          "a DualSense on Bluetooth there: a copy of the Sony entry with bus 5");
+    // Ids that disagree about the name part: no copy.
+    original = RyuFile({{"GamepadSDL2", kDsUsb, "Player1"}, {"GamepadSDL2", "0-00000003-054c-0000-cc09-000000016800", "Player2"}});
+    Spit(file, original);
+    r = padcfg::ApplyRyujinx(file, {bt1});
+    Slurp(file, now);
+    Check(r.ok && r.made == 0 && r.missing == std::vector<int>{1} && now == original, "ids that disagree about the name part: nothing is made");
+    // Eight players taken: no room for a copy.
+    std::vector<RyuPad> full;
+    std::vector<std::string> names;
+    for (int i = 0; i < 8; i++) names.push_back("Player" + std::to_string(i + 1));
+    for (int i = 0; i < 8; i++) full.push_back({"GamepadSDL2", std::to_string(i) + "-56570003-054c-0000-e60c-000000016800", names[i].c_str()});
+    original = RyuFile(full);
+    Spit(file, original);
+    r = padcfg::ApplyRyujinx(file, {bt1});
+    Slurp(file, now);
+    Check(r.ok && r.made == 0 && now == original, "all eight players taken: nothing is made");
+    // Ryubing's own following of the device in use.
+    original = RyuFile({{"GamepadSDL3", "0-00000003-054c-0000-e60c-000000016800", "Player2"}}, "  ", "\n",
+                       "  \"player_input_assignments\": [{\"player_index\": \"Player1\", \"enable_dynamic_input_swap\": true, \"devices\": []}],\n");
+    Spit(file, original);
+    DeleteFileW(backup.c_str());
+    r = padcfg::ApplyRyujinx(file, {usb1});
+    Slurp(file, now);
+    Check(r.ok && !r.changed && now == original && !Exists(backup), "\"dynamic input swap\" on: the file is the emulator's business, untouched");
+    original = Swap(original, "\"enable_dynamic_input_swap\": true", "\"enable_dynamic_input_swap\": false");
+    Spit(file, original);
+    r = padcfg::ApplyRyujinx(file, {usb1});
+    Check(r.ok && r.changed, "... off: the entry is moved as usual");
+    DeleteFileW(file.c_str());
+    DeleteFileW(backup.c_str());
+}
+
+// A qt-config.ini shaped like the yuzu family's: [Controls] with eight
+// players, each line with its "\default" flag. `guids[n]`: the pad player n
+// is bound to ("" = built-in values, which are the keyboard's).
+std::string YuzuFile(const std::vector<std::string>& guids, const std::string& eol = "\n") {
+    std::string s = "[Core]" + eol + "use_multi_core\\default=true" + eol + "use_multi_core=true" + eol + eol + "[Controls]" + eol;
+    s += "vibration_enabled\\default=true" + eol + "vibration_enabled=true" + eol;
+    for (int n = 0; n < 8; n++) {
+        const std::string g = n < static_cast<int>(guids.size()) ? guids[n] : "", pre = "player_" + std::to_string(n) + "_";
+        const auto pair = [&](const std::string& name, const std::string& builtin, const std::string& own) {
+            s += pre + name + "\\default=" + (g.empty() || own.empty() ? "true" : "false") + eol + pre + name + "=" + (g.empty() || own.empty() ? builtin : own) + eol;
+        };
+        const std::string dev = "engine:sdl,port:0,guid:" + g;
+        pair("type", "0", "");
+        s += pre + "connected\\default=" + (n == 0 || g.empty() ? "true" : "false") + eol + pre + "connected=" + (n == 0 || !g.empty() ? "true" : "false") + eol;
+        pair("vibration_strength", "100", "70");
+        pair("profile_name", "", "mine");
+        pair("button_a", "\"engine:keyboard,code:67,toggle:0\"", "\"" + dev + ",button:1\"");
+        pair("button_b", "\"engine:keyboard,code:88,toggle:0\"", "\"button:0," + dev + "\"");
+        pair("button_screenshot", "[empty]", "");
+        pair("lstick", "\"engine:analog_from_button,up:engine$0keyboard$1code$087$1toggle$00\"", "\"" + dev + ",axis_x:0,axis_y:1,deadzone:0.150000,range:0.950000\"");
+        pair("rstick", "\"engine:analog_from_button,up:engine$0keyboard$1code$073$1toggle$00\"", "\"" + dev + ",axis_x:2,axis_y:3,deadzone:0.150000\"");
+        pair("motionleft", "\"engine:keyboard,code:86,toggle:0\"", "\"" + dev + ",motion:0\"");
+    }
+    return s + "mouse_enabled\\default=true" + eol + "mouse_enabled=false" + eol + eol + "[UI]" + eol + "fullscreen\\default=true" + eol + "fullscreen=false" + eol;
+}
+
+// The lines of player `n` with the player number taken out, joined.
+std::string PlayerLines(const std::string& text, int n) {
+    const std::string pre = "player_" + std::to_string(n) + "_";
+    std::string out;
+    for (const std::string& l : Lines(text))
+        if (l.compare(0, pre.size(), pre) == 0 && l.compare(pre.size(), 9, "connected") != 0) out += l.substr(pre.size());
+    return out;
+}
+
+void TestYuzuMade(const std::wstring& work) {
+    printf("yuzu family: a pad the file does not know\n");
+    const std::wstring file = work + L"\\made.ini", backup = file + L".dockside-backup";
+    // The owner's DualSense as Citron wrote it: on a cable, and on Bluetooth (SDL 2).
+    const std::string usb = "030000004c050000e60c000000016800", bt2 = "030000004c050000e60c000000006800", bt3 = "050000004c050000e60c000000006800";
+    const padcfg::Want usb1 = PadWant(1, Kind::DualSense, Link::Usb, 0x0CE6, 0x0100), bt1 = PadWant(1, Kind::DualSense, Link::Bluetooth, 0x0CE6, 0x0000);
+    const padcfg::Want usb2 = PadWant(2, Kind::DualSense, Link::Usb, 0x0CE6, 0x0100), btp2 = PadWant(2, Kind::DualSense, Link::Bluetooth, 0x0CE6, 0x0000);
+    std::string now, kept;
+    padcfg::Result r;
+    int lines = 0;
+
+    for (const char* eol : {"\n", "\r\n"}) {
+        const std::string e = eol, tag = e == "\n" ? "LF: " : "CRLF: ";
+        // Set up over Bluetooth by an emulator with SDL 3; the pad is now on a cable.
+        const std::string original = YuzuFile({bt3}, e);
+        DeleteFileW(backup.c_str());
+        Spit(file, original);
+        r = padcfg::ApplyYuzu(file, {bt1});
+        Check(r.ok && !r.changed && r.made == 0 && r.missing.empty() && !Exists(backup), tag + "the pad the file is set up for: nothing written");
+        r = padcfg::ApplyYuzu(file, {usb1}, true);
+        Slurp(file, now);
+        Check(r.ok && r.changed && r.made == 1 && r.missing.empty() && now == original && !Exists(backup),
+              tag + "the same pad on a cable, checking only: an entry would be made, nothing written, no backup");
+        r = padcfg::ApplyYuzu(file, {usb1});
+        Slurp(file, now);
+        Check(r.ok && r.changed && r.made == 1 && r.missing.empty(), tag + "... for real: written");
+        Check(OnlyPlayers(original, now, "07", lines), tag + "only lines of players 1 and 8 differ, and no line is added or removed");
+        Check(PlayerLines(now, 7) == PlayerLines(original, 0), tag + "the user's entry is whole, now as player 8 (the free player took its place)");
+        Check(PlayerLines(now, 0) == Swap(PlayerLines(original, 0), "guid:" + bt3, "guid:" + usb),
+              tag + "player 1 is a copy of it (mapping, sticks, motion, vibration strength) in which only the identifier differs: " + usb);
+        Check(now.find("player_0_connected\\default=true" + e + "player_0_connected=true" + e) != std::string::npos &&
+              now.find("player_7_connected\\default=true" + e + "player_7_connected=false" + e) != std::string::npos,
+              tag + "player 1 is connected, player 8 is not");
+        Check(e == "\n" ? now.find('\r') == std::string::npos : Count(now, "\r\n") == Count(now, "\n"), tag + "line endings are the file's own");
+        Check(Slurp(backup, kept) && kept == original, tag + "the backup holds the file as it was");
+        r = padcfg::ApplyYuzu(file, {usb1});
+        Check(r.ok && !r.changed && r.made == 0, tag + "asked again: read back, nothing more to write");
+        const std::string first = now;
+        r = padcfg::ApplyYuzu(file, {bt1});
+        Slurp(file, now);
+        Check(r.ok && r.changed && r.made == 0 && PlayerLines(now, 0) == PlayerLines(original, 0) && PlayerLines(now, 7) == PlayerLines(first, 0) &&
+              OnlyPlayers(original, now, "7", lines),
+              tag + "the pad on Bluetooth again: its entry is player 1 as before; the copy stays, as player 8, not connected");
+        r = padcfg::ApplyYuzu(file, {usb1, btp2});
+        Slurp(file, now);
+        Check(r.ok && r.changed && PlayerLines(now, 0) == PlayerLines(first, 0) && PlayerLines(now, 1) == PlayerLines(original, 0) &&
+              now.find("player_1_connected\\default=false" + e + "player_1_connected=true" + e) != std::string::npos,
+              tag + "both there, the cable one first: players 1 and 2 in that order, both connected");
+    }
+
+    // SDL 3 known from another identifier: a Bluetooth copy can be written.
+    std::string original = YuzuFile({usb, "", "050000007e0500000920000001006803"});
+    Spit(file, original);
+    r = padcfg::ApplyYuzu(file, {bt1});
+    Slurp(file, now);
+    Check(r.ok && r.made == 1 && PlayerLines(now, 0) == Swap(PlayerLines(original, 0), "guid:" + usb, "guid:" + bt3),
+          "set up on a cable, now on Bluetooth, the file showing SDL 3: a copy with bus 5 and the other version number");
+    // Not known: nothing is guessed, and with nobody served the file stays.
+    original = YuzuFile({usb});
+    Spit(file, original);
+    DeleteFileW(backup.c_str());
+    r = padcfg::ApplyYuzu(file, {bt1});
+    Slurp(file, now);
+    Check(r.ok && !r.changed && r.made == 0 && r.missing == std::vector<int>{1} && now == original && !Exists(backup),
+          "set up on a cable, now on Bluetooth, SDL 2 or 3 unknown: reported, file untouched");
+    r = padcfg::ApplyYuzu(file, {bt1, usb2});
+    Slurp(file, now);
+    Check(r.ok && !r.changed && r.missing == std::vector<int>{1} && now == original, "... with the configured pad second: that one stays player 1, file untouched");
+    // Another model: button numbers are the device's own, nothing is copied.
+    r = padcfg::ApplyYuzu(file, {PadWant(1, Kind::DualShock4, Link::Usb, 0x09CC, 0x0100)});
+    Slurp(file, now);
+    Check(r.ok && !r.changed && r.made == 0 && r.missing == std::vector<int>{1} && now == original, "a DUALSHOCK 4 where a DualSense is set up: reported, file untouched");
+    r = padcfg::ApplyYuzu(file, {Anonymous(1, Kind::Xbox), usb2});
+    Slurp(file, now);
+    Check(r.ok && !r.changed && r.missing == std::vector<int>{1} && now == original, "an XInput pad first, the configured pad second: the configured one stays player 1");
+    // A second identical pad on a cable: the same identifier, port 1.
+    r = padcfg::ApplyYuzu(file, {usb1, PadWant(2, Kind::DualSense, Link::Usb, 0x0CE6, 0x0100, 1)});
+    Slurp(file, now);
+    Check(r.ok && r.made == 1 && PlayerLines(now, 0) == PlayerLines(original, 0) && PlayerLines(now, 1) == Swap(PlayerLines(original, 0), "port:0", "port:1") &&
+          now.find("player_1_connected=true") != std::string::npos,
+          "a second identical DualSense: player 2 is a copy bound to port 1");
+    // Two pads that both have entries keep the order asked for.
+    original = YuzuFile({bt2, usb});
+    Spit(file, original);
+    r = padcfg::ApplyYuzu(file, {PadWant(1, Kind::DualSense, Link::Bluetooth, 0x0CE6, 0x0000), usb2});
+    Check(r.ok && !r.changed, "two pads set up as players 1 and 2 (SDL 2 identifiers), asked for in that order: nothing written");
+    r = padcfg::ApplyYuzu(file, {usb1, btp2});
+    Slurp(file, now);
+    Check(r.ok && r.changed && r.made == 0 && PlayerLines(now, 0) == PlayerLines(original, 1) && PlayerLines(now, 1) == PlayerLines(original, 0),
+          "... in the other order: the two entries change places");
+    // No player without settings of its own: no room for a copy.
+    original = YuzuFile({bt3, usb, usb, usb, usb, usb, usb, usb});
+    Spit(file, original);
+    r = padcfg::ApplyYuzu(file, {PadWant(1, Kind::DualSense, Link::Usb, 0x0CE6, 0x0100, 5)});
+    Slurp(file, now);
+    Check(r.ok && r.made == 0 && now == original, "every player has settings of its own: nothing is made");
+    DeleteFileW(file.c_str());
+    DeleteFileW(backup.c_str());
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -837,9 +1263,16 @@ int wmain(int argc, wchar_t** argv) {
     TestIds(data);
     TestOrder();
     TestRemap();
-    TestValues(data, work);
-    TestRyujinx(data + L"\\ryujinx\\Config.json", work);
-    TestYuzu(data + L"\\citron\\config\\qt-config.ini", data + L"\\eden\\config\\qt-config.ini", work);
+    if (Exists(data)) {
+        TestValues(data, work);
+        TestRyujinx(data + L"\\ryujinx\\Config.json", work);
+        TestYuzu(data + L"\\citron\\config\\qt-config.ini", data + L"\\eden\\config\\qt-config.ini", work);
+    } else {
+        printf("no data folder (%ls): the checks on the owner's emulator files are skipped\n", data.c_str());
+    }
+    TestRyuMade(work);
+    TestYuzuMade(work);
+    TestInHand(); // last: from here on the pads are made-up ones
     printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }
