@@ -121,8 +121,11 @@ machine that still struggles, or to look into a drawing fault:
 Settings, users, captures and caches live in `%APPDATA%\NSW-Home` (Windows) or
 `~/.config/NSW-Home` (Linux). Nothing is written to the emulators' folders except the settings
 NSW-Home manages for you, always with a backup of the original file. The profile pictures your
-friends show you, and the pictures of their games, are kept in the `friendpics` folder there; resetting NSW-Home from its settings
-removes them, and removing a friend removes theirs.
+friends show you, and the pictures of their games, are kept in the `friendpics` folder there;
+removing a friend removes theirs. Resetting NSW-Home from its settings empties that folder, but
+it does not end friends: your friends, your friend code and "Share My Activity" stay as they
+were (the pictures are fetched again), and only "Show My Picture to Friends" is turned off. To
+stop sharing, turn "Share My Activity" off.
 
 ## Privacy
 

@@ -1307,11 +1307,27 @@ bool ProgramInfo(const std::wstring&, std::wstring&, const std::wstring&) {
 
 // ---- entry ----------------------------------------------------------------
 
+// The size of the offscreen picture of --shot and --shotseq: 1920x1080, the
+// size of the reference captures, unless NSWHOME_SHOTSIZE=<width>x<height>
+// asks for another (as in main.cpp).
+static void ShotSize(int& w, int& h) {
+    w = 1920;
+    h = 1080;
+    int sw = 0, sh = 0;
+    const char* text = getenv("NSWHOME_SHOTSIZE");
+    if (text && sscanf(text, "%dx%d", &sw, &sh) == 2 && sw >= 320 && sh >= 180 && sw <= 8192 && sh <= 8192) {
+        w = sw;
+        h = sh;
+    }
+}
+
 static int RunShot(const std::wstring& screen, const std::wstring& out) {
     // Debug: render one screen offscreen to a PNG and exit, without ever
     // creating a window.
     games = ScanLibrary();
-    if (!gfx::AttachOffscreen(1920, 1080)) return 2; // same size as the reference captures
+    int shotW, shotH;
+    ShotSize(shotW, shotH);
+    if (!gfx::AttachOffscreen(shotW, shotH)) return 2;
     ui::Init();
     ui::DebugGoto(screen);
     for (int i = 0; i < 90; i++) {
@@ -1420,7 +1436,9 @@ static int RunShotSeq(const std::wstring& screen, const std::wstring& dir, int f
     if (steps.empty()) steps.push_back({0, L"A"});
 
     games = ScanLibrary();
-    if (!gfx::AttachOffscreen(1920, 1080)) return 2;
+    int shotW, shotH;
+    ShotSize(shotW, shotH);
+    if (!gfx::AttachOffscreen(shotW, shotH)) return 2;
     ui::Init();
     ui::DebugGoto(screen);
     int i = 0;

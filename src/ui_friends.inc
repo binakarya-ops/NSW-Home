@@ -179,8 +179,10 @@ void FriendsTrace(const std::string& what, const std::string& owner) {
 // be read: no picture, friends see the disc. A picture that is one of the
 // ready-made discs is not sent as a picture: its colour is (TellDisc).
 //
-// Once after every start, and again whenever the picture changes (every path
-// that changes it calls RefreshAvatar) or the user begins to show it. The
+// Once after every start, and again whenever the picture changes (a path
+// that changes one user's calls RefreshAvatar; Reset and an import, which
+// change them all without it, FriendsFilesChanging) or the user begins to
+// show it. A user who stops showing it has it taken away from the module. The
 // reading and the encoding are done away from the drawing, one user at a
 // time; a test run does them on the spot, to stay the same from run to run.
 
@@ -197,12 +199,13 @@ std::map<std::string, FSend> fSend; // by user id
 struct FEncode {
     std::string owner;
     std::wstring file;             // the user's picture
-    bool kept = false;             // an original is kept beside it: it was made from an image, never a disc
+    std::wstring folder, original; // where an original is kept beside it, and how its name begins
     std::vector<uint32_t> palette; // the colours of the ready-made discs, 0xRRGGBB
     unsigned serial = 0;           // the user's `serial` when it began
     std::mutex reading;            // held while the picture file is open
     std::atomic<bool> stop{false}; // the picture is changing: the result will not be used
     std::atomic<bool> done{false};
+    std::atomic<bool> failed{false}; // the work could not be done: no picture
     int disc = -1;                 // the picture is the ready-made disc of this colour
     std::string jpeg;              // the copy, as friends::SetPicture takes it; empty: none
 };
@@ -212,37 +215,74 @@ std::shared_ptr<FEncode> fEncode;
 bool fSendBusy = false;
 
 // Whether a picture is one of the ready-made discs (a flat colour with the
-// initial in the middle), told from its pixels: the flag kept with the user
-// is not set by every path that makes one. Eight points round the edge, all
-// within ten of the same colour of the palette (or of the grey a user
-// without a name gets). The colour's index, or -1 for a picture.
+// initial in the middle, in white), told from its pixels: the flag kept with
+// the user is not set by every path that makes one. Eight points round the
+// edge, all within ten of the same colour of the palette (or of the grey a
+// user without a name gets); and then the whole of it: more than half is that
+// colour, and next to nothing (kDiscOther in a thousand) is anything but that
+// colour, white, or what lies between the two where they meet. A picture with
+// a flat ground in a colour of the palette (an emulator's own: a figure in
+// the middle) fails the second part and stays a picture. The colour's index,
+// or -1 for a picture.
+constexpr int kDiscFlat = 16, kDiscOff = 56, kDiscOther = 15;
 int TellDisc(const std::vector<uint8_t>& rgbPixels, int side, const std::vector<uint32_t>& palette) {
     if (side < 16 || rgbPixels.size() != static_cast<size_t>(side) * side * 3) return -1;
     const int a = 3, m = side / 2, z = side - 4;
     const int at[8][2] = {{a, a}, {m, a}, {z, a}, {a, m}, {z, m}, {a, z}, {m, z}, {z, z}};
     for (size_t c = 0; c <= palette.size(); c++) {
         const uint32_t colour = c < palette.size() ? palette[c] : 0x8C8C8C;
+        int ground[3], toWhite[3], length = 0;
+        for (int k = 0; k < 3; k++) {
+            ground[k] = static_cast<int>((colour >> (16 - 8 * k)) & 255);
+            toWhite[k] = 255 - ground[k];
+            length += toWhite[k] * toWhite[k];
+        }
         bool all = true;
         for (const auto& p : at) {
             const uint8_t* px = &rgbPixels[(static_cast<size_t>(p[1]) * side + p[0]) * 3];
-            for (int k = 0; k < 3; k++) all = all && abs(static_cast<int>(px[k]) - static_cast<int>((colour >> (16 - 8 * k)) & 255)) <= 10;
+            for (int k = 0; k < 3; k++) all = all && abs(static_cast<int>(px[k]) - ground[k]) <= 10;
         }
+        if (!all) continue;
+        // Every pixel against the line from the colour to white.
+        size_t flat = 0, other = 0;
+        const size_t count = static_cast<size_t>(side) * side;
+        for (size_t i = 0; i < count; i++) {
+            const uint8_t* px = &rgbPixels[i * 3];
+            int from[3], along = 0, apart = 0, off = 0;
+            for (int k = 0; k < 3; k++) {
+                from[k] = static_cast<int>(px[k]) - ground[k];
+                along += from[k] * toWhite[k];
+                apart = (std::max)(apart, abs(from[k]));
+            }
+            along = (std::max)(0, (std::min)(along, length));
+            for (int k = 0; k < 3; k++) off = (std::max)(off, abs(from[k] - (length ? toWhite[k] * along / length : 0)));
+            flat += apart <= kDiscFlat ? 1 : 0;
+            other += off > kDiscOff ? 1 : 0;
+        }
+        if (flat * 2 < count || other * 1000 > count * kDiscOther) return -1;
         // (The nameless grey has no place in the palette: the palette's own grey stands for it.)
-        if (all) return c < palette.size() ? static_cast<int>(c) : static_cast<int>(palette.size()) - 1;
+        return c < palette.size() ? static_cast<int>(c) : static_cast<int>(palette.size()) - 1;
     }
     return -1;
 }
 
 // The thread's work. It uses nothing but what it was given: gfx::MakeThumbJpeg
-// may be called from any thread, friends::PictureCanon only looks at bytes.
+// may be called from any thread, friends::PictureCanon only looks at bytes,
+// pchost::List only reads the names in a folder.
 void FriendsEncodeWork(FEncode& j) {
+    // An original kept beside the picture (data.cpp, AvatarSource): it was
+    // made from an image, and is never taken for a disc.
+    bool kept = false;
+    for (const pchost::Entry& e : pchost::List(j.folder))
+        kept = kept || (!e.dir && e.name.size() > j.original.size() && !_wcsnicmp(e.name.c_str(), j.original.c_str(), j.original.size()) &&
+                        (e.name.size() < 4 || _wcsicmp(e.name.c_str() + e.name.size() - 4, L".tmp")));
     for (int quality : kFSendQuality) {
         std::vector<uint8_t> out, pixels;
         {
             std::lock_guard<std::mutex> lk(j.reading);
             if (j.stop || !gfx::MakeThumbJpeg(j.file, kFSendSide, quality, 0x000000, out, &pixels)) return;
         }
-        if (!j.kept && !j.palette.empty()) {
+        if (!kept && !j.palette.empty()) {
             j.disc = TellDisc(pixels, kFSendSide, j.palette);
             if (j.disc >= 0) return;
         }
@@ -267,8 +307,48 @@ void FriendsPictureChanged(const std::string& userId) {
     Touch();
 }
 
+// A thread's work that cannot be done (no memory for a picture's pixels, a
+// file that cannot be read whole) is work with no result: the user has no
+// picture to show. Nothing a thread throws gets past here.
+template <class Job, class Work>
+void FriendsWorkSafely(const std::shared_ptr<Job>& j, Work work) {
+    try {
+        work(*j);
+    } catch (...) {
+        j->failed = true;
+    }
+    j->done = true;
+}
+// The work on a thread of its own; on the spot when a test run wants the same
+// result every time, and when no thread can be started.
+template <class Job, class Work>
+void FriendsWorkStart(const std::shared_ptr<Job>& j, Work work, bool onTheSpot) {
+    auto run = [j, work] { FriendsWorkSafely(j, work); };
+    if (!onTheSpot) {
+        try {
+            std::thread(run).detach();
+            return;
+        } catch (...) {
+        }
+    }
+    run();
+}
+
 // Once a frame: takes the copy that was being made, and starts the next.
 void FriendsSendFrame() {
+    // A user who does not show a picture (any more): what the module was
+    // handed is taken away from it. It holds no picture of such a user, so
+    // the one of before cannot begin to go out when the user shows it again,
+    // before the one of then has been made and handed over.
+    for (const User& user : cfg.users) {
+        FSend& s = fSend[user.id];
+        if (friends::PictureWanted(user.id)) continue;
+        if (s.given) {
+            friends::SetPicture(user.id, std::string());
+            FriendsTrace("taken back: the picture handed over before", user.id);
+        }
+        s.given = 0; // handed over again if the user shows it later
+    }
     if (fEncode) {
         if (!fEncode->done) {
             Touch(); // drawn again until it is there
@@ -282,7 +362,10 @@ void FriendsSendFrame() {
         // Still that picture, still that user, still shown to friends: else
         // nothing is handed over (and it is made again if it is ever wanted).
         if (user && !j->stop && s.serial == j->serial && friends::PictureWanted(j->owner)) {
-            if (j->disc >= 0) {
+            if (j->failed) {
+                friends::SetPicture(j->owner, std::string());
+                FriendsTrace("handed over: no picture (it could not be made)", j->owner);
+            } else if (j->disc >= 0) {
                 friends::SetColour(j->owner, j->disc);
                 friends::SetPicture(j->owner, std::string());
                 FriendsTrace("handed over: disc of colour " + std::to_string(j->disc), j->owner);
@@ -304,24 +387,17 @@ void FriendsSendFrame() {
     if (fSendBusy) return;
     for (const User& user : cfg.users) {
         FSend& s = fSend[user.id];
-        if (!friends::PictureWanted(user.id)) {
-            s.given = 0; // handed over again if the user shows it later
-            continue;
-        }
+        if (!friends::PictureWanted(user.id)) continue;
         if (s.given == s.serial) continue;
         auto j = std::make_shared<FEncode>();
         j->owner = user.id;
         j->file = AvatarPath(user.id);
-        j->kept = !AvatarSource(user.id).empty(); // (a look at the names in the avatars folder)
+        j->folder = DataDir() + L"\\avatars";
+        j->original = Widen(user.id) + L".src.";
         for (int i = 0; i < AvatarColours(); i++) j->palette.push_back(AvatarColour(i));
         j->serial = s.serial;
         fEncode = j;
-        auto work = [j] {
-            FriendsEncodeWork(*j);
-            j->done = true;
-        };
-        if (userTest && !fTraceThread) work();
-        else std::thread(work).detach();
+        FriendsWorkStart(j, FriendsEncodeWork, userTest && !fTraceThread);
         Touch();
         return;
     }
@@ -469,13 +545,20 @@ std::string FriendLowerId(std::string id) {
     for (char& c : id) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     return id;
 }
+// The same title ID, in whichever case each is written (nothing is copied:
+// this is asked of every game of the library, for every game drawn).
+bool FriendSameId(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (tolower(static_cast<unsigned char>(a[i])) != tolower(static_cast<unsigned char>(b[i]))) return false;
+    return true;
+}
 
 // The user's own game with that title ID, when its picture can be shown.
 Game* FriendGameMine(const std::string& titleId) {
     if (!FriendTitleId(titleId)) return nullptr;
-    const std::string id = FriendLowerId(titleId);
     for (Game& g : games)
-        if (!g.pc && g.titleId.size() == 16 && FriendLowerId(g.titleId) == id) return g.icon.empty() || g.icon.failed ? nullptr : &g;
+        if (!g.pc && FriendSameId(g.titleId, titleId)) return g.icon.empty() || g.icon.failed ? nullptr : &g;
     return nullptr;
 }
 
@@ -517,8 +600,47 @@ void DrawFriendGameArt(const friends::Friend& f, const std::string& titleId, flo
 // The friend list's card of someone who is playing: the game's picture,
 // small, over the lower right of the disc, rimmed in the card's own colour as
 // the mark for waiting requests is. Nothing when there is no picture.
+//
+// The user's own picture of the game is far larger than the badge, and drawn
+// that small it comes out grainy: the badge has a small decode of the same
+// file, of its own (fBadges, by the file; kFBadgeSide pixels, which is the
+// badge on a screen twice as large as the console's). They are let go of
+// when the library has been read again, and before the files change
+// (FriendsFilesChanging). The first decode takes its turn with the pictures
+// of friends (fPicDecodes); until then the badge is drawn from the large one.
+constexpr int kFBadgeSide = 96;
+std::map<std::wstring, Img> fBadges;
+const Game* fBadgesOf = nullptr; // the library they are of: its list, and how long it is
+size_t fBadgesCount = 0;
+void FriendsDropBadges() {
+    for (auto& kv : fBadges) kv.second.reset();
+    fBadges.clear();
+}
+Img* FriendBadgeImage(const friends::Friend& f) {
+    Game* mine = FriendGameMine(f.st.gameId);
+    if (!mine || mine->icon.path.empty()) return FriendGameImage(f, f.st.gameId);
+    if (fBadgesOf != games.data() || fBadgesCount != games.size()) {
+        FriendsDropBadges();
+        fBadgesOf = games.data();
+        fBadgesCount = games.size();
+    }
+    Img& own = fBadges[mine->icon.path];
+    if (own.empty()) {
+        own.path = mine->icon.path;
+        own.maxSize = kFBadgeSide;
+    }
+    if (own.failed) return &mine->icon;
+    if (!gfx::Decoded(own)) {
+        if (fPicDecodes > 0) {
+            Touch();
+            return &mine->icon;
+        }
+        fPicDecodes++;
+    }
+    return &own;
+}
 void DrawFriendGameBadge(const friends::Friend& f, float cx, float cy, Color ground) {
-    Img* im = FriendGameImage(f, f.st.gameId);
+    Img* im = FriendBadgeImage(f);
     if (!im) return;
     const float size = Px(48), rim = 2.5f, x = cx - size / 2, y = cy - size / 2;
     RRect(x - rim, y - rim, size + 2 * rim, size + 2 * rim, Px(6) + rim, ground);
@@ -633,7 +755,10 @@ struct FIcons {
     std::string made;                // what they were made from (FriendsIconsOf)
     std::vector<One> games;          // in the order to hand over
     std::vector<std::wstring> passed; // for the trace: the programs passed over for having no console title ID
+    std::mutex reading;              // held while a picture's file is open
+    std::atomic<bool> stop{false};   // the files are about to change: the result will not be used
     std::atomic<bool> done{false};
+    std::atomic<bool> failed{false}; // (never set by this work, which keeps what goes wrong to the game it went wrong for)
 };
 std::shared_ptr<FIcons> fIcons;
 std::map<std::string, std::string> fIconsGiven; // by user id: the `made` of what the module was last handed in this run
@@ -666,17 +791,26 @@ std::string FriendsIconsOf(const std::vector<FIcons::One>& list) {
     return made;
 }
 
-// The thread's work. As FriendsEncodeWork, it uses nothing but what it was given.
+// The thread's work. As FriendsEncodeWork, it uses nothing but what it was
+// given. A picture that cannot be worked on at all (no memory for it) leaves
+// that game without an icon, and the others are still made.
 void FriendsIconsWork(FIcons& j) {
-    for (auto& g : j.games)
-        for (const FIconTry& t : kFIconTry) {
-            std::vector<uint8_t> out;
-            if (!gfx::MakeThumbJpeg(g.file, t.side, t.quality, kFIconMatte, out)) break;
-            std::string canon;
-            if (friends::PictureCanon(std::string(out.begin(), out.end()), canon) && canon.size() <= friends::kIconSendBytes) {
-                g.jpeg = std::move(canon);
-                break;
+    for (auto& g : j.games) try {
+            for (const FIconTry& t : kFIconTry) {
+                std::vector<uint8_t> out;
+                {
+                    std::lock_guard<std::mutex> lk(j.reading);
+                    if (j.stop) return;
+                    if (!gfx::MakeThumbJpeg(g.file, t.side, t.quality, kFIconMatte, out)) break;
+                }
+                std::string canon;
+                if (friends::PictureCanon(std::string(out.begin(), out.end()), canon) && canon.size() <= friends::kIconSendBytes) {
+                    g.jpeg = std::move(canon);
+                    break;
+                }
             }
+        } catch (...) {
+            g.jpeg.clear();
         }
 }
 
@@ -693,9 +827,10 @@ void FriendsIconsFrame(bool tick) {
         fSendBusy = false;
         bool user = false;
         for (const User& one : cfg.users) user = user || one.id == j->owner;
-        // Still that user, still sharing: else nothing is handed over (and
-        // they are made again if the user ever shares).
-        if (user && friends::Sharing(j->owner)) {
+        // Still that user, still sharing, and not given up half way: else
+        // nothing is handed over (and they are made again: at once when they
+        // were given up, when the user shares otherwise).
+        if (user && !j->stop && friends::Sharing(j->owner)) {
             std::vector<friends::IconOut> list;
             std::string said;
             for (const auto& g : j->games) {
@@ -739,15 +874,57 @@ void FriendsIconsFrame(bool tick) {
         if (given != fIconsGiven.end() && given->second == j->made) continue;
         fIcons = j;
         fSendBusy = true;
-        auto work = [j] {
-            FriendsIconsWork(*j);
-            j->done = true;
-        };
-        if ((userTest && !fTraceThread) || j->games.empty()) work(); // (nothing to make: no thread for it)
-        else std::thread(work).detach();
+        FriendsWorkStart(j, FriendsIconsWork, (userTest && !fTraceThread) || j->games.empty()); // (nothing to make: no thread for it)
         Touch();
         return;
     }
+}
+
+// The files of pictures are about to be removed or written over, all of them
+// (Reset, an import): no thread of this page has one open when this returns,
+// what the threads were making is not used, and every user's picture is made
+// again from what is there afterwards (FriendsFilesChanged, when it is).
+std::vector<std::string> fUsersBefore;
+void FriendsFilesChanging() {
+    fUsersBefore.clear();
+    for (const User& user : cfg.users) {
+        fUsersBefore.push_back(user.id);
+        FriendsPictureChanged(user.id);
+    }
+    if (fIcons) {
+        fIcons->stop = true;
+        std::lock_guard<std::mutex> lk(fIcons->reading);
+    }
+    FriendsDropBadges();
+}
+// And the settings have been read again after it: the users may be others.
+// The pictures of those there now are marked once more (the files are the
+// new ones only now); one who is gone has no picture and no icons left with
+// the friends module.
+void FriendsFilesChanged() {
+    for (const User& user : cfg.users) FriendsPictureChanged(user.id);
+    for (const std::string& id : fUsersBefore) {
+        bool still = false;
+        for (const User& user : cfg.users) still = still || user.id == id;
+        if (still) continue;
+        friends::SetPicture(id, std::string());
+        friends::SetIcons(id, {});
+        fSend.erase(id);
+        fIconsGiven.erase(id);
+    }
+    fUsersBefore.clear();
+}
+// A user is about to be removed: their picture's file is let go of, and the
+// friends module is left with no picture of theirs and their switch off.
+// (What the module keeps of a user stays in friends.dat, and an emulator's
+// profile taken over again later is the same user again: whoever that is
+// turns the switch on knowingly, it is not found on.)
+void FriendsUserGoing(const std::string& userId) {
+    FriendsEnsure();
+    FriendsPictureChanged(userId);
+    friends::SetPictureOn(userId, false);
+    friends::SetPicture(userId, std::string());
+    FriendsTrace("user removed: switch off, no picture", userId);
 }
 
 const friends::Friend* FriendByCode(int u, const std::string& code) {
@@ -1611,7 +1788,7 @@ std::vector<URow> FriendProfileRows(int u, const friends::Friend& f) {
         r.value = g.seconds < 60 ? std::wstring(L"menos de 1 min") : PlayTime(g.seconds);
         r.who = &f;
         r.gameId = g.id;
-        r.most = g.seconds == most;
+        r.most = most >= 60 && g.seconds == most; // (nothing stands out while all of it is under a minute)
         const std::wstring label = r.label, value = g.seconds < 60 ? std::wstring(L"Menos de 1 min") : PlayTime(g.seconds);
         r.act = [label, value, nick] { Info(label + L"\n\nTiempo de juego de " + nick + L": " + value); };
         rows.push_back(r);

@@ -428,6 +428,9 @@ void PackAhead(const std::wstring& name) {
 // are told too: the small copy that user's friends get is made again
 // (FriendsPictureChanged, ui_friends.inc).
 void FriendsPictureChanged(const std::string& userId);
+void FriendsFilesChanging();                         // ui_friends.inc: every picture's file is about to be removed or replaced
+void FriendsFilesChanged();                          // ui_friends.inc: and the settings were read again after it
+void FriendsUserGoing(const std::string& userId);    // ui_friends.inc: a user is about to be removed
 void RefreshAvatar(int user) {
     avatars[cfg.users[user].id].reset();
     FriendsPictureChanged(cfg.users[user].id);
@@ -5328,7 +5331,9 @@ void UserMenu(int u) {
                         (OnAndroid() ? L"?\nDejará de aparecer en la consola." // [android] no saves are kept per user there
                                      : L"?\nSus datos de guardado se quedan en el disco,\npero dejará de aparecer en la consola."),
                     {L"Cancelar", L"Eliminar"}, [u](int b) {
-                        if (b == 1 && u < static_cast<int>(cfg.users.size())) UserReport(RemoveUser(u));
+                        if (b != 1 || u >= static_cast<int>(cfg.users.size())) return;
+                        if (cfg.users.size() > 1) FriendsUserGoing(cfg.users[u].id);
+                        UserReport(RemoveUser(u));
                     });
             }
         });
@@ -8257,8 +8262,10 @@ std::vector<Row> PcSerialRows() {
 }
 
 // Pictures on screen keep their files open: they are let go of before the
-// files are replaced or removed.
+// files are replaced or removed. So are the ones the friends pages read away
+// from the drawing, and each user's picture counts as changed for them.
 void PcDropPictures() {
+    FriendsFilesChanging();
     for (auto& kv : avatars) kv.second.reset();
     avatars.clear();
     for (Game& g : games) g.icon.reset();
@@ -8272,6 +8279,7 @@ void PcReload() {
     PcApplyOverscan();
     BuildSettings();
     RescanAsync();
+    FriendsFilesChanged(); // (PcDropPictures came first: the pictures are other files now, the users may be others)
 }
 
 const wchar_t* const kPcExportDir = L"NSW-Home-datos";
@@ -8343,6 +8351,13 @@ std::vector<Row> PcTransferRows() {
 // Back to the first start: NSW-Home's own files go, nothing else is touched.
 void PcFormat() {
     const std::wstring d = DataDir();
+    // The friends module keeps what it knows of each user by the user's id
+    // (friends.dat, which stays), and the first user gets the same id again.
+    // Friends and sharing stay as they were; the switch that shows the
+    // profile picture does not: whoever sets NSW-Home up again chooses a
+    // picture in the assistant, and it goes to nobody until they turn the
+    // switch on themselves.
+    for (const User& user : cfg.users) friends::SetPictureOn(user.id, false);
     PcDropPictures();
     games.clear();
     pchost::Remove(d + L"\\config.json");
@@ -8366,7 +8381,8 @@ void PcFormat() {
     gi = 0;
     // The settings are new, and so is the question about sharing. (friends.dat
     // stays, and the first user gets the same id again: one who was sharing
-    // still is, and is therefore not asked.)
+    // still is, and is therefore not asked; the picture is no longer shown,
+    // see above.)
     FriendsStartAgain();
     SetupBegin(true);
     stack = {Scr::Home, Scr::Setup};
@@ -13496,6 +13512,7 @@ void UserDelete(int u) {
             if (b != 1 || u >= static_cast<int>(cfg.users.size())) return;
             std::string id = cfg.users[u].id;
             avatars[id].reset(); // a decoded picture keeps its file open, and the file is about to go
+            if (cfg.users.size() > 1) FriendsUserGoing(id);
             std::string err = RemoveUser(u);
             if (err != "LAST_USER") {
                 avatars.erase(id);
@@ -15643,6 +15660,7 @@ void DrawDialogClassic(float dt) {
         Text(dlg.btns[i], bx + 8, y + msgH, bw - 16, btnH, 23.0f, T.accent, Center);
         if (i == dlg.sel) Cursor(bx + 1, y + msgH + 1, bw - 2, btnH - 2, 4.0f);
         AddHit(bx, y + msgH, bw, btnH, [i] {
+            if (now < dlg.deafUntil) return; // (as A: and the cursor stays on the button it was put on)
             dlg.sel = i;
             OnButtonImpl(Btn::A);
         });
@@ -15809,6 +15827,10 @@ void DrawDialog(float dt) {
         }
         if (dlg.pressAt < 0)
             AddHit(c.x, c.y, c.w, c.h, [i] {
+                // A box that came up by itself takes no answer yet (see
+                // DialogButton), and a press meant for what was under it does
+                // not move its cursor to the button it happens to fall on.
+                if (now < dlg.deafUntil) return;
                 dlg.sel = i;
                 OnButtonImpl(Btn::A);
             });
