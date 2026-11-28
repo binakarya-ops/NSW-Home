@@ -29,7 +29,10 @@
 #include <cmath>
 #include <csetjmp>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <future>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <strings.h>
@@ -104,6 +107,119 @@ cairo_matrix_t ViewBase() {
     const float s = scale * viewZoom;
     cairo_matrix_init(&m, s, 0, 0, s, offX + (W / 2 - viewX * viewZoom) * scale, offY + (H / 2 - viewY * viewZoom) * scale);
     return m;
+}
+
+// ---- a frame as a list of steps ---------------------------------------------
+// Every drawing call is first made into a Step: what to draw, with which
+// numbers, under which transform. Normally the step is carried out at once.
+// For the window (SetDeferred) the steps of a frame are kept instead, and End
+// lays them next to the steps of the frame before: where both say the same,
+// the picture already shows it and nothing is drawn; only the rectangle
+// around the steps that differ is drawn again, from the steps that reach it.
+// A menu left alone therefore costs what its moving part costs (the cursor),
+// and nothing at all when nothing moves.
+//
+// The picture must come out exactly as if the whole frame had been drawn.
+// Cairo does not give that through a clip: a shape cut by a clip box is
+// rasterised from a cut outline and its edge pixels can differ by a few
+// levels from the uncut shape's, anywhere along the shape (measured: about
+// half of all slanted fills and strokes; only boxes parallel to the pixels
+// are safe). So the steps that reach the rectangle are drawn uncut, on a
+// spare picture of the same size, and the rectangle is copied from there
+// (see DrawPart).
+
+struct LaidText;
+
+enum Op : uint8_t {
+    OpClear,
+    OpRect,
+    OpRRect,
+    OpRRectStroke,
+    OpRRectStrokeGrad,
+    OpCircle,
+    OpCircleStroke,
+    OpLine,
+    OpArc,
+    OpTriangle,
+    OpText,
+    OpImage,
+    // The ones that draw nothing themselves but hold what follows, last.
+    OpPushClip,
+    OpPopClip,
+    OpPushLayer,
+    OpPopLayer
+};
+
+struct Step {
+    Op op = OpClear;
+    int count = 0;  // gradient stops
+    int link = -1;  // gradient: its first stop in Frame::stops. Clip, layer: the step that closes it.
+    float a[8] = {};
+    Color c = {};
+    cairo_matrix_t m = {};       // the transform in force
+    uint64_t scope = 0;          // the clips and layers it is inside of (see Scope)
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0; // no pixel outside this box is touched; empty = none at all
+    const LaidText* text = nullptr;
+    cairo_surface_t* surface = nullptr; // a picture; the list holds a reference
+};
+
+struct Frame {
+    std::vector<Step> steps;
+    std::vector<Color> stops;
+    std::vector<std::shared_ptr<LaidText>> texts; // keeps Step::text alive
+    void Clear() {
+        for (Step& s : steps)
+            if (s.surface) cairo_surface_destroy(s.surface);
+        steps.clear();
+        stops.clear();
+        texts.clear();
+    }
+};
+
+// An open clip or layer while a frame is being written down. `hash` names it
+// together with everything it is inside of; two steps with the same hash are
+// cut and blended the same way.
+struct Scope {
+    uint64_t hash;
+    int x0, y0, x1, y1; // what the clips let through
+    int step;           // the step that opened it
+    bool layer;
+};
+
+bool deferred = false;  // frames are kept as lists (SetDeferred)
+bool recording = false; // between Begin and End of such a frame
+bool direct = false;    // drawing into some other picture meanwhile (PaintAvatar)
+bool prevValid = false; // the target shows framePrev, all of it
+bool verifyRedraw = false;
+Frame frameNow, framePrev;
+std::vector<Scope> scopes;
+int layerSerial = 0;
+bool damaged = false;
+int damage[4] = {}; // x0, y0, x1, y1 of what End drew again
+// The picture a part of a frame is drawn on: like the target, and as large.
+// Made when first needed.
+cairo_surface_t* spare = nullptr;
+
+void DropSpare() {
+    if (spare) cairo_surface_destroy(spare);
+    spare = nullptr;
+}
+
+bool Writing() {
+    return recording && !direct;
+}
+void Exec(const Step& s, const Color* stops);
+// Carries the step out, or writes it down. The box is what it can cover, in
+// the current transform; `pad` widens it (half a stroke's width).
+void Emit(Step& s, double x0, double y0, double x1, double y1, double pad = 0.0);
+
+Step Make(Op op, Color c, std::initializer_list<float> a) {
+    Step s;
+    s.op = op;
+    s.c = c;
+    int i = 0;
+    for (float v : a) s.a[i++] = v;
+    return s;
 }
 
 } // namespace
@@ -525,9 +641,12 @@ struct TextSpec {
 struct LaidText {
     std::vector<cairo_path_data_t> path; // layout units, relative to the box's top left
     float width = 0;
+    float bx0 = 0, by0 = 0, bx1 = 0, by1 = 0; // the path lies inside this box
 };
 
-std::map<std::wstring, LaidText> textCache;
+// Shared with the frames that still show a text (see Frame), so that dropping
+// the cache never pulls a text from under them.
+std::map<std::wstring, std::shared_ptr<LaidText>> textCache;
 // The Windows backend keeps one text format per (size in eighths, weight) and
 // reuses it for every size that lands on the same key, so those all get the
 // size of whichever came first. Kept the same here so the two builds place
@@ -772,21 +891,40 @@ LaidText Build(const std::wstring& s, const TextSpec& t) {
     return out;
 }
 
-LaidText* Lay(const std::wstring& s, const TextSpec& t) {
+std::shared_ptr<LaidText> Lay(const std::wstring& s, const TextSpec& t) {
     std::wstring key = CacheKey(s, t);
     auto it = textCache.find(key);
-    if (it != textCache.end()) return &it->second;
+    if (it != textCache.end()) return it->second;
     if (textCache.size() > 600) textCache.clear(); // strings that change (the clock) would pile up otherwise
-    return &(textCache[key] = Build(s, t));
+    std::shared_ptr<LaidText> laid = std::make_shared<LaidText>(Build(s, t));
+    // The box around every point of the outlines, control points included.
+    bool first = true;
+    const std::vector<cairo_path_data_t>& p = laid->path;
+    for (size_t i = 0; i < p.size();) {
+        const int n = p[i].header.length;
+        if (n < 1) break;
+        for (size_t k = i + 1; k < i + static_cast<size_t>(n) && k < p.size(); k++) {
+            const float px = static_cast<float>(p[k].point.x), py = static_cast<float>(p[k].point.y);
+            if (first) laid->bx0 = laid->bx1 = px, laid->by0 = laid->by1 = py;
+            first = false;
+            laid->bx0 = (std::min)(laid->bx0, px);
+            laid->bx1 = (std::max)(laid->bx1, px);
+            laid->by0 = (std::min)(laid->by0, py);
+            laid->by1 = (std::max)(laid->by1, py);
+        }
+        i += static_cast<size_t>(n);
+    }
+    textCache[key] = laid;
+    return laid;
 }
 
-void FillLaid(LaidText* t, float x, float y, Color c) {
+void FillLaid(const LaidText* t, float x, float y, Color c) {
     if (!t || t->path.empty() || !cr) return;
     cairo_save(cr);
     cairo_translate(cr, x, y);
     cairo_path_t path;
     path.status = CAIRO_STATUS_SUCCESS;
-    path.data = t->path.data();
+    path.data = const_cast<cairo_path_data_t*>(t->path.data());
     path.num_data = static_cast<int>(t->path.size());
     cairo_new_path(cr);
     cairo_append_path(cr, &path);
@@ -798,6 +936,15 @@ void FillLaid(LaidText* t, float x, float y, Color c) {
 
 void DropText() {
     textCache.clear();
+}
+
+// A laid-out text with its box's top left at (x, y).
+void DrawLaid(const std::shared_ptr<LaidText>& t, float x, float y, Color c) {
+    if (!t || t->path.empty() || !cr) return;
+    Step s = Make(OpText, c, {x, y});
+    s.text = t.get();
+    if (Writing()) frameNow.texts.push_back(t);
+    Emit(s, x + t->bx0, y + t->by0, x + t->bx1, y + t->by1);
 }
 
 } // namespace
@@ -817,6 +964,11 @@ bool Init() {
 }
 
 void Shutdown() {
+    frameNow.Clear();
+    framePrev.Clear();
+    scopes.clear();
+    DropSpare();
+    deferred = recording = prevValid = damaged = false;
     DropText();
     formatSize.clear();
     symbolFormatSize.clear();
@@ -934,6 +1086,7 @@ void SetTextAccess(float factor, float extraEmbolden) {
 void SetColorFilter(int mode) {
     if (mode == colorFilter) return;
     colorFilter = mode;
+    prevValid = false; // every colour on screen changes, the unchanged steps' too
     generation++; // pictures are converted as they are decoded: decode them again
 }
 
@@ -996,11 +1149,329 @@ bool CreateTarget(int w, int h, cairo_format_t format) {
         return false;
     }
     cr = cairo_create(target);
+    prevValid = false; // an empty picture
+    DropSpare();
     Fit(static_cast<float>(w), static_cast<float>(h));
     return true;
 }
 
+uint64_t Mix(uint64_t h, const void* data, size_t n) { // FNV-1a
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+// The pixels a box in the current transform can reach, two to spare on every
+// side for antialiasing, cut to the picture and to the open clips.
+void Reach(Step& s, double x0, double y0, double x1, double y1, double pad) {
+    const int tw = cairo_image_surface_get_width(target), th = cairo_image_surface_get_height(target);
+    if (x0 > x1) std::swap(x0, x1);
+    if (y0 > y1) std::swap(y0, y1);
+    pad = fabs(pad);
+    double xs[4] = {x0 - pad, x1 + pad, x0 - pad, x1 + pad}, ys[4] = {y0 - pad, y0 - pad, y1 + pad, y1 + pad};
+    double lx = 0, ly = 0, hx = 0, hy = 0;
+    bool sound = true;
+    for (int i = 0; i < 4; i++) {
+        cairo_matrix_transform_point(&cur, &xs[i], &ys[i]);
+        if (!std::isfinite(xs[i]) || !std::isfinite(ys[i])) sound = false;
+        if (i == 0) lx = hx = xs[i], ly = hy = ys[i];
+        lx = (std::min)(lx, xs[i]);
+        hx = (std::max)(hx, xs[i]);
+        ly = (std::min)(ly, ys[i]);
+        hy = (std::max)(hy, ys[i]);
+    }
+    if (!sound) { // numbers that say nothing: assume anywhere
+        s.x0 = s.y0 = 0;
+        s.x1 = tw;
+        s.y1 = th;
+    } else {
+        s.x0 = static_cast<int>((std::max)(0.0, (std::min)(static_cast<double>(tw), floor(lx) - 2)));
+        s.y0 = static_cast<int>((std::max)(0.0, (std::min)(static_cast<double>(th), floor(ly) - 2)));
+        s.x1 = static_cast<int>((std::max)(0.0, (std::min)(static_cast<double>(tw), ceil(hx) + 2)));
+        s.y1 = static_cast<int>((std::max)(0.0, (std::min)(static_cast<double>(th), ceil(hy) + 2)));
+    }
+    if (!scopes.empty()) {
+        const Scope& in = scopes.back();
+        s.x0 = (std::max)(s.x0, in.x0);
+        s.y0 = (std::max)(s.y0, in.y0);
+        s.x1 = (std::min)(s.x1, in.x1);
+        s.y1 = (std::min)(s.y1, in.y1);
+    }
+    if (s.x1 <= s.x0 || s.y1 <= s.y0) s.x0 = s.y0 = s.x1 = s.y1 = 0;
+}
+
+void Emit(Step& s, double x0, double y0, double x1, double y1, double pad) {
+    s.m = cur;
+    if (!Writing()) {
+        // Outside a frame of the window there is nothing to draw on: the
+        // picture belongs to the list that made it.
+        if (!deferred || direct) Exec(s, nullptr);
+        return;
+    }
+    s.scope = scopes.empty() ? 0 : scopes.back().hash;
+    Reach(s, x0, y0, x1, y1, pad);
+    if (s.surface) cairo_surface_reference(s.surface);
+    frameNow.steps.push_back(s);
+}
+
+bool Same(const Step& a, const Frame& fa, const Step& b, const Frame& fb) {
+    if (a.op != b.op || a.scope != b.scope || a.text != b.text || a.surface != b.surface || a.count != b.count) return false;
+    if (memcmp(a.a, b.a, sizeof a.a) != 0 || memcmp(&a.c, &b.c, sizeof a.c) != 0) return false;
+    if (a.op != OpPopClip && a.op != OpPopLayer && memcmp(&a.m, &b.m, sizeof a.m) != 0) return false;
+    if (a.op == OpRRectStrokeGrad &&
+        memcmp(fa.stops.data() + a.link, fb.stops.data() + b.link, sizeof(Color) * static_cast<size_t>(a.count)) != 0)
+        return false;
+    return true;
+}
+
+void Grow(int d[4], const Step& s) {
+    if (s.op >= OpPushClip || s.x1 <= s.x0) return; // holds others, or touches nothing
+    d[0] = (std::min)(d[0], s.x0);
+    d[1] = (std::min)(d[1], s.y0);
+    d[2] = (std::max)(d[2], s.x1);
+    d[3] = (std::max)(d[3], s.y1);
+}
+
+// The box around every step that one frame has and the other has not. The
+// steps both frames start with and end with are paired off; what is left in
+// the middle is paired in order when it is as long in both, and counts as
+// different altogether when it is not. A pixel outside the box is covered by
+// paired steps only, the same ones in the same order, inside the same clips
+// and layers (Step::scope): it has the same colour in both frames.
+void Differences(const Frame& a, const Frame& b, int d[4]) {
+    const size_t na = a.steps.size(), nb = b.steps.size();
+    size_t head = 0, tail = 0;
+    while (head < na && head < nb && Same(a.steps[head], a, b.steps[head], b)) head++;
+    while (tail < na - head && tail < nb - head && Same(a.steps[na - 1 - tail], a, b.steps[nb - 1 - tail], b)) tail++;
+    if (na == nb) {
+        for (size_t i = head; i < na - tail; i++)
+            if (!Same(a.steps[i], a, b.steps[i], b)) Grow(d, a.steps[i]), Grow(d, b.steps[i]);
+    } else {
+        for (size_t i = head; i < na - tail; i++) Grow(d, a.steps[i]);
+        for (size_t i = head; i < nb - tail; i++) Grow(d, b.steps[i]);
+    }
+}
+
+// Carries a whole frame out on `cr`.
+void Replay(const Frame& f) {
+    layerOpacity.clear();
+    for (const Step& s : f.steps) Exec(s, f.stops.data() + (s.link >= 0 && s.op == OpRRectStrokeGrad ? s.link : 0));
+}
+
+// Draws the box `d` of the target as frame `f` has it. Every step that can
+// reach the box is carried out whole, as it would be for the whole frame, but
+// on the spare picture, from which the box is then copied: what a step leaves
+// outside the box there is of no account. Only boxes parallel to the pixels
+// (the page's clearing, plain rectangles, a finished layer being blended in)
+// are cut to `d`, which Cairo does exactly; they are also the large ones.
+// False if the list is not built as expected (a clip or layer closed that was
+// not open, or left open): the caller then draws the whole frame.
+bool DrawPart(const Frame& f, const int d[4]) {
+    const int tw = cairo_image_surface_get_width(target), th = cairo_image_surface_get_height(target);
+    if (!spare) {
+        spare = cairo_image_surface_create(cairo_image_surface_get_format(target), tw, th);
+        if (cairo_surface_status(spare) != CAIRO_STATUS_SUCCESS) {
+            DropSpare();
+            return false;
+        }
+    }
+    cairo_t* const kept = cr;
+    cr = cairo_create(spare);
+    auto cut = [&] { // to the box, in pixels; inside a cairo_save
+        cairo_identity_matrix(cr);
+        cairo_new_path(cr);
+        cairo_rectangle(cr, d[0], d[1], d[2] - d[0], d[3] - d[1]);
+        cairo_clip(cr);
+    };
+    std::vector<int> open; // the PushClip and PushLayer steps in force
+    int turned = 0;        // clips among them that are not parallel to the pixels
+    auto isTurned = [&](int step) {
+        const Step& s = f.steps[static_cast<size_t>(step)];
+        return s.op == OpPushClip && (s.m.xy != 0 || s.m.yx != 0);
+    };
+    bool sound = true;
+    layerOpacity.clear();
+    const int n = static_cast<int>(f.steps.size());
+    for (int i = 0; i < n && sound; i++) {
+        const Step& s = f.steps[static_cast<size_t>(i)];
+        const bool out = s.x1 <= d[0] || s.x0 >= d[2] || s.y1 <= d[1] || s.y0 >= d[3];
+        switch (s.op) {
+        case OpPushClip:
+        case OpPushLayer:
+            if (out && s.link > i) { // nothing in it shows: on to after its end
+                i = s.link;
+                break;
+            }
+            // A layer is Cairo's own group, as large as for the whole frame:
+            // the box does not cut what is drawn into it.
+            Exec(s, nullptr);
+            open.push_back(i);
+            if (isTurned(i)) turned++;
+            break;
+        case OpPopClip:
+            if (open.empty() || f.steps[static_cast<size_t>(open.back())].op != OpPushClip) {
+                sound = false;
+                break;
+            }
+            if (isTurned(open.back())) turned--;
+            open.pop_back();
+            Exec(s, nullptr);
+            break;
+        case OpPopLayer: {
+            if (open.empty() || f.steps[static_cast<size_t>(open.back())].op != OpPushLayer || layerOpacity.empty()) {
+                sound = false;
+                break;
+            }
+            open.pop_back();
+            const float opacity = layerOpacity.back();
+            layerOpacity.pop_back();
+            cairo_pop_group_to_source(cr);
+            if (turned == 0) {
+                cairo_save(cr);
+                cut(); // blended in where it will be looked at only
+                cairo_paint_with_alpha(cr, opacity);
+                cairo_restore(cr);
+            } else {
+                cairo_paint_with_alpha(cr, opacity);
+            }
+            break;
+        }
+        default:
+            if (out) break;
+            if ((s.op == OpClear || (s.op == OpRect && s.m.xy == 0 && s.m.yx == 0)) && turned == 0) {
+                cairo_save(cr);
+                cut();
+                Exec(s, nullptr);
+                cairo_restore(cr);
+            } else {
+                Exec(s, f.stops.data() + (s.link >= 0 && s.op == OpRRectStrokeGrad ? s.link : 0));
+            }
+            break;
+        }
+    }
+    if (!open.empty()) sound = false;
+    cairo_destroy(cr);
+    cr = kept;
+    layerOpacity.clear();
+    if (!sound) return false;
+
+    cairo_surface_flush(spare);
+    cairo_surface_flush(target);
+    const int stride = cairo_image_surface_get_stride(target);
+    const uint8_t* from = cairo_image_surface_get_data(spare);
+    uint8_t* to = cairo_image_surface_get_data(target);
+    const size_t left = static_cast<size_t>(d[0]) * 4, bytes = static_cast<size_t>(d[2] - d[0]) * 4;
+    for (int y = d[1]; y < d[3]; y++)
+        memcpy(to + static_cast<size_t>(y) * stride + left, from + static_cast<size_t>(y) * stride + left, bytes);
+    cairo_surface_mark_dirty_rectangle(target, d[0], d[1], d[2] - d[0], d[3] - d[1]);
+    return true;
+}
+
+// NSWHOME_VERIFY_REDRAW: the picture after a frame must be, pixel for pixel,
+// what drawing the whole frame on an empty picture gives. Stops at the first
+// frame where it is not.
+void VerifyRedraw() {
+    static long frame = 0;
+    frame++;
+    const int w = cairo_image_surface_get_width(target), h = cairo_image_surface_get_height(target);
+    const cairo_format_t format = cairo_image_surface_get_format(target);
+    cairo_surface_t* whole = cairo_image_surface_create(format, w, h);
+    cairo_t* kept = cr;
+    cr = cairo_create(whole);
+    Replay(frameNow);
+    cairo_destroy(cr);
+    cr = kept;
+    cairo_surface_flush(whole);
+    cairo_surface_flush(target);
+    const uint32_t mask = format == CAIRO_FORMAT_RGB24 ? 0x00FFFFFFu : 0xFFFFFFFFu;
+    const uint8_t* pa = cairo_image_surface_get_data(target);
+    const uint8_t* pb = cairo_image_surface_get_data(whole);
+    const int stride = cairo_image_surface_get_stride(target);
+    for (int y = 0; y < h; y++) {
+        const uint32_t* ra = reinterpret_cast<const uint32_t*>(pa + static_cast<size_t>(y) * stride);
+        const uint32_t* rb = reinterpret_cast<const uint32_t*>(pb + static_cast<size_t>(y) * stride);
+        for (int x = 0; x < w; x++)
+            if ((ra[x] ^ rb[x]) & mask) {
+                fprintf(stderr,
+                        "NSWHOME_VERIFY_REDRAW: frame %ld differs at %d,%d (shown %08x, whole frame %08x), redrawn box "
+                        "%d,%d-%d,%d of %dx%d, %zu steps\n",
+                        frame, x, y, ra[x] & mask, rb[x] & mask, damage[0], damage[1], damage[2], damage[3], w, h,
+                        frameNow.steps.size());
+                for (size_t i = 0; i < frameNow.steps.size(); i++) {
+                    const Step& s = frameNow.steps[i];
+                    if (s.op < OpPushClip && (x < s.x0 || x >= s.x1 || y < s.y0 || y >= s.y1)) continue;
+                    fprintf(stderr, "  step %zu, kind %d, box %d,%d-%d,%d, numbers %g %g %g %g %g %g, colour %g %g %g %g\n", i,
+                            static_cast<int>(s.op), s.x0, s.y0, s.x1, s.y1, s.a[0], s.a[1], s.a[2], s.a[3], s.a[4], s.a[5],
+                            s.c.r, s.c.g, s.c.b, s.c.a);
+                }
+                abort();
+            }
+    }
+    cairo_surface_destroy(whole);
+}
+
+// End of a frame kept as a list: draw what differs from the frame before.
+void Finish() {
+    recording = false;
+    scopes.clear();
+    const int tw = cairo_image_surface_get_width(target), th = cairo_image_surface_get_height(target);
+    int d[4] = {tw, th, 0, 0};
+    if (prevValid) {
+        Differences(framePrev, frameNow, d);
+    } else {
+        d[0] = d[1] = 0;
+        d[2] = tw;
+        d[3] = th;
+    }
+    damaged = d[2] > d[0] && d[3] > d[1];
+    if (damaged) {
+        // A fresh context each frame: no clip, layer or transform can leak
+        // from the frame before.
+        if (cr) cairo_destroy(cr);
+        cr = cairo_create(target);
+        const bool whole = d[0] <= 0 && d[1] <= 0 && d[2] >= tw && d[3] >= th;
+        if (whole || !DrawPart(frameNow, d)) {
+            d[0] = d[1] = 0;
+            d[2] = tw;
+            d[3] = th;
+            Replay(frameNow);
+        }
+    }
+    for (int i = 0; i < 4; i++) damage[i] = damaged ? d[i] : 0;
+    if (verifyRedraw) VerifyRedraw();
+    std::swap(framePrev, frameNow);
+    frameNow.Clear();
+    prevValid = true;
+}
+
 } // namespace
+
+void SetDeferred(bool on) {
+    if (on == deferred) return;
+    deferred = on;
+    recording = false;
+    prevValid = false;
+    frameNow.Clear();
+    framePrev.Clear();
+    scopes.clear();
+    const char* v = getenv("NSWHOME_VERIFY_REDRAW");
+    verifyRedraw = v && *v && *v != '0';
+}
+
+bool FrameDamage(int& x, int& y, int& w, int& h) {
+    if (!target) return false;
+    if (deferred && !damaged) return false;
+    x = y = 0;
+    w = cairo_image_surface_get_width(target);
+    h = cairo_image_surface_get_height(target);
+    if (deferred) {
+        x = damage[0];
+        y = damage[1];
+        w = damage[2] - damage[0];
+        h = damage[3] - damage[1];
+    }
+    return true;
+}
 
 void SetOverscan(float fraction) {
     fraction = (std::max)(0.5f, (std::min)(1.0f, fraction));
@@ -1047,23 +1518,33 @@ const uint8_t* FramePixels(int& w, int& h, int& stride) {
 
 void Begin(Color clear) {
     if (!target) return;
+    cur = ViewBase();
+    xformStack.clear();
+    Step s = Make(OpClear, clear, {});
+    s.m = cur;
+    if (deferred && !direct) {
+        // The window: the frame is written down and drawn at End.
+        frameNow.Clear();
+        scopes.clear();
+        layerSerial = 0;
+        recording = true;
+        s.x1 = cairo_image_surface_get_width(target);
+        s.y1 = cairo_image_surface_get_height(target);
+        frameNow.steps.push_back(s);
+        return;
+    }
     // A fresh context each frame: no clip, layer or transform can leak from
     // the frame before.
     if (cr) cairo_destroy(cr);
     cr = cairo_create(target);
-    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgba(cr, 0, 0, 0, 1);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    cur = ViewBase();
-    xformStack.clear();
     layerOpacity.clear();
-    Apply();
-    Rect(0, 0, W, H, clear);
+    Exec(s, nullptr);
 }
 
 bool End() {
     if (!target) return false;
+    if (recording) Finish();
+    else damaged = false;
     cairo_surface_flush(target);
     return true;
 }
@@ -1111,101 +1592,258 @@ void Stroke(float sw, cairo_line_cap_t cap = CAIRO_LINE_CAP_BUTT) {
     cairo_stroke(cr);
 }
 
+// What each kind of step draws. Everything that reaches Cairo goes through
+// here, at once or from a frame's list, with the transform the step was
+// given under.
+void Exec(const Step& s, const Color* stops) {
+    if (!cr) return;
+    const float* a = s.a;
+    switch (s.op) {
+    case OpClear: {
+        // Black, then the page in its colour. Where the page's colour is
+        // opaque only the pixels it does not cover completely need the black
+        // first: the bars around the page and the pixels its edge runs through.
+        const int tw = cairo_image_surface_get_width(cairo_get_target(cr));
+        const int th = cairo_image_surface_get_height(cairo_get_target(cr));
+        const double x0 = s.m.x0, y0 = s.m.y0, x1 = s.m.xx * W + s.m.x0, y1 = s.m.yy * H + s.m.y0;
+        cairo_identity_matrix(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+        cairo_set_source_rgba(cr, 0, 0, 0, 1);
+        bool bars = false;
+        if (s.c.a >= 1.0f && s.m.xy == 0 && s.m.yx == 0 && x1 > x0 && y1 > y0) {
+            const double ix0 = (std::max)(0.0, (std::min)(static_cast<double>(tw), ceil(x0)));
+            const double ix1 = (std::max)(0.0, (std::min)(static_cast<double>(tw), floor(x1)));
+            const double iy0 = (std::max)(0.0, (std::min)(static_cast<double>(th), ceil(y0)));
+            const double iy1 = (std::max)(0.0, (std::min)(static_cast<double>(th), floor(y1)));
+            if (ix1 > ix0 && iy1 > iy0) {
+                cairo_new_path(cr);
+                if (iy0 > 0) cairo_rectangle(cr, 0, 0, tw, iy0);
+                if (iy1 < th) cairo_rectangle(cr, 0, iy1, tw, th - iy1);
+                if (ix0 > 0) cairo_rectangle(cr, 0, iy0, ix0, iy1 - iy0);
+                if (ix1 < tw) cairo_rectangle(cr, ix1, iy0, tw - ix1, iy1 - iy0);
+                cairo_fill(cr);
+                bars = true;
+            }
+        }
+        if (!bars) cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        cairo_set_matrix(cr, &s.m);
+        cairo_new_path(cr);
+        cairo_rectangle(cr, 0, 0, W, H);
+        Source(s.c);
+        cairo_fill(cr);
+        return;
+    }
+    case OpPopClip:
+        cairo_restore(cr);
+        return;
+    case OpPopLayer: {
+        if (layerOpacity.empty()) return;
+        float opacity = layerOpacity.back();
+        layerOpacity.pop_back();
+        cairo_pop_group_to_source(cr);
+        cairo_paint_with_alpha(cr, opacity);
+        return;
+    }
+    default: break;
+    }
+    cairo_set_matrix(cr, &s.m);
+    switch (s.op) {
+    case OpRect:
+        cairo_new_path(cr);
+        cairo_rectangle(cr, a[0], a[1], a[2], a[3]);
+        Source(s.c);
+        cairo_fill(cr);
+        break;
+    case OpRRect:
+        RoundedPath(a[0], a[1], a[2], a[3], a[4]);
+        Source(s.c);
+        cairo_fill(cr);
+        break;
+    case OpRRectStroke:
+        RoundedPath(a[0], a[1], a[2], a[3], a[4]);
+        Source(s.c);
+        Stroke(a[5]);
+        break;
+    case OpRRectStrokeGrad: {
+        const float x = a[0], y = a[1], w = a[2], h = a[3], opacity = a[7];
+        float cx = x + w * 0.5f, cy = y + h * 0.5f;
+        float half = 0.5f * sqrtf(w * w + h * h);
+        float ang = a[5] * 3.14159265f / 180.0f;
+        float dx = cosf(ang) * half, dy = sinf(ang) * half;
+        cairo_pattern_t* grad = cairo_pattern_create_linear(cx - dx, cy - dy, cx + dx, cy + dy);
+        for (int i = 0; i < s.count; i++) {
+            const Color stop = colorFilter ? Filtered(stops[i]) : stops[i];
+            cairo_pattern_add_color_stop_rgba(grad, static_cast<double>(i) / (s.count - 1), stop.r, stop.g, stop.b,
+                                              stop.a * opacity);
+        }
+        RoundedPath(x, y, w, h, a[4]);
+        cairo_set_source(cr, grad);
+        Stroke(a[6]);
+        cairo_pattern_destroy(grad);
+        break;
+    }
+    case OpCircle:
+        cairo_new_path(cr);
+        cairo_arc(cr, a[0], a[1], a[2], 0, 2 * kPi);
+        cairo_close_path(cr);
+        Source(s.c);
+        cairo_fill(cr);
+        break;
+    case OpCircleStroke:
+        cairo_new_path(cr);
+        cairo_arc(cr, a[0], a[1], a[2], 0, 2 * kPi);
+        cairo_close_path(cr);
+        Source(s.c);
+        Stroke(a[3]);
+        break;
+    case OpLine:
+        cairo_new_path(cr);
+        cairo_move_to(cr, a[0], a[1]);
+        cairo_line_to(cr, a[2], a[3]);
+        Source(s.c);
+        Stroke(a[4]);
+        break;
+    case OpArc: {
+        const double k = kPi / 180.0;
+        cairo_new_path(cr);
+        cairo_arc(cr, a[0], a[1], a[2], a[3] * k, a[4] * k); // increasing angle = clockwise on screen
+        Source(s.c);
+        Stroke(a[5], CAIRO_LINE_CAP_ROUND);
+        break;
+    }
+    case OpTriangle:
+        cairo_new_path(cr);
+        cairo_move_to(cr, a[0], a[1]);
+        cairo_line_to(cr, a[2], a[3]);
+        cairo_line_to(cr, a[4], a[5]);
+        cairo_close_path(cr);
+        Source(s.c);
+        cairo_fill(cr);
+        break;
+    case OpText:
+        FillLaid(s.text, a[0], a[1], s.c);
+        break;
+    case OpImage: {
+        const float x = a[0], y = a[1], w = a[2], h = a[3], opacity = a[4], radius = a[5];
+        const int bw = cairo_image_surface_get_width(s.surface), bh = cairo_image_surface_get_height(s.surface);
+        float k = (std::max)(w / bw, h / bh); // cover
+        float dx = x + (w - bw * k) * 0.5f, dy = y + (h - bh * k) * 0.5f;
+
+        cairo_save(cr);
+        if (a[6] == 1.0f) { // a circle
+            cairo_new_path(cr);
+            cairo_save(cr);
+            cairo_translate(cr, x + w * 0.5f, y + h * 0.5f);
+            cairo_scale(cr, w * 0.5f, h * 0.5f);
+            cairo_arc(cr, 0, 0, 1, 0, 2 * kPi);
+            cairo_restore(cr);
+        } else if (radius > 0.0f) {
+            RoundedPath(x, y, w, h, radius);
+        } else {
+            cairo_new_path(cr);
+            cairo_rectangle(cr, x, y, w, h);
+        }
+        cairo_clip(cr);
+        cairo_pattern_t* pat = cairo_pattern_create_for_surface(s.surface);
+        cairo_matrix_t m;
+        cairo_matrix_init_scale(&m, 1.0 / k, 1.0 / k);
+        cairo_matrix_translate(&m, -dx, -dy);
+        cairo_pattern_set_matrix(pat, &m);
+        cairo_pattern_set_extend(pat, CAIRO_EXTEND_PAD);
+        cairo_pattern_set_filter(pat, CAIRO_FILTER_BILINEAR); // Direct2D's linear interpolation
+        cairo_set_source(cr, pat);
+        cairo_paint_with_alpha(cr, opacity);
+        cairo_pattern_destroy(pat);
+        cairo_restore(cr);
+        break;
+    }
+    case OpPushClip:
+        cairo_save(cr);
+        cairo_new_path(cr);
+        cairo_rectangle(cr, a[0], a[1], a[2], a[3]);
+        cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE); // hard edge, like the Windows clip
+        cairo_clip(cr);
+        cairo_set_antialias(cr, CAIRO_ANTIALIAS_DEFAULT);
+        break;
+    case OpPushLayer:
+        cairo_push_group(cr);
+        layerOpacity.push_back(a[0]);
+        break;
+    default: break;
+    }
+}
+
 } // namespace
 
 void Rect(float x, float y, float w, float h, Color c) {
     if (!cr) return;
-    cairo_new_path(cr);
-    cairo_rectangle(cr, x, y, w, h);
-    Source(c);
-    cairo_fill(cr);
+    Step s = Make(OpRect, c, {x, y, w, h});
+    Emit(s, x, y, x + w, y + h);
 }
 
 void RRect(float x, float y, float w, float h, float r, Color c) {
     if (!cr) return;
-    RoundedPath(x, y, w, h, r);
-    Source(c);
-    cairo_fill(cr);
+    Step s = Make(OpRRect, c, {x, y, w, h, r});
+    Emit(s, x, y, x + w, y + h);
 }
 
 void RRectStroke(float x, float y, float w, float h, float r, Color c, float sw) {
     if (!cr) return;
-    RoundedPath(x, y, w, h, r);
-    Source(c);
-    Stroke(sw);
+    Step s = Make(OpRRectStroke, c, {x, y, w, h, r, sw});
+    Emit(s, x, y, x + w, y + h, sw);
 }
 
 void RRectStrokeGrad(float x, float y, float w, float h, float r, const Color* stops, int count, float angle, float sw,
                      float opacity) {
     if (!cr || opacity <= 0.0f || count < 2 || count > 8) return;
-    float cx = x + w * 0.5f, cy = y + h * 0.5f;
-    float half = 0.5f * sqrtf(w * w + h * h);
-    float a = angle * 3.14159265f / 180.0f;
-    float dx = cosf(a) * half, dy = sinf(a) * half;
-    cairo_pattern_t* grad = cairo_pattern_create_linear(cx - dx, cy - dy, cx + dx, cy + dy);
-    for (int i = 0; i < count; i++) {
-        const Color stop = colorFilter ? Filtered(stops[i]) : stops[i];
-        cairo_pattern_add_color_stop_rgba(grad, static_cast<double>(i) / (count - 1), stop.r, stop.g, stop.b,
-                                          stop.a * opacity);
+    Step s = Make(OpRRectStrokeGrad, {}, {x, y, w, h, r, angle, sw, opacity});
+    s.count = count;
+    if (!Writing()) {
+        s.m = cur;
+        if (!deferred || direct) Exec(s, stops);
+        return;
     }
-    RoundedPath(x, y, w, h, r);
-    cairo_set_source(cr, grad);
-    Stroke(sw);
-    cairo_pattern_destroy(grad);
+    s.link = static_cast<int>(frameNow.stops.size());
+    frameNow.stops.insert(frameNow.stops.end(), stops, stops + count);
+    Emit(s, x, y, x + w, y + h, sw);
 }
 
 void Circle(float cx, float cy, float r, Color c) {
     if (!cr) return;
-    cairo_new_path(cr);
-    cairo_arc(cr, cx, cy, r, 0, 2 * kPi);
-    cairo_close_path(cr);
-    Source(c);
-    cairo_fill(cr);
+    Step s = Make(OpCircle, c, {cx, cy, r});
+    Emit(s, cx - r, cy - r, cx + r, cy + r);
 }
 
 void CircleStroke(float cx, float cy, float r, Color c, float sw) {
     if (!cr) return;
-    cairo_new_path(cr);
-    cairo_arc(cr, cx, cy, r, 0, 2 * kPi);
-    cairo_close_path(cr);
-    Source(c);
-    Stroke(sw);
+    Step s = Make(OpCircleStroke, c, {cx, cy, r, sw});
+    Emit(s, cx - r, cy - r, cx + r, cy + r, sw);
 }
 
 void Line(float x0, float y0, float x1, float y1, Color c, float sw) {
     if (!cr) return;
-    cairo_new_path(cr);
-    cairo_move_to(cr, x0, y0);
-    cairo_line_to(cr, x1, y1);
-    Source(c);
-    Stroke(sw);
+    Step s = Make(OpLine, c, {x0, y0, x1, y1, sw});
+    Emit(s, x0, y0, x1, y1, sw);
 }
 
 void Arc(float cx, float cy, float r, float a0, float a1, Color c, float sw) {
     if (!cr) return;
-    const double k = kPi / 180.0;
-    cairo_new_path(cr);
-    cairo_arc(cr, cx, cy, r, a0 * k, a1 * k); // increasing angle = clockwise on screen
-    Source(c);
-    Stroke(sw, CAIRO_LINE_CAP_ROUND);
+    Step s = Make(OpArc, c, {cx, cy, r, a0, a1, sw});
+    Emit(s, cx - r, cy - r, cx + r, cy + r, sw);
 }
 
 void Triangle(float x0, float y0, float x1, float y1, float x2, float y2, Color c) {
     if (!cr) return;
-    cairo_new_path(cr);
-    cairo_move_to(cr, x0, y0);
-    cairo_line_to(cr, x1, y1);
-    cairo_line_to(cr, x2, y2);
-    cairo_close_path(cr);
-    Source(c);
-    cairo_fill(cr);
+    Step s = Make(OpTriangle, c, {x0, y0, x1, y1, x2, y2});
+    Emit(s, (std::min)({x0, x1, x2}), (std::min)({y0, y1, y2}), (std::max)({x0, x1, x2}), (std::max)({y0, y1, y2}));
 }
 
 // ---- text -------------------------------------------------------------------
 
 // Tells the tap where this text is: across, as far as the laid-out width
 // reaches from the side it is aligned to; down, its box.
-static void Tapped(const std::wstring& s, LaidText* t, float x, float y, float w, float h, Align align) {
+static void Tapped(const std::wstring& s, const LaidText* t, float x, float y, float w, float h, Align align) {
     if (!t) return;
     const float tw = (std::min)(t->width, w);
     float x0 = align == Left ? x : align == Center ? x + (w - tw) * 0.5f : x + w - tw, x1 = x0 + tw;
@@ -1218,28 +1856,28 @@ static void Tapped(const std::wstring& s, LaidText* t, float x, float y, float w
 void Text(const std::wstring& text, float x, float y, float w, float h, float size, Color c, Align align, int weight) {
     const std::wstring& s = Filtered(text);
     if (s.empty()) return;
-    LaidText* t = Lay(s, {w, h, size, weight, align, false, 0.0f, false});
-    FillLaid(t, x, y, c);
-    if (textTap) Tapped(s, t, x, y, w, h, align);
+    std::shared_ptr<LaidText> t = Lay(s, {w, h, size, weight, align, false, 0.0f, false});
+    DrawLaid(t, x, y, c);
+    if (textTap) Tapped(s, t.get(), x, y, w, h, align);
 }
 
 void TextWrap(const std::wstring& text, float x, float y, float w, float h, float size, Color c, Align align, int weight) {
     const std::wstring& s = Filtered(text);
     if (s.empty()) return;
     PushClip(x - 2, y - 2, w + 4, h + 4);
-    LaidText* t = Lay(s, {w, h, size, weight, align, true, 0.0f, false});
-    FillLaid(t, x, y, c);
+    std::shared_ptr<LaidText> t = Lay(s, {w, h, size, weight, align, true, 0.0f, false});
+    DrawLaid(t, x, y, c);
     PopClip();
-    if (textTap) Tapped(s, t, x, y, w, h, align);
+    if (textTap) Tapped(s, t.get(), x, y, w, h, align);
 }
 
 void TextSpaced(const std::wstring& text, float x, float y, float w, float h, float size, Color c, float spacing,
                 Align align) {
     const std::wstring& s = Filtered(text);
     if (s.empty()) return;
-    LaidText* t = Lay(s, {w, h, size, 400, align, false, spacing, false});
-    FillLaid(t, x, y, c);
-    if (textTap) Tapped(s, t, x, y, w, h, align);
+    std::shared_ptr<LaidText> t = Lay(s, {w, h, size, 400, align, false, spacing, false});
+    DrawLaid(t, x, y, c);
+    if (textTap) Tapped(s, t.get(), x, y, w, h, align);
 }
 
 float TextSpacedWidth(const std::wstring& text, float size, float spacing) {
@@ -1252,7 +1890,7 @@ float TextSpacedWidth(const std::wstring& text, float size, float spacing) {
 bool Symbol(wchar_t codepoint, float cx, float cy, float size, Color c) {
     if (!symbolFace) return false;
     float box = size * 3.0f;
-    FillLaid(Lay(std::wstring(1, codepoint), {box, box, size, 400, Center, false, 0.0f, true}), cx - box / 2, cy - box / 2, c);
+    DrawLaid(Lay(std::wstring(1, codepoint), {box, box, size, 400, Center, false, 0.0f, true}), cx - box / 2, cy - box / 2, c);
     return true;
 }
 
@@ -1532,37 +2170,9 @@ void Image(Img& img, float x, float y, float w, float h, float opacity, int shap
     }
     if (!img.bmp && !img.failed) Decode(img);
     if (!img.bmp) return;
-    Bitmap* b = static_cast<Bitmap*>(img.bmp);
-
-    float s = (std::max)(w / b->w, h / b->h); // cover
-    float dx = x + (w - b->w * s) * 0.5f, dy = y + (h - b->h * s) * 0.5f;
-
-    cairo_save(cr);
-    if (shape == 1) {
-        cairo_new_path(cr);
-        cairo_save(cr);
-        cairo_translate(cr, x + w * 0.5f, y + h * 0.5f);
-        cairo_scale(cr, w * 0.5f, h * 0.5f);
-        cairo_arc(cr, 0, 0, 1, 0, 2 * kPi);
-        cairo_restore(cr);
-    } else if (radius > 0.0f) {
-        RoundedPath(x, y, w, h, radius);
-    } else {
-        cairo_new_path(cr);
-        cairo_rectangle(cr, x, y, w, h);
-    }
-    cairo_clip(cr);
-    cairo_pattern_t* pat = cairo_pattern_create_for_surface(b->surface);
-    cairo_matrix_t m;
-    cairo_matrix_init_scale(&m, 1.0 / s, 1.0 / s);
-    cairo_matrix_translate(&m, -dx, -dy);
-    cairo_pattern_set_matrix(pat, &m);
-    cairo_pattern_set_extend(pat, CAIRO_EXTEND_PAD);
-    cairo_pattern_set_filter(pat, CAIRO_FILTER_BILINEAR); // Direct2D's linear interpolation
-    cairo_set_source(cr, pat);
-    cairo_paint_with_alpha(cr, opacity);
-    cairo_pattern_destroy(pat);
-    cairo_restore(cr);
+    Step s = Make(OpImage, {}, {x, y, w, h, opacity, radius, shape == 1 ? 1.0f : 0.0f});
+    s.surface = static_cast<Bitmap*>(img.bmp)->surface;
+    Emit(s, x, y, x + w, y + h);
 }
 
 bool ImageSize(Img& img, float& w, float& h) {
@@ -1590,6 +2200,8 @@ static bool PaintAvatar(const std::wstring& srcImage, Color bg, const std::wstri
     // Borrow the drawing helpers by pointing them at this picture for a moment.
     cairo_t* saved = cr;
     cairo_matrix_t savedCur = cur;
+    const bool keptDirect = direct; // drawn here and now, whatever the window's frame is doing
+    direct = true;
     cr = cairo_create(surface);
     cairo_matrix_init_identity(&cur);
     const int keptFilter = colorFilter; // the file is the user's picture, not a view of it
@@ -1613,6 +2225,7 @@ static bool PaintAvatar(const std::wstring& srcImage, Color bg, const std::wstri
     cairo_destroy(cr);
     cr = saved;
     cur = savedCur;
+    direct = keptDirect;
     colorFilter = keptFilter;
     ok = ok && EncodeJpeg(surface, port::NativePath(outJpeg), 90);
     cairo_surface_destroy(surface);
@@ -1632,19 +2245,87 @@ bool MakeAvatarFramed(const std::wstring& srcImage, const PicFrame& f, const std
 // apart. The transform is therefore tracked here and re-applied whenever a
 // Cairo restore would have brought an older one back.
 
+namespace {
+
+// Opens a clip or a layer in the frame being written down.
+void Open(Step& s, bool layer) {
+    Scope in;
+    in.layer = layer;
+    in.step = static_cast<int>(frameNow.steps.size());
+    in.hash = scopes.empty() ? 1469598103934665603ull : scopes.back().hash;
+    in.hash = Mix(in.hash, layer ? "L" : "C", 1);
+    in.hash = Mix(in.hash, s.a, sizeof s.a);
+    s.m = cur;
+    s.scope = scopes.empty() ? 0 : scopes.back().hash;
+    if (layer) {
+        // Two layers are never the same one, even side by side with the same
+        // opacity: what overlaps inside one blends differently across two.
+        layerSerial++;
+        in.hash = Mix(in.hash, &layerSerial, sizeof layerSerial);
+        const int tw = cairo_image_surface_get_width(target), th = cairo_image_surface_get_height(target);
+        in.x0 = scopes.empty() ? 0 : scopes.back().x0;
+        in.y0 = scopes.empty() ? 0 : scopes.back().y0;
+        in.x1 = scopes.empty() ? tw : scopes.back().x1;
+        in.y1 = scopes.empty() ? th : scopes.back().y1;
+    } else {
+        in.hash = Mix(in.hash, &cur, sizeof cur);
+        Reach(s, s.a[0], s.a[1], s.a[0] + s.a[2], s.a[1] + s.a[3], 0.0);
+        in.x0 = s.x0;
+        in.y0 = s.y0;
+        in.x1 = s.x1;
+        in.y1 = s.y1;
+    }
+    scopes.push_back(in);
+    frameNow.steps.push_back(s);
+}
+
+// Closes the innermost one, if it is of that kind.
+void Close(Step& s, bool layer) {
+    s.scope = 0;
+    if (!scopes.empty()) {
+        const Scope in = scopes.back();
+        scopes.pop_back();
+        if (in.layer == layer) {
+            Step& open = frameNow.steps[static_cast<size_t>(in.step)];
+            open.link = static_cast<int>(frameNow.steps.size());
+            if (layer) {
+                // What the layer shows: the box around everything drawn in it.
+                open.x0 = open.y0 = open.x1 = open.y1 = 0;
+                for (size_t i = static_cast<size_t>(in.step) + 1; i < frameNow.steps.size(); i++) {
+                    const Step& k = frameNow.steps[i];
+                    if (k.op >= OpPushClip || k.x1 <= k.x0) continue;
+                    if (open.x1 <= open.x0) {
+                        open.x0 = k.x0, open.y0 = k.y0, open.x1 = k.x1, open.y1 = k.y1;
+                        continue;
+                    }
+                    open.x0 = (std::min)(open.x0, k.x0);
+                    open.y0 = (std::min)(open.y0, k.y0);
+                    open.x1 = (std::max)(open.x1, k.x1);
+                    open.y1 = (std::max)(open.y1, k.y1);
+                }
+            }
+        }
+    }
+    frameNow.steps.push_back(s);
+}
+
+} // namespace
+
 void PushClip(float x, float y, float w, float h) {
     if (!cr) return;
-    cairo_save(cr);
-    cairo_new_path(cr);
-    cairo_rectangle(cr, x, y, w, h);
-    cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE); // hard edge, like the Windows clip
-    cairo_clip(cr);
-    cairo_set_antialias(cr, CAIRO_ANTIALIAS_DEFAULT);
+    Step s = Make(OpPushClip, {}, {x, y, w, h});
+    if (Writing()) Open(s, false);
+    else Emit(s, 0, 0, 0, 0);
 }
 
 void PopClip() {
     if (!cr) return;
-    cairo_restore(cr);
+    Step s = Make(OpPopClip, {}, {});
+    if (Writing()) {
+        Close(s, false);
+        return;
+    }
+    Emit(s, 0, 0, 0, 0);
     Apply();
 }
 
@@ -1683,16 +2364,21 @@ void PopTransform() {
 
 void PushLayer(float opacity) {
     if (!cr) return;
-    cairo_push_group(cr);
-    layerOpacity.push_back(opacity);
+    Step s = Make(OpPushLayer, {}, {opacity});
+    if (Writing()) Open(s, true);
+    else Emit(s, 0, 0, 0, 0);
 }
 
 void PopLayer() {
-    if (!cr || layerOpacity.empty()) return;
-    float opacity = layerOpacity.back();
-    layerOpacity.pop_back();
-    cairo_pop_group_to_source(cr);
-    cairo_paint_with_alpha(cr, opacity);
+    if (!cr) return;
+    Step s = Make(OpPopLayer, {}, {});
+    if (Writing()) {
+        bool any = false;
+        for (const Scope& in : scopes) any = any || in.layer;
+        if (any) Close(s, true);
+        return;
+    }
+    Emit(s, 0, 0, 0, 0);
     Apply();
 }
 

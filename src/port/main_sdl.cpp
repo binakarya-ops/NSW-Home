@@ -73,6 +73,15 @@ void Log(const char* fmt, ...) {
 SDL_Window* window = nullptr;
 SDL_Renderer* renderer = nullptr;
 SDL_Texture* frameTex = nullptr;
+bool texFresh = true; // the texture holds no picture yet: the whole of the next one is sent
+bool vsyncOn = false;
+bool refreshStale = true;  // the window may be on another display: ReadRefresh
+int refreshDivider = 1;    // display refreshes per frame, when a whole number of them (see ReadRefresh)
+double refreshPeriod = 0;  // seconds, when refreshDivider > 1
+std::chrono::steady_clock::time_point shownAt; // when the last frame shown came back from the display
+bool shownOnce = false;
+int sentFrames = 0, sentWhole = 0; // frames of which something was sent to the graphics card; all of it
+double sentShare = 0;              // the sum of the fractions sent
 int texW = 0, texH = 0;
 bool quit = false;
 bool fullscreen = false;
@@ -420,19 +429,64 @@ void FitToWindow() {
     if (w == texW && h == texH && frameTex) return;
     if (frameTex) SDL_DestroyTexture(frameTex);
     frameTex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_STREAMING, w, h);
+    texFresh = true;
     texW = w;
     texH = h;
     gfx::Resize(static_cast<UINT>(w), static_cast<UINT>(h));
 }
 
-void Present() {
+// The display the window is on, when it refreshes a whole number of times
+// (two or more) per frame of the console's 60 a second: 120 Hz, 240 Hz.
+void ReadRefresh() {
+    refreshStale = false;
+    refreshDivider = 1;
+    SDL_DisplayMode mode;
+    const int index = window ? SDL_GetWindowDisplayIndex(window) : -1;
+    if (!vsyncOn || index < 0 || SDL_GetCurrentDisplayMode(index, &mode) != 0 || mode.refresh_rate < 100) return;
+    const int n = (mode.refresh_rate + 30) / 60;
+    if (abs(mode.refresh_rate - n * 60) > 2 * n) return; // 144 Hz and the like: the frame timer alone
+    refreshDivider = n;
+    refreshPeriod = 1.0 / mode.refresh_rate;
+}
+
+// Puts the frame gfx::End just finished on screen. Only the part of it that
+// differs from the frame before is sent to the graphics card, and when
+// nothing differs nothing is done at all, unless the window has to be shown
+// `again` (it was uncovered, resized...). Returns whether it was shown.
+bool Present(bool again) {
     int w = 0, h = 0, stride = 0;
     const uint8_t* pixels = gfx::FramePixels(w, h, stride);
-    if (!pixels || !frameTex || w != texW || h != texH) return;
-    SDL_UpdateTexture(frameTex, nullptr, pixels, stride);
+    if (!pixels || !frameTex || w != texW || h != texH) return false;
+    SDL_Rect part = {0, 0, w, h};
+    const bool changed = gfx::FrameDamage(part.x, part.y, part.w, part.h);
+    if (texFresh) part = {0, 0, w, h};
+    if (!changed && !texFresh && !again) return false;
+    if (changed || texFresh) {
+        SDL_UpdateTexture(frameTex, &part, pixels + static_cast<size_t>(part.y) * stride + static_cast<size_t>(part.x) * 4,
+                          stride);
+        sentFrames++;
+        if (part.w == w && part.h == h) sentWhole++;
+        sentShare += static_cast<double>(part.w) * part.h / (static_cast<double>(w) * h);
+    }
+    texFresh = false;
     SDL_RenderClear(renderer);
     SDL_RenderCopy(renderer, frameTex, nullptr, nullptr);
+    // A display that refreshes twice per frame would show this frame one
+    // refresh after the last, the next one three refreshes later, and so on,
+    // depending on how long each took to draw. Held back until the refresh
+    // before the one it is due on has passed, every frame stays up for the
+    // same two refreshes, as on a 60 Hz display.
+    using Clock = std::chrono::steady_clock;
+    if (refreshDivider >= 2 && shownOnce) {
+        const Clock::time_point due =
+            shownAt + std::chrono::duration_cast<Clock::duration>(
+                          std::chrono::duration<double>((refreshDivider - 1 + 0.35) * refreshPeriod));
+        if (Clock::now() < due) std::this_thread::sleep_until(due);
+    }
     SDL_RenderPresent(renderer);
+    shownAt = Clock::now();
+    shownOnce = true;
+    return true;
 }
 
 void MouseToDesign(int mx, int my, float& x, float& y) {
@@ -805,13 +859,25 @@ void HandleEvent(const SDL_Event& e) {
     case SDL_QUIT:
         quit = true;
         break;
+    case SDL_RENDER_TARGETS_RESET: // what the textures held is gone
+        texFresh = true;
+        redrawOnce = true;
+        break;
+    case SDL_RENDER_DEVICE_RESET: // and so are the textures
+        if (frameTex) SDL_DestroyTexture(frameTex);
+        frameTex = nullptr;
+        FitToWindow();
+        redrawOnce = true;
+        break;
     case SDL_WINDOWEVENT:
         switch (e.window.event) {
+        case SDL_WINDOWEVENT_DISPLAY_CHANGED:
         case SDL_WINDOWEVENT_SIZE_CHANGED:
         case SDL_WINDOWEVENT_EXPOSED:
         case SDL_WINDOWEVENT_RESTORED:
         case SDL_WINDOWEVENT_SHOWN:
             FitToWindow();
+            refreshStale = true;
             redrawOnce = true;
             break;
         case SDL_WINDOWEVENT_FOCUS_GAINED:
@@ -1407,7 +1473,9 @@ static void Usage() {
          "                             before and nothing waits, so two runs give the same pictures\n"
          "Environment: NSWHOME_DATA (data folder), NSWHOME_EMUDATA (stand-in for the folder\n"
          "the emulators keep their data in), NSWHOME_DRIVE_ROOT (where X:\\ paths are\n"
-         "mounted, default /mnt), NSWHOME_RENDER_HEIGHT (draw no taller than this many pixels).");
+         "mounted, default /mnt), NSWHOME_RENDER_HEIGHT (draw no taller than this many pixels),\n"
+         "NSWHOME_REDRAW_ALL=1 (draw every frame whole instead of only what changed),\n"
+         "NSWHOME_VERIFY_REDRAW=1 (check every frame against a whole drawing of it; slow).");
 }
 
 int main(int argc, char** argv) {
@@ -1535,6 +1603,13 @@ int main(int argc, char** argv) {
     SDL_zero(info);
     SDL_GetRendererInfo(renderer, &info);
     const bool vsync = (info.flags & SDL_RENDERER_PRESENTVSYNC) != 0;
+    vsyncOn = vsync;
+    // The picture is kept from frame to frame and only what changes in it is
+    // drawn and sent again. NSWHOME_REDRAW_ALL=1: every frame whole, as before.
+    {
+        const char* v = getenv("NSWHOME_REDRAW_ALL");
+        gfx::SetDeferred(!(v && *v && *v != '0'));
+    }
     Log("video %s, renderer %s%s, text in %s", driver ? driver : "?", info.name ? info.name : "?", vsync ? " (vsync)" : "",
         gfx::FontDescription().c_str());
 
@@ -1553,6 +1628,11 @@ int main(int argc, char** argv) {
     int frames = 0;
     double drawMs = 0, worstMs = 0;
     bool cursorShown = true;
+    // The console draws 60 frames a second and so does the menu, however fast
+    // the display is: no frame starts before `nextFrame`.
+    const Clock::duration frameTime = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / 60.0));
+    Clock::time_point nextFrame = start;
+    const bool stepping = fixedStep && runFrames > 0; // repeatable test run: no waiting
 
     while (!quit) {
         const Uint32 flags = SDL_GetWindowFlags(window);
@@ -1562,7 +1642,22 @@ int main(int argc, char** argv) {
         // An active menu is paced by the display. Hidden behind a game it
         // wakes 10 times a second for the Guide button and the emulator;
         // otherwise it idles until something happens.
-        if (!render) SDL_WaitEventTimeout(nullptr, gamePid ? 100 : 250);
+        if (!render) {
+            SDL_WaitEventTimeout(nullptr, gamePid ? 100 : 250);
+        } else if (!stepping) {
+            // A frame that came back from a 60 Hz display is on time already
+            // (within a millisecond: the display's clock is not this one).
+            // One that was not shown, or was shown by a faster display or by
+            // one that does not wait, is early: the rest of its 1/60 s is
+            // slept here, on a clock that does not drift.
+            const Clock::time_point t = Clock::now();
+            if (t + std::chrono::milliseconds(1) < nextFrame) {
+                std::this_thread::sleep_until(nextFrame);
+                nextFrame += frameTime;
+            } else {
+                nextFrame = t + frameTime;
+            }
+        }
 
         SDL_Event e;
         while (SDL_PollEvent(&e)) HandleEvent(e);
@@ -1585,9 +1680,14 @@ int main(int argc, char** argv) {
         }
 
         Clock::time_point now = Clock::now();
-        if (fixedStep && runFrames > 0) now = start + std::chrono::microseconds(frames * 1000000LL / 60);
+        if (stepping) now = start + std::chrono::microseconds(frames * 1000000LL / 60);
         if (render) {
+            // Shown again even if nothing in it changed: when asked to, and
+            // once a second in any case, should the desktop have lost the
+            // window's picture without saying so.
+            const bool again = redrawOnce || !shownOnce || Clock::now() - shownAt > std::chrono::seconds(1);
             redrawOnce = false;
+            if (refreshStale) ReadRefresh();
             for (const auto& st : script)
                 if (st.frame == frames) PushScriptKey(st.what);
             float dt = std::chrono::duration<float>(now - last).count();
@@ -1598,18 +1698,9 @@ int main(int argc, char** argv) {
             double ms = std::chrono::duration<double, std::milli>(Clock::now() - now).count();
             drawMs += ms;
             worstMs = (std::max)(worstMs, ms);
-            Present();
+            Present(again);
             frames++;
             if (runFrames > 0 && frames >= runFrames) quit = true;
-            // Presenting normally waits for the display. Where it does not (no
-            // vsync, or a driver that ignores it) the frame comes back at once:
-            // hold the loop to 60 frames a second instead of spinning.
-            double spent = std::chrono::duration<double, std::milli>(Clock::now() - now).count();
-            if (fixedStep && runFrames > 0) {
-                // repeatable test run: no waiting
-            } else if (!vsync || spent < 5.0) {
-                if (spent < 16.0) SDL_Delay(static_cast<Uint32>(16.0 - spent));
-            }
         } else {
             last = now;
         }
@@ -1620,12 +1711,14 @@ int main(int argc, char** argv) {
         gfx::FramePixels(w, h, stride);
         bool saved = framesFile.empty() || gfx::SaveOffscreenPng(framesFile);
         printf("frames %d, picture %dx%d, draw %.2f ms average, %.2f ms worst, video %s, renderer %s%s, audio %s, "
-               "font %s%s, games %zu, pads %d%s\n",
+               "font %s%s, games %zu, pads %d%s, sent %d frames (%d whole, %.1f %% of the pixels on average), "
+               "%.2f s\n",
                frames, w, h, frames ? drawMs / frames : 0.0, worstMs, driver ? driver : "?", info.name ? info.name : "?",
                vsync ? " (vsync)" : "", audioDev ? SDL_GetCurrentAudioDriver() : "none", gfx::FontDescription().c_str(),
                consoleFont ? " (console font)" : "", games.size(),
                static_cast<int>(padConnected[0] + padConnected[1] + padConnected[2] + padConnected[3]),
-               saved ? "" : ", PICTURE NOT SAVED");
+               saved ? "" : ", PICTURE NOT SAVED", sentFrames, sentWhole, sentFrames ? sentShare * 100.0 / sentFrames : 0.0,
+               std::chrono::duration<double>(Clock::now() - start).count());
     }
 
     // Turning the console off ends the game too.
