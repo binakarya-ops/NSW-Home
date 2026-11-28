@@ -11675,6 +11675,11 @@ struct CtDlc {
     std::string nca;
     uint64_t id = 0, ncaTitle = 0;
     bool on = false;
+    int packed = 0; // a compressed dump (content::Dump::packed)
+};
+struct CtPacked {
+    std::wstring file;
+    int kind = 0;
 };
 struct CtModel {
     std::string game, emu;
@@ -11689,8 +11694,8 @@ struct CtModel {
     std::vector<content::Mod> mods;
     std::vector<content::Cheat> cheats;
     std::vector<std::string> disabled;
-    // Updates / DLC left out because they are compressed dumps (.nsz, .xcz) this emulator does not open.
-    int updPacked = 0, dlcPacked = 0;
+    // Updates / DLC left out because they are compressed dumps (.nsz, .xcz) of a kind this emulator does not open.
+    std::vector<CtPacked> updPacked, dlcPacked;
 };
 CtModel ct;
 std::vector<content::Dump> ctDumps; // what the folders hold
@@ -11799,15 +11804,17 @@ CtModel CtBuild(const std::string& gameId) {
     m.dir = EmuFilesFor(e->id);
     m.have = emudata::IsDir(m.dir);
     if (m.family != 'r') m.ini = CtIni(*e);
-    // What the folders hold for this game. Not the compressed dumps when the
-    // emulator opens none (neither kind): it would be handed a file it cannot read.
-    const bool noPacked = EmuOpensPacked(e->id, 1) == 0;
-    for (const content::Dump& d : ctDumps)
+    // What the folders hold for this game. Not a compressed dump of a kind the
+    // emulator is known not to open (each file by its own kind: Eden reads those
+    // compressed by blocks and skips the others without a word): it would be
+    // handed a file it cannot read.
+    for (const content::Dump& d : ctDumps) {
+        const bool closed = d.packed && EmuOpensPacked(e->id, d.packed) == 0;
         for (const content::Meta& x : d.metas) {
             if (x.app != m.tid) continue;
-            if (noPacked && nsw::IsPackedName(d.file)) {
-                if (x.type == content::kUpdate) m.updPacked++;
-                else if (x.type == content::kDlc) m.dlcPacked++;
+            if (closed) {
+                if (x.type == content::kUpdate) m.updPacked.push_back({d.file, d.packed});
+                else if (x.type == content::kDlc) m.dlcPacked.push_back({d.file, d.packed});
                 continue;
             }
             if (x.type == content::kUpdate) {
@@ -11819,9 +11826,11 @@ CtModel CtBuild(const std::string& gameId) {
                 c.nca = x.nca;
                 c.id = x.id;
                 c.ncaTitle = x.ncaTitle ? x.ncaTitle : x.id;
+                c.packed = d.packed;
                 m.dlc.push_back(c);
             }
         }
+    }
     std::stable_sort(m.upd.begin(), m.upd.end(), [](const CtUpd& a, const CtUpd& b) { return a.version > b.version; });
     // One file reached from two places (a folder of games that an emulator also lists) counts once.
     auto same = [](std::wstring a, std::wstring b) {
@@ -11858,6 +11867,7 @@ CtModel CtBuild(const std::string& gameId) {
                 c.name = content::DlcName(d.file);
                 c.nca = d.nca;
                 c.id = c.ncaTitle = d.id;
+                c.packed = nsw::IsPackedName(d.file) ? 1 : 0; // (not read here: by its name)
                 m.dlc.push_back(c);
                 it = m.dlc.end() - 1;
             }
@@ -12090,6 +12100,24 @@ std::wstring CtModsDir() {
 
 // -- the pages --
 
+// The updates / DLC left out for being compressed, and why. One line when the
+// emulator opens no compressed dump at all; a file left out for its kind
+// alone is named, since others like it by name are on offer.
+void CtPackedRows(std::vector<Row>& rows, const std::vector<CtPacked>& left) {
+    std::vector<std::wstring> said;
+    for (const CtPacked& p : left) {
+        std::wstring why = PackedWhy(ct.emu, p.kind);
+        if (why != PackedWhy(ct.emu, 1)) {
+            const std::wstring name = CtFileName(p.file);
+            lang::Ignore(name);
+            why = name + L"\n" + why;
+        }
+        if (std::find(said.begin(), said.end(), why) != said.end()) continue;
+        said.push_back(why);
+        rows.push_back(PcText(why));
+    }
+}
+
 std::vector<Row> CtUpdateRows() {
     CtPoll();
     if (ctBuilding) Touch(); // keep drawing until the search is in
@@ -12127,7 +12155,7 @@ std::vector<Row> CtUpdateRows() {
     if (ct.upd.empty())
         rows.push_back(PcText(ctBuilding ? L"Buscando…"
                                          : L"No hay datos de actualización de este programa en las carpetas de juegos."));
-    if (ct.updPacked) rows.push_back(PcText(PackedWhy(ct.emu, 1)));
+    CtPackedRows(rows, ct.updPacked);
     if (!OnAndroid())
         rows.push_back(ActRow(L"Añadir una carpeta de juegos…", [] {
             const std::wstring dir = PcPickFolder();
@@ -12168,11 +12196,13 @@ std::vector<Row> CtDlcRows() {
             Row r = TogRow(c.name, c.on, [base, c] { CtChoose(base + content::Hex16(c.id), c.on ? "off" : "on"); });
             r.note = CtFileName(c.file);
             // Ryujinx opens a DLC file by its extension, in small letters only (ContentManager.cs),
-            // and no compressed one (such a file is here only if the emulator's own list has it).
+            // and no compressed one. Such a file is here when the emulator's own list has it; or
+            // when the table does not say whether this program opens them (one added by hand):
+            // then nothing is said, as for the update beside it and for the game itself.
             const size_t dot = c.file.find_last_of(L'.');
-            if (nsw::IsPackedName(c.file))
-                r.note += L"\n" + PackedWhy(ct.emu, 1);
-            else if (dot != std::wstring::npos && c.file.compare(dot, std::wstring::npos, L".nsp") != 0 &&
+            if (c.packed) {
+                if (EmuOpensPacked(ct.emu, c.packed) == 0) r.note += L"\n" + PackedWhy(ct.emu, c.packed);
+            } else if (dot != std::wstring::npos && c.file.compare(dot, std::wstring::npos, L".nsp") != 0 &&
                      c.file.compare(dot, std::wstring::npos, L".xci") != 0)
                 r.note += L"\n" + CtEmuName() + L" no abre este archivo: la extensión tiene que estar en minúsculas.";
             if (i == 0) r.note += L"\n" + CtWhen();
@@ -12182,7 +12212,7 @@ std::vector<Row> CtDlcRows() {
     if (ct.dlc.empty())
         rows.push_back(PcText(ctBuilding ? L"Buscando…"
                                          : L"No hay contenido descargable de este programa en las carpetas de juegos."));
-    if (ct.dlcPacked) rows.push_back(PcText(PackedWhy(ct.emu, 1)));
+    CtPackedRows(rows, ct.dlcPacked);
     return rows;
 }
 
@@ -17346,6 +17376,12 @@ void NetplayInvite(const std::string& code, const std::string& gameId) {
         return;
     }
     const std::string emu = GameEmulator(gameId);
+    // A compressed dump this emulator does not open would not start: said before the friend is asked.
+    const std::wstring packed = PackedNote(gameId, emu);
+    if (!packed.empty()) {
+        Info(packed);
+        return;
+    }
     const std::wstring nick = NetplayNick(code);
     Ask(L"¿Quieres invitar a " + nick + L" a jugar a\n" + g->name + L"?\n\nSe jugará con " + NetplayEmuName(emu) + L".", {L"Cancelar", L"Invitar"},
         [code, gameId, emu](int b) {
@@ -17384,6 +17420,8 @@ void NetplayAnswerBox(const netplay::Incoming& in) {
     if (!sup.ok) return refuseOnly(sup.why);
     if (sup.family != in.inv.family)
         return refuseOnly(nick + L" usa un emulador que no puede jugar con el tuyo.");
+    const std::wstring packed = PackedNote(mine->id, GameEmulator(mine->id)); // (a compressed dump it does not open)
+    if (!packed.empty()) return refuseOnly(packed);
     std::wstring extra;
     const std::wstring theirs = FriendText(in.inv.gameVersion, 24);
     if (!theirs.empty() && !mine->version.empty() && theirs != mine->version)
@@ -17580,9 +17618,13 @@ void NetplayFrame() {
         case netplay::Phase::Ready: {
             close();
             Game* g = NetplayGameByTitle(s.inv.titleId);
-            if (!g || !runningId.empty()) {
+            // (This start does not go through StartLaunch: a compressed dump its emulator does not open is
+            // held here. NetplayInvite and NetplayAnswerBox say so first; this is for a choice changed since.)
+            const std::wstring packed = g ? PackedNote(g->id, GameEmulator(g->id)) : std::wstring();
+            if (!g || !runningId.empty() || !packed.empty()) {
                 netplay::Cancel();
-                Info(!g ? L"No se ha encontrado el juego." : L"Cierra el programa abierto antes de empezar.");
+                if (!g || !runningId.empty()) Info(!g ? L"No se ha encontrado el juego." : L"Cierra el programa abierto antes de empezar.");
+                else Info(packed);
                 break;
             }
             NetplayStart(g->id);

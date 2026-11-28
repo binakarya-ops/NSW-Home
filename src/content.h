@@ -74,6 +74,7 @@ struct Dump {
     std::wstring file;
     uint64_t size = 0, mtime = 0;
     std::string error;      // "" or the reader's code (NO_KEYS, BAD_FORMAT...)
+    int packed = 0;         // a compressed dump: 1 by blocks, 2 as one stream (nsw::PackedKind; 1 for an .nsz / .xcz that holds nothing compressed)
     std::vector<Meta> metas;
 };
 

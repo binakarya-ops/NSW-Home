@@ -1,7 +1,8 @@
 #!/bin/bash
 # Checks compressed dumps (.nsz, .xcz) end to end and offscreen: that they are found and read
 # like an .nsp (nsw.cpp), that a game is only started with an emulator that opens such files
-# (data.cpp, EmuOpensPacked; ui.cpp, PackedHolds) and that damaged files do no harm:
+# (data.cpp, EmuOpensPacked; ui.cpp, PackedHolds), an online session's game included, that
+# compressed updates and DLC are offered each by its own kind, and that damaged files do no harm:
 #   cmd //c tools\\build_nsz.bat && cmd //c tools\\build_content.bat && bash tools/nsz_test.sh
 # Everything is made here, in a folder of the temporary directory: the dumps are the stand-ins
 # of tools/make_fake_nsz.py (a made-up key, filler for a program), the "emulators" are empty
@@ -38,6 +39,7 @@ A=0100f00000010000; SOLID=0100f00000020000; BLOCK=0100f00000030000; CARD=0100f00
 # One game per folder, so that it is the first tile of the home menu.
 for f in plain.nsp solid.nsz card.xcz; do mkdir -p "$T/one/${f%.*}"; cp "$T/set/good/$f" "$T/one/${f%.*}/"; done
 mkdir -p "$T/one/upd"; cp "$T/set/good/plain.nsp" "$T/set/good/plain [UPD].nsz" "$T/set/good/plain [DLC].nsz" "$T/one/upd/"
+mkdir -p "$T/one/kinds"; cp "$T/set/good/plain.nsp" "$T/set/kinds/other [UPD].nsz" "$T/set/kinds/other [DLC].nsz" "$T/one/kinds/"
 
 # The stand-in emulators: one empty program per kind, and two the table does not know.
 KINDS="ryujinx ryubing kenjinx eden suyu citron sudachi yuzu lichii"
@@ -117,6 +119,15 @@ else:
 PY
 }
 NO="no abre archivos comprimidos (.nsz, .xcz)."
+# The kind of compression the cache of updates and DLC holds for a file ("-": none): packedof <file name, small letters>
+packedof() {
+python - "$(W "$T/data/content.json")" "$1" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding='utf-8'))
+hit = [v for k, v in d.items() if k.replace('/', '\\').split('\\')[-1] == sys.argv[2]]
+print(hit[0].get('packed', '-') if hit else 'none')
+PY
+}
 
 echo "1. the reader (src/nsw.cpp) on every stand-in: good, damaged, hostile"
 if [ -x build/nsz_test.exe ]; then
@@ -265,11 +276,98 @@ expect "Ryujinx: the compressed update is not on offer" "$(note "Datos de actual
 has "... and the page says why" "$(grep "^Datos de actualización" "$T/rows.txt")" "Ryujinx $NO"
 has "... the DLC page too" "$(grep "^Gestionar contenido descargable" "$T/rows.txt")" "Ryujinx $NO"
 
-echo "10. every new text has a translation (English here; src/lang_strings.inc holds all 16 columns)"
+# Each file by its own kind. Eden opens those compressed by blocks (the table: not known, so it
+# is let try) and skips a single stream without a word: plain [UPD].nsz is one stream, plain [DLC].nsz
+# is by blocks; in one/kinds it is the other way round.
+SOLO="Este archivo está comprimido en un solo bloque y Eden solo abre los comprimidos por bloques."
+conf one/upd eden
+rows $A eden
+expect "Eden: the update, one stream, is not on offer" "$(note "Datos de actualización" "Versión 1.0.0")" "(no such row)"
+has "... and the page names the file and says why" "$(grep "^Datos de actualización" "$T/rows.txt")" "plain [UPD].nsz $SOLO"
+has "Eden: the DLC, by blocks, is on offer" "$(note "Gestionar contenido descargable" "plain")" "plain [DLC].nsz"
+hasnot "... and nothing on its page says it cannot be opened" "$(grep "^Gestionar contenido descargable" "$T/rows.txt")" "comprimid"
+conf one/kinds eden
+rows $A eden
+expect "Eden, the other way round: the update, by blocks, is on offer" "$(note "Datos de actualización" "Versión 1.0.0")" "other [UPD].nsz"
+hasnot "... with nothing said on its page" "$(grep "^Datos de actualización" "$T/rows.txt")" "comprimid"
+expect "... the DLC, one stream, is not" "$(note "Gestionar contenido descargable" "other")" "(no such row)"
+has "... and the page names the file and says why" "$(grep "^Gestionar contenido descargable" "$T/rows.txt")" "other [DLC].nsz $SOLO"
+for emu in lichii citron; do
+  conf one/kinds $emu
+  rows $A $emu
+  expect "$emu: both are on offer" "$(note "Datos de actualización" "Versión 1.0.0") | $(note "Gestionar contenido descargable" "other")" "other [UPD].nsz | other [DLC].nsz"
+  hasnot "... with nothing said" "$(cat "$T/rows.txt")" "comprimid"
+done
+conf one/kinds suyu
+rows $A suyu
+expect "Suyu: neither is on offer" "$(note "Datos de actualización" "Versión 1.0.0") | $(note "Gestionar contenido descargable" "other")" "(no such row) | (no such row)"
+expect "... and each page says why once, with no file named" "$(grep -c -F "Suyu $NO" "$T/rows.txt") | $(grep -c -F "other [" "$T/rows.txt")" "2 | 0"
+expect "the cache of updates and DLC keeps the kind" "$(packedof "other [upd].nsz") | $(packedof "other [dlc].nsz") | $(packedof "plain.nsp")" "1 | 2 | -"
+# A program added by hand (not in the table): let try, and nothing said on either page.
+for g in upd:plain:1.0.0 kinds:other:1.0.0; do
+  IFS=: read -r folder file version <<< "$g"
+  conf one/$folder custom.2
+  rows $A custom.2
+  expect "a program added by hand as based on Ryujinx, one/$folder: the update is on offer, no note" "$(note "Datos de actualización" "Versión $version")" "$file [UPD].nsz"
+  has "... the DLC too" "$(note "Gestionar contenido descargable" "$file")" "$file [DLC].nsz"
+  hasnot "... and nothing says it cannot be opened" "$(cat "$T/rows.txt")" "comprimid"
+done
+conf one/upd custom.1
+rows $A custom.1
+expect "... one based on yuzu: the same" "$(note "Datos de actualización" "Versión 1.0.0") | $(note "Gestionar contenido descargable" "plain")" "plain [UPD].nsz | plain [DLC].nsz"
+hasnot "... and nothing says it cannot be opened" "$(cat "$T/rows.txt")" "comprimid"
+# Ryujinx itself, with a compressed DLC in its own list (put there by hand in the emulator): shown, with the note.
+mkdir -p "$T/appdata/Ryujinx/games/$A"
+python - "$(W "$T/one/upd/plain [DLC].nsz")" "$(W "$T/appdata/Ryujinx/games/$A/dlc.json")" <<'PY'
+import json, sys
+json.dump([{"path": sys.argv[1], "dlc_nca_list": [{"path": "/" + "0a" * 16 + ".nca", "title_id": 0x0100f00000011001, "is_enabled": True}]}],
+          open(sys.argv[2], "w", encoding="utf-8"))
+PY
+conf one/upd ryujinx
+rows $A ryujinx
+has "Ryujinx, a compressed DLC in its own list: shown" "$(note "Gestionar contenido descargable" "plain")" "plain [DLC].nsz"
+has "... with the note" "$(note "Gestionar contenido descargable" "plain")" "Ryujinx $NO"
+rm -rf "$T/appdata/Ryujinx/games"
+
+echo "10. a game of an online session (it does not start as a tile does)"
+# The stand-in friend of the test states (netplay-run: invite, confirm, the friend accepts after
+# 4 s; netplay-answer: an invitation received, "Unirse"). The game starts with Ryubing, which
+# opens no compressed dump. What the screen reader would say is the text of each box.
+# (The start itself is held as well, for a choice of emulator changed while the friend answers:
+# NetplayFrame, the Ready phase. No state here reaches it now that the two boxes come first.)
+cp "$T/appdata/Ryujinx/Config.json" "$T/ryu_config.keep"
+np() {
+    echo '{"version": 70, "game_dirs": [], "multiplayer_mode": 0, "multiplayer_ldn_passphrase": "", "ldn_server": "", "multiplayer_disable_p2p": false}' > "$T/appdata/Ryujinx/Config.json"
+    rm -rf "$T/data/debug.log" "$T/seq" "$T/say.log"; mkdir -p "$T/seq"
+    NSWHOME_A11Y_LOG="$(W "$T/say.log")" nsw "$EXE" --no-setup --log --shotseq "a11y:tts=on:$1" "$(W "$T/seq")" 500 "$2" || bad "netplay: exit $?"
+    cp "$(ls "$T/seq"/*.png | tail -1)" "$T/seq.png"
+    grep -a "would launch" "$T/data/debug.log" 2>/dev/null | sed 's/^.*would launch: //' | tr -d '\r' | tail -1
+}
+said() { cut -f4- "$T/say.log" 2>/dev/null | tr -d '\r'; }
+conf one/plain ryubing
+has "a plain dump, invited and accepted: started with Ryubing" "$(np netplay-run "A@12,A@60")" "plain.nsp"
+has "... with the session's values in the emulator's file" "$(cat "$T/appdata/Ryujinx/Config.json")" '"multiplayer_mode": 1'
+has "a plain dump, an invitation accepted: started" "$(np netplay-answer "A@12")" "plain.nsp"
+conf one/solid ryubing
+expect "a compressed dump: not started by inviting" "$(np netplay-run "A@12,A@60")" ""
+has "... the box says why" "$(said)" "Ryubing $NO"
+hasnot "... and the friend is not asked" "$(said)" "Quieres invitar"
+has "... the emulator's file is left alone" "$(cat "$T/appdata/Ryujinx/Config.json")" '"multiplayer_mode": 0'
+keep netplay_invite_refused
+expect "a compressed dump: not started by an invitation received" "$(np netplay-answer "A@12")" ""
+has "... the box says why" "$(said)" "Ryubing $NO"
+hasnot "... and there is nothing to join" "$(said)" "Uniéndote"
+keep netplay_answer_refused
+cp "$T/ryu_config.keep" "$T/appdata/Ryujinx/Config.json"
+
+echo "11. every new text has a translation (English here; src/lang_strings.inc holds all 16 columns)"
 export NSWHOME_LANGMISS="$(W "$T/missing.txt")"
 conf one/solid ryujinx,lichii; start "" lang:USen:home > /dev/null; keep en_offer
 conf one/solid ryujinx; start "" lang:USen:home > /dev/null; keep en_refused
 conf one/solid ryujinx,eden; start "" lang:USen:home > /dev/null; keep en_refused_eden
+conf one/upd eden
+nsw "$EXE" --no-setup --shot "lang:USen:content-upd+$A+eden" "$(W "$T/shots/en_update_left_out.png")" || bad "content-upd: exit $?"
+conf one/solid ryubing; np "lang:USen:netplay-run" "A@12" > /dev/null; keep en_netplay_refused
 conf one/solid ryujinx,lichii,eden
 for n in 0 9; do nsw "$EXE" --no-setup --shot "lang:USen:options-in-$n" "$(W "$T/shots/en_options_$n.png")" || bad "options: exit $?"; done
 unset NSWHOME_LANGMISS

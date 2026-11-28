@@ -5,7 +5,7 @@
 //   nsz_test names
 //       The file names taken for a dump, and for a compressed one.
 //   nsz_test read <keys folder> <folder of make_fake_nsz.py>
-//       One line per file of good/, both/ and bad/, in the form of that tool's expect.txt:
+//       One line per file of good/, kinds/, both/ and bad/, in the form of that tool's expect.txt:
 //       "<folder>/<file> | <what ReadTitle gives> | <PackedKind>".
 //   nsz_test fuzz <keys folder> <folder>
 //       Reads every file of the folder both ways. Nothing is expected of what they give, only
@@ -61,7 +61,7 @@ static int Names() {
 
 static int Read(const std::wstring& keys, const fs::path& root) {
     std::vector<std::string> lines;
-    for (const char* folder : {"good", "both", "bad"})
+    for (const char* folder : {"good", "kinds", "both", "bad"})
         for (const fs::path& p : Files(root / folder)) {
             nsw::Title t;
             std::string err;
