@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
@@ -577,6 +578,10 @@ struct Errand {
 struct Owner {
     bool sharing = false;
     int colour = -2; // -2: never chosen
+    // The terms agreed to (1: those of before the picture was named in them)
+    // and the user's picture switch. See PictureAllowed.
+    int terms = 1;
+    bool picOn = false;
     std::string idSeed, idPub, dhSecret, dhPub, code;
     // The card as last written, and where things stand with it.
     std::string cardValue;
@@ -756,6 +761,13 @@ Card CardOf(Owner& o) {
     return c;
 }
 
+// The one rule for everything about a user's picture that could leave this
+// PC, its hash in the status included: the user shares, has agreed to terms
+// that name the picture, and has the switch on.
+bool PictureAllowed(const Owner& o) {
+    return o.sharing && o.terms >= kTermsVersion && o.picOn;
+}
+
 Mate* MateOf(Owner& o, const std::string& identity) {
     for (Mate& m : o.mates)
         if (m.identity == identity) return &m;
@@ -884,6 +896,8 @@ void Save(Shared& s) {
         u.Set("on", o.sharing ? 1 : 0).Set("id", o.idSeed).Set("col", o.colour).Set("code", o.code);
         u.Set("cv", o.cardValue).Set("cs", o.cardSeq).Set("co", o.cardOpen ? 1 : 0);
         u.Set("g", o.gen).Set("gk", o.key).Set("gs", o.seed);
+        // (Two keys a version of before does not know and passes over.)
+        u.Set("tv", o.terms).Set("px", o.picOn ? 1 : 0);
         ben::Val f = ben::Val::MakeList();
         for (const Mate& m : o.mates) {
             Card c;
@@ -945,6 +959,9 @@ void Load(Shared& s) {
         Owner o;
         o.sharing = u.Int_("on") != 0;
         o.colour = static_cast<int>(u.Int_("col", -2));
+        // A file of before these were kept has neither: the terms of then, the switch off.
+        o.terms = static_cast<int>((std::min)(int64_t{INT_MAX}, (std::max)(int64_t{1}, u.Int_("tv", 1))));
+        o.picOn = u.Int_("px") != 0;
         o.idSeed = u.Str_("id");
         if (o.idSeed.size() != 32) o.idSeed.clear();
         if (!v1) {
@@ -1903,6 +1920,46 @@ int Colour(const std::string& owner, int fallback) {
     std::lock_guard<std::mutex> lk(sp->m);
     Owner* o = Find(*sp, owner);
     return !o || o->colour == -2 ? fallback : o->colour;
+}
+
+int Terms(const std::string& owner) {
+    auto& sp = G();
+    std::lock_guard<std::mutex> lk(sp->m);
+    Owner* o = Find(*sp, owner);
+    return o ? o->terms : 1;
+}
+
+void SetTerms(const std::string& owner, int version) {
+    auto& sp = G();
+    std::lock_guard<std::mutex> lk(sp->m);
+    Owner& o = OwnerOf(*sp, owner);
+    version = (std::max)(version, 1);
+    if (o.terms == version) return;
+    o.terms = version;
+    Changed(sp);
+}
+
+bool PictureOn(const std::string& owner) {
+    auto& sp = G();
+    std::lock_guard<std::mutex> lk(sp->m);
+    Owner* o = Find(*sp, owner);
+    return o && o->picOn;
+}
+
+void SetPictureOn(const std::string& owner, bool on) {
+    auto& sp = G();
+    std::lock_guard<std::mutex> lk(sp->m);
+    Owner& o = OwnerOf(*sp, owner);
+    if (o.picOn == on) return;
+    o.picOn = on;
+    Changed(sp);
+}
+
+bool PictureWanted(const std::string& owner) {
+    auto& sp = G();
+    std::lock_guard<std::mutex> lk(sp->m);
+    Owner* o = Find(*sp, owner);
+    return o && PictureAllowed(*o);
 }
 
 void SetSelf(const std::string& owner, const Status& st) {

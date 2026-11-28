@@ -15,7 +15,10 @@
 //   and the whole protocol between several users of one module over a network
 //   inside the process: request, accept, both see each other, removal,
 //   decline, withdrawal, two requests at once, someone who only has the code,
-//   and a version 1 friends.dat.
+//   and a version 1 friends.dat;
+//   the terms a user agreed to and the picture switch, kept in friends.dat
+//   across starts (the program runs itself again for each start), and that
+//   nothing about a picture goes out with the status.
 //
 // Build and run: tools\build_friends.bat   (or, anywhere:
 //   g++ -std=c++17 -Wall -Wextra -O2 tools/friends_test.cpp src/fr_crypto.cpp src/fr_dht.cpp src/fr_net.cpp src/friends.cpp -lpthread)
@@ -1010,6 +1013,8 @@ void Protocol() {
     Init(".", false);
     Check(Sharing("v1owner") && List("v1owner").empty() && Colour("v1owner", -9) == 4, "version 1 file: sharing and colour kept, its friends dropped");
     Check(OwnCode("v1owner") == CodeOf(frc::Ed25519Public(v1seed)), "version 1 file: the identity is kept and the code is made from it");
+    Check(Terms("v1owner") == 1 && !PictureOn("v1owner") && !PictureWanted("v1owner"),
+          "version 1 file: the terms of then (no picture named), the picture switch off");
 
     auto user = [](const std::string& id, const std::string& nick, int colour) {
         std::string code = OwnCode(id);
@@ -1071,29 +1076,55 @@ void Protocol() {
            t.pollSeconds);
 
     // ---- pictures: what a caller leaves in the status' picture fields never goes out
+    // (Once for a user of the terms of before, as everyone is today; once for
+    // one who has agreed to the picture and has the switch on: the hash that
+    // goes out is the module's own, of a picture it was given, never this one.)
     {
-        Status st;
-        st.nick = "Prueba A";
-        st.state = Playing;
-        st.game = "Ronda 1b";
-        st.total = 3600;
-        st.pic = PictureHash(Pic(kPicReal));
-        st.picSize = static_cast<uint32_t>(sizeof kPicReal);
-        SetSelf("A", st);
-        Check(WaitFor([&] { return GameOf("B", a) == "Ronda 1b"; }, 10), "picture: a status set with a picture's hash in it is published");
-        Friend fa;
-        std::string key, place, v;
-        int64_t seq = 0;
-        Status got;
-        bool moved = false;
-        ben::Val d;
-        Check(FindFriend("B", a, fa) && fa.st.pic.empty() && fa.st.picSize == 0 && TestPeek("B", a, key, place) && MemGet(place, kStatusSalt, v, seq) &&
-                  OpenStatus(key, v, got, moved) && got.game == "Ronda 1b" && got.pic.empty() && got.picSize == 0 &&
-                  ben::Decode(UnsealLike(key, "status", v.substr(1)), d) && !d.Get("x") && !d.Get("z"),
-              "picture: ...without the hash and the length: those are not the caller's to send");
-        bool any = false;
-        for (int i = 0; i < kPicMaxChunks; i++) any = any || MemGet(place, PicSalt(i), v, seq);
-        Check(!any, "picture: no piece of a picture is stored anywhere at the status' place");
+        Check(Terms("A") == 1 && !PictureOn("A") && !PictureWanted("A") && Terms("nobody") == 1 && !PictureOn("nobody") && !PictureWanted("nobody"),
+              "picture: a user starts with the terms of before and the switch off");
+        for (int round = 0; round < 2; round++) {
+            const std::string game = round == 0 ? "Ronda 1b" : "Ronda 1c", who = round == 0 ? "terms 1" : "terms 2, switch on";
+            if (round == 1) {
+                SetPictureOn("A", true);
+                Check(PictureOn("A") && !PictureWanted("A"), "picture: the switch alone is not enough under the terms of before");
+                SetTerms("A", kTermsVersion);
+                Check(Terms("A") == 2 && PictureWanted("A"), "picture: wanted with the new terms, the switch on and sharing on");
+            }
+            Status st;
+            st.nick = "Prueba A";
+            st.state = Playing;
+            st.game = game;
+            st.total = 3600;
+            st.pic = PictureHash(Pic(kPicReal));
+            st.picSize = static_cast<uint32_t>(sizeof kPicReal);
+            SetSelf("A", st);
+            Check(WaitFor([&] { return GameOf("B", a) == game; }, 10), "picture: a status set with a picture's hash in it is published (" + who + ")");
+            Friend fa;
+            std::string key, place, v;
+            int64_t seq = 0;
+            Status got;
+            bool moved = false;
+            ben::Val d;
+            Check(FindFriend("B", a, fa) && fa.st.pic.empty() && fa.st.picSize == 0 && TestPeek("B", a, key, place) &&
+                      MemGet(place, kStatusSalt, v, seq) && OpenStatus(key, v, got, moved) && got.game == game && got.pic.empty() &&
+                      got.picSize == 0 && ben::Decode(UnsealLike(key, "status", v.substr(1)), d) && !d.Get("x") && !d.Get("z"),
+                  "picture: ...without the hash and the length: those are not the caller's to send (" + who + ")");
+            bool any = false;
+            for (int i = 0; i < kPicMaxChunks; i++) any = any || MemGet(place, PicSalt(i), v, seq);
+            Check(!any, "picture: no piece of a picture is stored anywhere at the status' place (" + who + ")");
+        }
+        SetSharing("nobody", false);
+        SetTerms("nobody", kTermsVersion);
+        SetPictureOn("nobody", true);
+        Check(Terms("nobody") == 2 && PictureOn("nobody") && !PictureWanted("nobody"), "picture: not wanted for a user who does not share, whatever else");
+        SetPictureOn("A", false);
+        Check(Terms("A") == 2 && !PictureWanted("A"), "picture: not wanted with the switch off");
+        SetPictureOn("A", true);
+        SetTerms("A", 1);
+        Check(PictureOn("A") && Terms("A") == 1 && !PictureWanted("A"), "picture: not wanted under the terms of before");
+        SetTerms("A", -7);
+        SetPictureOn("A", false);
+        Check(Terms("A") == 1 && !PictureOn("A"), "picture: the terms are never below 1");
         play("A", "Prueba A", "Ronda 1");
         Check(WaitFor([&] { return GameOf("B", a) == "Ronda 1"; }, 10), "picture: (back to the status of before)");
     }
@@ -1263,9 +1294,169 @@ void Protocol() {
     remove("friends.dat");
     remove("friends.dat.tmp");
 }
+
+// ---- friends.dat across starts: the terms agreed to and the picture switch
+//
+// The module reads its file once, at Init, so each start is a run of this
+// program of its own (Stored() below starts them, one after the other, in the
+// same folder): "--dat-old" starts on a file as it was written before the two
+// were kept, "--dat-new" on the file that run left, "--dat-odd" on one whose
+// values are not what the module writes.
+
+void WriteDat(const ben::Val& users) {
+    ben::Val root = ben::Val::MakeDict();
+    root.Set("v", 2).Set("users", users);
+    const std::string text = ben::Encode(root);
+    FILE* f = fopen("friends.dat", "wb");
+    if (f) {
+        fwrite(text.data(), 1, text.size(), f);
+        fclose(f);
+    }
+}
+bool ReadDat(ben::Val& users) {
+    std::string text;
+    FILE* f = fopen("friends.dat", "rb");
+    if (!f) return false;
+    char buf[4096];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+    fclose(f);
+    ben::Val root;
+    if (!ben::Decode(text, root) || root.Int_("v") != 2 || !root.Get("users")) return false;
+    users = *root.Get("users");
+    return users.type == ben::Val::Dict;
+}
+// A user as a version of before wrote one: every key it had, and no other.
+ben::Val OldUser(const std::string& name, bool sharing, bool withFriend) {
+    ben::Val u = ben::Val::MakeDict();
+    u.Set("on", sharing ? 1 : 0).Set("id", frc::Sha256("identity of " + name)).Set("col", 4).Set("code", "");
+    u.Set("cv", "").Set("cs", 0).Set("co", 0);
+    u.Set("g", 3).Set("gk", frc::Sha256("status key of " + name)).Set("gs", frc::Sha256("status place of " + name));
+    ben::Val f = ben::Val::MakeList();
+    if (withFriend) {
+        ben::Val body = ben::Val::MakeDict();
+        body.Set("v", 2).Set("n", "Amigo de antes").Set("s", 0).Set("t", int64_t{1790000000}).Set("p", 77).Set("c", 2).Set("l", ben::Val::MakeList());
+        ben::Val e = ben::Val::MakeDict();
+        e.Set("c", "123456789012").Set("n", "Amigo").Set("o", 2).Set("i", frc::Sha256("a friend's identity"));
+        e.Set("x", frc::X25519Base(frc::Sha256("a friend's secret")));
+        e.Set("k", frc::Sha256("a friend's status key")).Set("p", frc::Sha256("a friend's place")).Set("g", 1);
+        e.Set("s", int64_t{1790000100}).Set("a", int64_t{1780000000}).Set("b", ben::Encode(body));
+        f.list.push_back(e);
+    }
+    u.Set("f", f).Set("r", ben::Val::MakeList()).Set("q", ben::Val::MakeList()).Set("d", ben::Val::MakeList()).Set("e", ben::Val::MakeList());
+    return u;
+}
+
+int DatOld() {
+    using namespace friends;
+    ben::Val users = ben::Val::MakeDict();
+    users.Set("old", OldUser("old", true, true)).Set("off", OldUser("off", false, false));
+    WriteDat(users);
+    UseMemoryNetwork();
+    Init(".", false);
+    auto list = List("old");
+    Check(Sharing("old") && !Sharing("off") && Colour("old", -9) == 4 && list.size() == 1 && list[0].code == "123456789012" && list[0].known &&
+              list[0].st.nick == "Amigo de antes" && list[0].st.total == 77 && list[0].st.pic.empty(),
+          "old file: sharing, colour and the friend with their last status are all there");
+    Check(Terms("old") == 1 && !PictureOn("old") && !PictureWanted("old") && Terms("off") == 1 && !PictureOn("off") && !PictureWanted("off"),
+          "old file: every user has the terms of before and the picture switch off");
+    SetPictureOn("old", true);
+    Check(!PictureWanted("old"), "old file: the switch alone does not make a picture wanted");
+    SetTerms("old", kTermsVersion);
+    Check(Terms("old") == 2 && PictureOn("old") && PictureWanted("old"), "old file: wanted once the new terms are agreed to as well");
+    SetTerms("off", kTermsVersion);
+    SetPictureOn("off", true);
+    Check(Terms("off") == 2 && PictureOn("off") && !PictureWanted("off"), "old file: never wanted for the user who does not share");
+    Shutdown();
+    ben::Val now;
+    Check(ReadDat(now) && now.Get("old") && now.Get("off"), "new file: written, both users in it");
+    if (now.Get("old") && now.Get("off")) {
+        const ben::Val &o = *now.Get("old"), &was = *users.Get("old");
+        Check(o.Int_("tv") == 2 && o.Int_("px") == 1 && now.Get("off")->Int_("tv") == 2 && now.Get("off")->Int_("px") == 1 &&
+                  now.Get("off")->Int_("on", 1) == 0,
+              "new file: the terms and the switch are kept per user (keys tv and px)");
+        bool kept = true;
+        for (const char* key : {"on", "id", "col", "g", "gk", "gs"})
+            kept = kept && o.Get(key) && ben::Encode(*o.Get(key)) == ben::Encode(*was.Get(key));
+        for (const char* key : {"code", "cv", "cs", "co", "f", "r", "q", "d", "e"}) kept = kept && o.Get(key);
+        Check(kept && o.Get("f")->list.size() == 1 && o.Get("f")->list[0].Str_("c") == "123456789012" && o.dict.size() == was.dict.size() + 2,
+              "new file: everything a version of before reads is still there, as it was, with two keys more");
+    }
+    return failed;
+}
+
+int DatNew() {
+    using namespace friends;
+    UseMemoryNetwork();
+    Init(".", false);
+    Check(Terms("old") == 2 && PictureOn("old") && PictureWanted("old") && Sharing("old") && List("old").size() == 1,
+          "new file: after another start the terms, the switch and the friend are as they were left");
+    Check(Terms("off") == 2 && PictureOn("off") && !PictureWanted("off") && !Sharing("off"), "new file: and so for the user who does not share");
+    SetSharing("off", true);
+    Check(PictureWanted("off"), "new file: turning sharing on is the last thing that user's picture waited for");
+    SetSharing("off", false);
+    Check(!PictureWanted("off"), "new file: and turning it off ends it");
+    SetPictureOn("old", false);
+    Check(Terms("old") == 2 && !PictureWanted("old"), "new file: the switch off is enough to end it, the terms stay agreed");
+    Shutdown();
+    ben::Val now;
+    Check(ReadDat(now) && now.Get("old") && now.Get("old")->Int_("tv") == 2 && now.Get("old")->Int_("px", 1) == 0, "new file: the switch off is kept too");
+    return failed;
+}
+
+int DatOdd() {
+    using namespace friends;
+    // Values the module never writes there: read as the terms of before and
+    // the switch off, except where they plainly say more.
+    ben::Val users = ben::Val::MakeDict();
+    users.Set("negative", OldUser("negative", true, false).Set("tv", -3).Set("px", 1));
+    users.Set("zero", OldUser("zero", true, false).Set("tv", 0).Set("px", 1));
+    users.Set("text", OldUser("text", true, false).Set("tv", "2").Set("px", 1));
+    users.Set("list", OldUser("list", true, false).Set("tv", ben::Val::MakeList()).Set("px", 1));
+    users.Set("switch-text", OldUser("switch-text", true, false).Set("tv", 2).Set("px", "1"));
+    users.Set("later", OldUser("later", true, false).Set("tv", INT64_MAX).Set("px", 7));
+    users.Set("three", OldUser("three", true, false).Set("tv", 3).Set("px", -1));
+    WriteDat(users);
+    UseMemoryNetwork();
+    Init(".", false);
+    bool none = true;
+    for (const char* name : {"negative", "zero", "text", "list"}) none = none && Terms(name) == 1 && PictureOn(name) && !PictureWanted(name) && Sharing(name);
+    Check(none, "odd file: terms that are negative, zero or not a number are the terms of before");
+    Check(Terms("switch-text") == 2 && !PictureOn("switch-text") && !PictureWanted("switch-text"), "odd file: a switch that is not a number is off");
+    Check(Terms("later") >= kTermsVersion && PictureOn("later") && PictureWanted("later") && Terms("three") == 3 && PictureWanted("three"),
+          "odd file: terms of a later version still name the picture");
+    Shutdown();
+    return failed;
+}
+
+// Runs this program again with one argument; what it prints goes where ours does.
+int RunSelf(const std::string& self, const char* arg) {
+    fflush(stdout);
+#ifdef _WIN32
+    // (The command processor takes off the outermost pair of quotes.)
+    const std::string cmd = "\"\"" + self + "\" " + arg + "\"";
+#else
+    const std::string cmd = "\"" + self + "\" " + arg;
+#endif
+    return system(cmd.c_str());
+}
+
+void Stored(const std::string& self) {
+    remove("friends.dat");
+    Check(RunSelf(self, "--dat-old") == 0, "friends.dat: a file of before the terms and the switch were kept (run --dat-old)");
+    Check(RunSelf(self, "--dat-new") == 0, "friends.dat: the file that run wrote, at the next start (run --dat-new)");
+    Check(RunSelf(self, "--dat-odd") == 0, "friends.dat: a file with values that are not the module's (run --dat-odd)");
+    remove("friends.dat");
+    remove("friends.dat.tmp");
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc >= 2) {
+        const std::string arg = argv[1];
+        const int bad = arg == "--dat-old" ? DatOld() : arg == "--dat-new" ? DatNew() : arg == "--dat-odd" ? DatOdd() : -1;
+        if (bad < 0) printf("usage: friends_test   (no arguments)\n");
+        return bad ? 1 : 0;
+    }
     Hashes();
     Cipher();
     Signatures();
@@ -1274,6 +1465,7 @@ int main() {
     Bencode();
     Formats();
     Pictures();
+    Stored(argv[0]);
     Protocol();
     printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

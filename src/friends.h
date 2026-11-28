@@ -235,6 +235,23 @@ void Remove(const std::string& owner, const std::string& code);
 void SetColour(const std::string& owner, int colour);
 int Colour(const std::string& owner, int fallback);
 
+// Which text the user agreed to when sharing was turned on. Version 1 (and
+// every friends.dat written before this was kept) names the nickname, the
+// disc colour and the activity; version 2 names the profile picture as well.
+// Kept per user in friends.dat; never below 1.
+constexpr int kTermsVersion = 2;
+int Terms(const std::string& owner);
+void SetTerms(const std::string& owner, int version);
+// The user's own switch for showing the picture to friends (off until turned on).
+bool PictureOn(const std::string& owner);
+void SetPictureOn(const std::string& owner, bool on);
+// True only while the user shares, has agreed to terms that name the picture
+// (kTermsVersion or later) and has the switch on. For any other user no byte
+// of a picture and no hash of one leaves this PC: the module holds to that by
+// itself, whatever it is handed; a page asks this to know whether making a
+// picture is worth the work.
+bool PictureWanted(const std::string& owner);
+
 // The status of a user; published (while the user shares and has friends)
 // whenever it changes and every ten minutes. `time` is filled in here.
 void SetSelf(const std::string& owner, const Status& st);
