@@ -92,6 +92,21 @@ build.bat dev        → build\dev.exe (test build)
 cmake -S . -B build-linux && cmake --build build-linux -j
 ```
 
+On Linux and macOS the menu is drawn by the processor, at the window's size in real pixels, 60
+times a second at most (the console's rate, also on a 120 Hz display). Only the part of the
+picture that changed since the frame before is drawn and sent to the graphics card, so a menu left
+alone costs what its cursor costs. Environment variables for a machine that still struggles, or
+to look into a drawing fault:
+
+- `NSWHOME_RENDER_HEIGHT=<pixels>`: draw the picture no taller than this and let the graphics card
+  stretch it (for example `982` on a 14" MacBook: a quarter of the pixels, softer text). Off by
+  default.
+- `NSWHOME_REDRAW_ALL=1`: draw and send every frame whole, as older versions did.
+- `NSWHOME_VERIFY_REDRAW=1`: check every frame, pixel for pixel, against a whole drawing of it and
+  stop at the first difference (slow; for tests).
+
+`nsw-home --help` lists the test options (`--frames`, `--size`, `--step`, `--shot`).
+
 **Android**: see `android/` (`fetch_deps.sh` downloads the third-party sources, then Gradle).
 
 ## Data
