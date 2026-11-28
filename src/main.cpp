@@ -200,6 +200,283 @@ void InitSounds() {
             if (snd.name == m.name && !snd.wav.empty()) sfx[static_cast<int>(m.event)] = snd.wav;
 }
 
+// ---- sound: the mixer -------------------------------------------------------
+// The menu's sounds are mixed here and handed to one output stream by a thread
+// of its own. A sound no longer cuts the one before it (with one voice, twelve
+// digits typed quickly gave four clicks), and the interface never waits for
+// the sound device. Sounds keep their own level: whatever fits in 16 bits,
+// a single sound always, comes out sample for sample as the sum of what is
+// stored; only when several loud sounds add up to more than full scale is the
+// whole mix turned down for a moment instead of clipping.
+//
+// 4 buffers of 10 ms are queued, so a sound starts 30 to 40 ms after it is
+// asked for, the same for every press (quick typing keeps its rhythm). The
+// stream is closed after kIdleCloseMs of silence, so that nothing is held open
+// while the menu sits there, and opened again by the next sound on whatever
+// the default device then is; a device that stops taking sound (unplugged) is
+// let go and tried again kRetryMs later.
+//
+// Two sounds asked for by the same press (a key's click and then the "no
+// more" thud, a button's click and then the box it opens) are one sound to
+// the ear: the later one takes the earlier one's place, as it always did.
+
+constexpr int kMixRate = 48000, kMixChunk = 480, kMixBuffers = 4;
+constexpr size_t kMaxVoices = 16;
+constexpr double kSameInstantMs = 12;
+constexpr ULONGLONG kIdleCloseMs = 3000, kStallMs = 1000, kRetryMs = 1000;
+constexpr int kSfxCount = static_cast<int>(Sfx::Count);
+// In the enum's order; --shotsound writes them.
+const char* const kSfxName[] = {"Move",     "Ok",     "Back",     "Bump",     "Launch",   "Error", "Home", "MoveGame", "Resume",
+                                "Dialog",   "UserMove", "UserPick", "Settings", "Album",  "Pads",  "UserPage", "Sleep", "Capture"};
+static_assert(sizeof(kSfxName) / sizeof(kSfxName[0]) == static_cast<size_t>(kSfxCount), "one name per sound");
+
+struct Clip {
+    std::vector<int16_t> pcm; // stereo, 48 kHz
+};
+struct Voice {
+    const Clip* clip;
+    size_t pos;      // frames played
+    long long wait;  // frames of silence before it starts
+    float gain;
+    float step;      // above 0: fading out by this much a frame, dropped at 0
+    bool mono;       // both channels carry their average (Accesibilidad)
+    int id;          // which Sfx
+    unsigned press;  // sfxPress when it was asked for
+    double born;     // ... and when, in milliseconds
+    int note;        // its line in offlineLog, or -1
+};
+struct SfxNote {
+    double at; // seconds
+    int id;
+    bool replaced;
+};
+Clip clips[kSfxCount];
+CRITICAL_SECTION mixLock; // guards voices and the thread's start
+bool mixReady = false;
+std::vector<Voice> voices;
+HANDLE mixWake = nullptr, mixThread = nullptr;
+std::atomic<bool> mixQuit{false};
+unsigned sfxPress = 0; // counts the key, mouse and wheel messages: sounds of one press share a number
+// --shotsound: no device, the mix is rendered to memory
+bool mixOffline = false, mixDrop = false;
+std::vector<int16_t> offlinePcm;
+std::vector<SfxNote> offlineLog;
+
+// RIFF/WAVE, PCM 16-bit, one or two channels -> stereo 48 kHz. Other rates
+// (the built-in sounds are 44.1 kHz) are interpolated between samples.
+bool DecodeClip(const std::vector<uint8_t>& w, Clip& clip) {
+    clip.pcm.clear();
+    if (w.size() < 44 || memcmp(w.data(), "RIFF", 4) || memcmp(w.data() + 8, "WAVE", 4)) return false;
+    uint16_t channels = 0, bits = 0, format = 0;
+    uint32_t rate = 0;
+    const uint8_t* data = nullptr;
+    size_t dataLen = 0;
+    for (size_t at = 12; at + 8 <= w.size();) {
+        uint32_t len;
+        memcpy(&len, &w[at + 4], 4);
+        const size_t body = at + 8;
+        if (len > w.size() - body) len = static_cast<uint32_t>(w.size() - body);
+        if (!memcmp(&w[at], "fmt ", 4) && len >= 16) {
+            memcpy(&format, &w[body], 2);
+            memcpy(&channels, &w[body + 2], 2);
+            memcpy(&rate, &w[body + 4], 4);
+            memcpy(&bits, &w[body + 14], 2);
+        } else if (!memcmp(&w[at], "data", 4)) {
+            data = w.data() + body;
+            dataLen = len;
+        }
+        at = body + len + (len & 1);
+    }
+    if (!data || format != 1 || bits != 16 || channels < 1 || channels > 2 || rate < 8000) return false;
+    const size_t frames = dataLen / (2u * channels);
+    if (!frames) return false;
+    auto sample = [&](size_t frame, int ch) {
+        int16_t v;
+        memcpy(&v, data + (frame * channels + (channels == 2 ? ch : 0)) * 2, 2);
+        return v;
+    };
+    const size_t outFrames = static_cast<size_t>(static_cast<uint64_t>(frames) * kMixRate / rate);
+    clip.pcm.resize(outFrames * 2);
+    for (size_t i = 0; i < outFrames; i++) {
+        const uint64_t num = static_cast<uint64_t>(i) * rate;
+        const size_t a = (std::min)(frames - 1, static_cast<size_t>(num / kMixRate)), b = (std::min)(frames - 1, a + 1);
+        const float f = static_cast<float>(num % kMixRate) / kMixRate;
+        for (int ch = 0; ch < 2; ch++) {
+            const float va = sample(a, ch), vb = sample(b, ch);
+            clip.pcm[i * 2 + ch] = static_cast<int16_t>(lroundf(va + (vb - va) * f));
+        }
+    }
+    return outFrames > 0;
+}
+
+// After InitSounds: every sound ready for the mixer. Until this has run
+// PlaySfx plays nothing, which is what keeps --shot and --shotseq silent.
+void MixLoadClips() {
+    if (!mixReady) InitializeCriticalSection(&mixLock);
+    mixReady = true;
+    for (int i = 0; i < kSfxCount; i++) DecodeClip(sfx[i], clips[i]);
+}
+
+// Mixes `frames` stereo frames into dst and drops the voices that have ended.
+void MixInto(int16_t* dst, int frames) {
+    static std::vector<float> sum; // one thread mixes: the stream's, or the offline render
+    static float level = 1.0f;     // below 1 while a sum too loud for 16 bits is being held down
+    sum.assign(static_cast<size_t>(frames) * 2, 0.0f);
+    EnterCriticalSection(&mixLock);
+    for (size_t v = 0; v < voices.size();) {
+        Voice& vc = voices[v];
+        const std::vector<int16_t>& pcm = vc.clip->pcm;
+        const size_t len = pcm.size() / 2;
+        bool done = false;
+        for (int i = 0; i < frames && !done; i++) {
+            if (vc.wait > 0) {
+                vc.wait--;
+                continue;
+            }
+            if (vc.pos >= len) break;
+            int l = pcm[vc.pos * 2], r = pcm[vc.pos * 2 + 1];
+            if (vc.mono) l = r = (l + r) / 2;
+            sum[static_cast<size_t>(i) * 2] += static_cast<float>(l) * vc.gain;
+            sum[static_cast<size_t>(i) * 2 + 1] += static_cast<float>(r) * vc.gain;
+            vc.pos++;
+            if (vc.step > 0) {
+                vc.gain -= vc.step;
+                done = vc.gain <= 0;
+            }
+        }
+        if (done || vc.pos >= len) voices.erase(voices.begin() + static_cast<ptrdiff_t>(v));
+        else v++;
+    }
+    LeaveCriticalSection(&mixLock);
+    // A sum within full scale is left exactly as it is. One above it brings
+    // the level of both channels down at once, just enough, and the level
+    // comes back over the next 0.2 s: no clipping, and no sound reshaped
+    // because of its own loudness.
+    const float full = 32767.0f, back = 1.0f / (0.2f * kMixRate);
+    for (size_t i = 0; i + 1 < sum.size(); i += 2) {
+        const float l = sum[i], r = sum[i + 1];
+        const float peak = (std::max)(l < 0 ? -l : l, r < 0 ? -r : r);
+        if (peak * level > full) level = full / peak;
+        dst[i] = static_cast<int16_t>((std::max)(-32767L, (std::min)(32767L, lroundf(l * level))));
+        dst[i + 1] = static_cast<int16_t>((std::max)(-32767L, (std::min)(32767L, lroundf(r * level))));
+        level = (std::min)(1.0f, level + back);
+    }
+}
+
+// The stream's thread: the only one that talks to the sound device.
+DWORD WINAPI MixRun(void*) {
+    static WAVEHDR hdr[kMixBuffers];
+    static int16_t buf[kMixBuffers][kMixChunk * 2];
+    HWAVEOUT out = nullptr;
+    ULONGLONG retryAt = 0, lastDone = 0, lastVoice = 0;
+    auto closeDevice = [&](bool trouble) {
+        if (!out) return;
+        waveOutReset(out);
+        for (WAVEHDR& h : hdr) {
+            if (h.dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(out, &h, sizeof(WAVEHDR));
+            h = {};
+        }
+        waveOutClose(out);
+        out = nullptr;
+        if (!trouble) return;
+        retryAt = GetTickCount64() + kRetryMs;
+        EnterCriticalSection(&mixLock);
+        voices.clear(); // nothing asked for now may sound later
+        LeaveCriticalSection(&mixLock);
+    };
+    auto feed = [&](int i) {
+        MixInto(buf[i], kMixChunk);
+        hdr[i] = {};
+        hdr[i].lpData = reinterpret_cast<LPSTR>(buf[i]);
+        hdr[i].dwBufferLength = sizeof buf[i];
+        if (waveOutPrepareHeader(out, &hdr[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            hdr[i] = {};
+            return false;
+        }
+        return waveOutWrite(out, &hdr[i], sizeof(WAVEHDR)) == MMSYSERR_NOERROR;
+    };
+    for (;;) {
+        WaitForSingleObject(mixWake, out ? 5 : INFINITE);
+        if (mixQuit) break;
+        const ULONGLONG t = GetTickCount64();
+        if (!out) {
+            EnterCriticalSection(&mixLock);
+            if (t < retryAt) voices.clear(); // the device just failed: these are not kept for later
+            const bool any = !voices.empty();
+            LeaveCriticalSection(&mixLock);
+            if (!any) continue;
+            WAVEFORMATEX f = {};
+            f.wFormatTag = WAVE_FORMAT_PCM;
+            f.nChannels = 2;
+            f.nSamplesPerSec = kMixRate;
+            f.wBitsPerSample = 16;
+            f.nBlockAlign = 4;
+            f.nAvgBytesPerSec = kMixRate * 4;
+            if (waveOutOpen(&out, WAVE_MAPPER, &f, reinterpret_cast<DWORD_PTR>(mixWake), 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+                out = nullptr;
+                retryAt = GetTickCount64() + kRetryMs;
+                EnterCriticalSection(&mixLock);
+                voices.clear();
+                LeaveCriticalSection(&mixLock);
+                continue;
+            }
+            if (mixQuit) break; // the program ended while the device was opening: nothing more is touched
+            // Presses made while the device was opening keep their distance
+            // from each other instead of all sounding at once.
+            EnterCriticalSection(&mixLock);
+            double first = 0;
+            for (size_t v = 0; v < voices.size(); v++)
+                if (!v || voices[v].born < first) first = voices[v].born;
+            for (Voice& vc : voices)
+                if (vc.pos == 0) vc.wait = static_cast<long long>((vc.born - first) * kMixRate / 1000.0);
+            LeaveCriticalSection(&mixLock);
+            bool ok = true;
+            for (int i = 0; i < kMixBuffers && ok; i++) ok = feed(i);
+            if (!ok) closeDevice(true);
+            lastDone = lastVoice = GetTickCount64();
+            continue;
+        }
+        bool ok = true;
+        for (int i = 0; i < kMixBuffers && ok; i++)
+            if (hdr[i].dwFlags & WHDR_DONE) {
+                waveOutUnprepareHeader(out, &hdr[i], sizeof(WAVEHDR));
+                ok = feed(i);
+                lastDone = t;
+            }
+        // Buffers are queued and none comes back: the device is gone.
+        if (!ok || t - lastDone > kStallMs) {
+            closeDevice(true);
+            continue;
+        }
+        EnterCriticalSection(&mixLock);
+        const bool any = !voices.empty();
+        LeaveCriticalSection(&mixLock);
+        if (any) lastVoice = t;
+        else if (t - lastVoice > kIdleCloseMs) closeDevice(false);
+    }
+    closeDevice(false);
+    return 0;
+}
+
+// At exit: the stream is closed by its own thread, which looks at mixQuit
+// after every wait and after opening the device. A device slow to answer (a
+// headset just switched off) is given two seconds.
+void MixStop() {
+    if (!mixThread) return;
+    mixQuit = true;
+    SetEvent(mixWake);
+    WaitForSingleObject(mixThread, 2000);
+}
+
+double MixClockMs() {
+    if (mixOffline) return static_cast<double>(offlinePcm.size() / 2) * 1000.0 / kMixRate; // sound rendered so far
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER c;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&c);
+    return static_cast<double>(c.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+}
+
 // ---- window ---------------------------------------------------------------
 
 DWORD gamePidForFocus(); // defined with the emulator state below
@@ -2826,6 +3103,7 @@ void PollPads() {
     if (pressed & kGuide) ui::OnHomePressed();
 }
 
+bool handShown = false;   // the pointer is the hand (ui::MouseWantsHand)
 bool swallowChar = false; // the next character message belongs to the key that opened the text box
 
 void OnKey(WPARAM vk, bool autoRepeat) {
@@ -2888,6 +3166,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         ValidateRect(h, nullptr);
         return 0;
     case WM_KEYDOWN: {
+        sfxPress++;
         // A key that opens a text box (Enter on "change nickname") also sends
         // its character; that character belongs to the press, not to the box.
         bool typing = ui::WantsText();
@@ -2901,18 +3180,27 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == static_cast<WPARAM>(kDirKey[i])) keyHeld[i] = false;
         return 0;
     case WM_CHAR:
+        sfxPress++;
         if (swallowChar) swallowChar = false;
-        else if (ui::WantsText()) ui::OnChar(static_cast<wchar_t>(wp));
+        else if (ui::WantsText()) ui::OnChar(static_cast<wchar_t>(wp), (lp & (1 << 30)) != 0);
         return 0;
     case WM_MOUSEMOVE:
     case WM_LBUTTONDOWN: {
         float x, y;
         gfx::ToDesign(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)), x, y);
+        if (msg == WM_LBUTTONDOWN) sfxPress++;
         if (msg == WM_LBUTTONDOWN) SetCapture(h); // a drag that leaves the window still comes back to end
         ui::OnMouse(x, y, msg == WM_LBUTTONDOWN);
+        // WM_SETCURSOR came before this move was known: the hand begins and ends here.
+        if (const bool hand = ui::MouseWantsHand(); hand != handShown) {
+            handShown = hand;
+            if (hand) SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            else if (!fullscreen || ui::MouseActive()) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        }
         return 0;
     }
     case WM_LBUTTONUP: {
+        sfxPress++;
         float x, y;
         gfx::ToDesign(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)), x, y);
         ui::OnMouseUp(x, y);
@@ -2925,9 +3213,16 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (reinterpret_cast<HWND>(lp) != h) ui::OnMouseUp(-1e4f, -1e4f);
         return 0;
     case WM_MOUSEWHEEL:
+        sfxPress++;
         ui::OnWheel(static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA);
         return 0;
     case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && ui::MouseWantsHand()) { // over text a click copies
+            handShown = true;
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        handShown = false;
         if (LOWORD(lp) == HTCLIENT && fullscreen) {
             // Keep the pointer out of the way until the mouse is actually used.
             SetCursor(ui::MouseActive() ? LoadCursorW(nullptr, IDC_ARROW) : nullptr);
@@ -2996,8 +3291,52 @@ std::wstring PickWithDialog(bool folder, bool image = false, bool keys = false) 
 
 void PlaySfx(Sfx s) {
     if (!cfg.sounds) return;
-    const auto& w = a11y::Mono(sfx[static_cast<int>(s)]);
-    if (!w.empty()) PlaySoundW(reinterpret_cast<LPCWSTR>(w.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    const int id = static_cast<int>(s);
+    if (id < 0 || id >= kSfxCount || clips[id].pcm.empty() || mixDrop) return;
+    // Accesibilidad's mono sound: a11y hands back a folded copy of a stereo sound while it is on.
+    const bool mono = &a11y::Mono(sfx[id]) != &sfx[id];
+    const double t = MixClockMs();
+    EnterCriticalSection(&mixLock);
+    for (size_t v = 0; v < voices.size();) {
+        Voice& o = voices[v];
+        if (o.step <= 0 && o.press == sfxPress && t - o.born < kSameInstantMs) {
+            // Asked for by the same press a moment ago: this one takes its place.
+            if (o.note >= 0) offlineLog[static_cast<size_t>(o.note)].replaced = true;
+            if (o.pos == 0) {
+                voices.erase(voices.begin() + static_cast<ptrdiff_t>(v));
+                continue;
+            }
+            o.step = 1.0f / (0.002f * kMixRate);
+        } else if (o.step <= 0 && o.id == id && o.clip->pcm.size() / 2 > kMixRate / 4) {
+            // A long sound started again (HOME, a section's jingle) gives way to itself
+            // instead of piling up. Clicks are short and simply overlap.
+            o.step = 1.0f / (0.010f * kMixRate);
+        }
+        v++;
+    }
+    // Full: the oldest goes, faded like the others, and a new press is never the one unheard.
+    size_t sounding = 0;
+    for (const Voice& o : voices) sounding += o.step <= 0;
+    for (size_t v = 0; v < voices.size() && sounding >= kMaxVoices; v++) {
+        if (voices[v].step > 0) continue;
+        sounding--;
+        if (voices[v].pos == 0) voices.erase(voices.begin() + static_cast<ptrdiff_t>(v--));
+        else voices[v].step = 1.0f / (0.002f * kMixRate);
+    }
+    int note = -1;
+    if (mixOffline) {
+        note = static_cast<int>(offlineLog.size());
+        offlineLog.push_back({t / 1000.0, id, false});
+    }
+    voices.push_back({&clips[id], 0, 0, 1.0f, 0.0f, mono, id, sfxPress, t, note});
+    if (!mixOffline && !mixThread) {
+        if (!mixWake) mixWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (mixWake) mixThread = CreateThread(nullptr, 0, MixRun, nullptr, 0, nullptr);
+        if (mixThread) SetThreadPriority(mixThread, THREAD_PRIORITY_HIGHEST);
+    }
+    if (!mixThread && !mixOffline) voices.clear(); // no thread to play them
+    LeaveCriticalSection(&mixLock);
+    if (mixThread) SetEvent(mixWake);
 }
 
 std::string LaunchGame(const std::string& id) {
@@ -3163,6 +3502,28 @@ std::wstring ClipboardText() {
         }
     CloseClipboard();
     return out;
+}
+bool CopyToClipboard(const std::wstring& text) {
+    if (simulate) { // offscreen test run: the owner's clipboard is not a test's to write
+        Log(L"clipboard (offscreen, not written): %s", text.c_str());
+        return true;
+    }
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!mem) return false;
+    void* p = GlobalLock(mem);
+    if (!p || !OpenClipboard(hwnd)) {
+        if (p) GlobalUnlock(mem);
+        GlobalFree(mem);
+        return false;
+    }
+    memcpy(p, text.c_str(), bytes);
+    GlobalUnlock(mem);
+    EmptyClipboard();
+    const bool ok = SetClipboardData(CF_UNICODETEXT, mem) != nullptr; // the clipboard owns the memory from here
+    if (!ok) GlobalFree(mem);
+    CloseClipboard();
+    return ok;
 }
 bool OpenUrl(const std::wstring& url) {
     if (simulate) return true; // offscreen test run: nothing may open on the desktop
@@ -3374,11 +3735,30 @@ bool ProgramInfo(const std::wstring& exe, std::wstring& name, const std::wstring
 
 // ---- entry ----------------------------------------------------------------
 
+// The size of the picture the offscreen debug runs draw into: 1920x1080, the
+// size of the reference captures, unless NSWHOME_SHOTSIZE=<width>x<height>
+// asks for another (2560x1440, 3840x2160: what the menu looks like on a
+// larger screen).
+static void ShotSize(UINT& w, UINT& h) {
+    w = 1920;
+    h = 1080;
+    wchar_t text[32];
+    int sw = 0, sh = 0;
+    const DWORD n = GetEnvironmentVariableW(L"NSWHOME_SHOTSIZE", text, ARRAYSIZE(text));
+    if (n > 0 && n < ARRAYSIZE(text) && swscanf_s(text, L"%dx%d", &sw, &sh) == 2 && sw >= 320 && sh >= 180 &&
+        sw <= 8192 && sh <= 8192) {
+        w = static_cast<UINT>(sw);
+        h = static_cast<UINT>(sh);
+    }
+}
+
 static int RunShot(const std::wstring& screen, const std::wstring& out) {
     // Debug: render one screen offscreen to a PNG and exit, without ever
     // creating a window.
     games = ScanLibrary();
-    if (!gfx::AttachOffscreen(1920, 1080)) return 2; // same size as the reference captures
+    UINT shotW, shotH;
+    ShotSize(shotW, shotH);
+    if (!gfx::AttachOffscreen(shotW, shotH)) return 2;
     ui::Init();
     ui::DebugGoto(screen);
     for (int i = 0; i < 90; i++) {
@@ -3438,6 +3818,13 @@ static void RunStep(std::wstring what) {
         std::string id = runningId; // the running game ended
         runningId.clear();
         ui::OnGameExit(id, false);
+    } else if (what.size() == 6 && what.compare(0, 5, L"CHAR:") == 0) {
+        if (ui::WantsText()) ui::OnChar(what[5]); // that key on the keyboard, as WM_CHAR brings it
+    } else if (what == L"BKSP") {
+        if (ui::WantsText()) ui::OnChar(L'\b');
+    } else if (what.size() == 8 && what.compare(0, 7, L"REPEAT:") == 0) {
+        // The same keys held down: what the keyboard sends again by itself ('<' for the erase key).
+        if (ui::WantsText()) ui::OnChar(what[7] == L'<' ? L'\b' : what[7], true);
     } else if (ui::WantsText()) {
         // The keyboard while a text box is open: one letter, accept, cancel.
         if (what == L"TYPE") ui::OnChar(L'x');
@@ -3451,6 +3838,10 @@ static void RunStep(std::wstring what) {
 // `script` is a comma-separated list of <step>@<frame>, e.g. "A@0,RIGHT@40,A@90,B@200".
 // Steps: A B X Y UP DOWN LEFT RIGHT PLUS MINUS L R, plus HOME, RUN and EXIT (see RunStep).
 // A direction followed by '+' (LEFT+@24) arrives as a repeat of a held key.
+// While something takes text: TYPE (the letter x), ENTER, ESC, CHAR:<c> (that
+// character, e.g. CHAR:7 on a number pad), BKSP (the erase key) and
+// REPEAT:<c> (that key held down, sent again by the keyboard; REPEAT:< is
+// the erase key held).
 // Mouse steps, at positions in the 1280x720 layout's units (fractions allowed):
 //   MDOWN:x:y  the left button pressed there     MMOVE:x:y  the pointer moved there
 //   MUP:x:y    the button let go there            MCLICK:x:y press and release in place
@@ -3489,7 +3880,9 @@ static int RunShotSeq(const std::wstring& screen, const std::wstring& dir, int f
     if (steps.empty()) steps.push_back({0, L"A"});
 
     games = ScanLibrary();
-    if (!gfx::AttachOffscreen(1920, 1080)) return 2;
+    UINT shotW, shotH;
+    ShotSize(shotW, shotH);
+    if (!gfx::AttachOffscreen(shotW, shotH)) return 2;
     ui::Init();
     ui::DebugGoto(screen);
     int i = 0;
@@ -3499,7 +3892,10 @@ static int RunShotSeq(const std::wstring& screen, const std::wstring& dir, int f
     }
     for (int f = 0; f < frames; f++, i++) {
         for (const auto& st : steps)
-            if (st.frame == f) RunStep(st.what);
+            if (st.frame == f) {
+                RunStep(st.what);
+                if (st.what[0] == L'M') Log(L"%s: pointer %s", st.what.c_str(), ui::MouseWantsHand() ? L"hand" : L"arrow");
+            }
         ui::Draw(i / 60.0, 1.0f / 60.0f);
         gfx::End();
         if (dir.empty()) continue; // no folder: just run the frames (soak and timing runs)
@@ -3507,6 +3903,77 @@ static int RunShotSeq(const std::wstring& screen, const std::wstring& dir, int f
         swprintf_s(name, L"\\f_%03d.png", f);
         if (!gfx::SaveOffscreenPng(dir + name)) return 3;
     }
+    return 0;
+}
+
+// Debug (--shotsound <screen> <out.wav> [script]): what the speakers would get,
+// without a sound device and without a window. The screen is brought up as in
+// --shotseq and left to settle in silence, the script's steps (same words as
+// --shotseq) run at 60 frames a second, and the mixer's output for every frame
+// goes into a 48 kHz stereo WAV that ends 1.5 s after the last step. Beside it
+// "<out.wav>.txt" has one line per sound asked for: "<seconds> <name>", with
+// " replaced" when a later sound of the same press took its place.
+// NSWHOME_TESTGAIN=<n> makes every sound n times as loud, held at full scale,
+// for the checks of sounds as loud as 16 bits allow.
+// tools\sound_test.py checks the pad's clicks with it.
+static int RunShotSound(const std::wstring& screen, const std::wstring& out, const std::wstring& script) {
+    std::vector<ScriptStep> steps;
+    int last = 0;
+    for (size_t at = 0; at < script.size();) {
+        size_t comma = script.find(L',', at);
+        if (comma == std::wstring::npos) comma = script.size();
+        const std::wstring item = script.substr(at, comma - at);
+        const size_t mark = item.rfind(L'@');
+        if (mark != std::wstring::npos && mark > 0) {
+            steps.push_back({_wtoi(item.c_str() + mark + 1), item.substr(0, mark)});
+            last = (std::max)(last, steps.back().frame);
+        }
+        at = comma + 1;
+    }
+    cfg.sounds = true; // whatever the test's settings say
+    mixOffline = true;
+    InitSounds();
+    MixLoadClips();
+    wchar_t gainText[16] = {};
+    if (const DWORD n = GetEnvironmentVariableW(L"NSWHOME_TESTGAIN", gainText, 16); n > 0 && n < 16)
+        if (const long gain = _wtol(gainText); gain > 1)
+            for (Clip& c : clips)
+                for (int16_t& s : c.pcm) s = static_cast<int16_t>((std::max)(-32767L, (std::min)(32767L, s * gain)));
+    games = ScanLibrary();
+    if (!gfx::AttachOffscreen(1920, 1080)) return 2;
+    ui::Init();
+    ui::DebugGoto(screen);
+    int i = 0;
+    mixDrop = true; // whatever the screen plays as it comes up is not part of the test
+    for (; i < 120; i++) {
+        ui::Draw(i / 60.0, 1.0f / 60.0f);
+        gfx::End();
+    }
+    mixDrop = false;
+    for (int f = 0; f <= last + 90; f++, i++) {
+        for (const auto& st : steps)
+            if (st.frame == f) {
+                sfxPress++; // each step is a press of its own
+                RunStep(st.what);
+            }
+        ui::Draw(i / 60.0, 1.0f / 60.0f);
+        gfx::End();
+        const size_t at = offlinePcm.size();
+        offlinePcm.resize(at + static_cast<size_t>(kMixRate / 60) * 2);
+        MixInto(offlinePcm.data() + at, kMixRate / 60);
+    }
+    const uint32_t bytes = static_cast<uint32_t>(offlinePcm.size() * 2);
+    uint8_t h[44] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 2, 0,
+                     0,   0,   0,   0,   0, 0, 0, 0, 4,   0,   16,  0,   'd', 'a', 't', 'a', 0,  0, 0, 0};
+    const uint32_t riff = 36 + bytes, rate = kMixRate, bps = kMixRate * 4;
+    memcpy(h + 4, &riff, 4), memcpy(h + 24, &rate, 4), memcpy(h + 28, &bps, 4), memcpy(h + 40, &bytes, 4);
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, out.c_str(), L"wb") || !file) return 3;
+    const bool ok = fwrite(h, 1, 44, file) == 44 && fwrite(offlinePcm.data(), 1, bytes, file) == bytes;
+    fclose(file);
+    if (!ok || _wfopen_s(&file, (out + L".txt").c_str(), L"wb") || !file) return 3;
+    for (const SfxNote& n : offlineLog) fprintf(file, "%.4f %s%s\n", n.at, kSfxName[n.id], n.replaced ? " replaced" : "");
+    fclose(file);
     return 0;
 }
 
@@ -3657,6 +4124,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool windowed = false, background = false, noSetup = false, captureTest = false;
     std::wstring shotScreen, shotFile, seqScreen, seqDir, seqScript;
+    std::wstring soundScreen, soundFile, soundScript; // --shotsound <screen> <out.wav> [script]
     std::wstring appletMode, appletText; // --applet-test
     int seqFrames = 0;
     std::wstring webTestPage, webTestLog; // --webtest <page.html> <log file> [cycles]
@@ -3688,7 +4156,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             shotScreen = argv[i + 1];
             shotFile = argv[i + 2];
             i += 2;
-        } else if (!wcscmp(argv[i], L"--shot") || !wcscmp(argv[i], L"--shotseq")) {
+        } else if (!wcscmp(argv[i], L"--shotsound") && i + 2 < argc) {
+            soundScreen = argv[i + 1];
+            soundFile = argv[i + 2];
+            i += 2;
+            if (i + 1 < argc && wcsncmp(argv[i + 1], L"--", 2)) soundScript = argv[++i];
+        } else if (!wcscmp(argv[i], L"--shot") || !wcscmp(argv[i], L"--shotseq") || !wcscmp(argv[i], L"--shotsound")) {
             // A test run with an argument missing must never fall through to
             // the real program: that would put a window on the screen of
             // whoever is sitting there.
@@ -3733,7 +4206,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         gfx::Shutdown();
         return rc;
     }
-    simulate = seqFrames > 0 || !shotFile.empty();
+    simulate = seqFrames > 0 || !shotFile.empty() || !soundFile.empty();
+    if (!soundFile.empty()) {
+        int rc = RunShotSound(soundScreen, soundFile, soundScript);
+        gfx::Shutdown();
+        return rc;
+    }
     if (seqFrames > 0) {
         int rc = RunShotSeq(seqScreen, seqDir, seqFrames, seqScript);
         gfx::Shutdown();
@@ -3776,6 +4254,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         taskbar = nullptr;
     }
     InitSounds();
+    MixLoadClips();
     InitXInput();
     pads::Start();
     ui::Init();
@@ -3828,6 +4307,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             last = now;
             ui::Draw(static_cast<double>(now.QuadPart - start.QuadPart) / freq.QuadPart, (std::min)(dt, 0.1f));
             gfx::End();
+            // The interface can change under a pointer that stays still (the
+            // page scrolls, another screen comes up): no mouse message tells
+            // of it, so the hand is settled again after every frame drawn.
+            if (const bool hand = ui::MouseWantsHand(); hand != handShown) {
+                handShown = hand;
+                POINT pt;
+                RECT client;
+                if (GetCursorPos(&pt) && WindowFromPoint(pt) == hwnd && GetClientRect(hwnd, &client) &&
+                    ScreenToClient(hwnd, &pt) && PtInRect(&client, pt)) // elsewhere the pointer is not ours to set
+                    SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
+            }
             if (gameProc && GetTickCount64() - t0 > 300)
                 Log(L"slow pass: messages %llu ms, pads %llu ms, emulator window %llu ms, drawing %llu ms", t1 - t0, t2 - t1,
                     t3 - t2, GetTickCount64() - t3);
@@ -3849,6 +4339,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         else TerminateProcess(gameProc, 0);
     }
     pads::Stop();
+    MixStop();
     if (taskbar) taskbar->Release();
     web::Close();
     DestroyWindow(hwnd);

@@ -742,7 +742,7 @@ void OnKey(const SDL_Keysym& key, bool autoRepeat) {
         } else if (key.sym == SDLK_ESCAPE) {
             if (!autoRepeat) ui::OnChar(27);
         } else if (key.sym == SDLK_BACKSPACE) {
-            ui::OnChar(L'\b');
+            ui::OnChar(L'\b', autoRepeat);
         }
         return;
     }
@@ -1152,6 +1152,13 @@ std::wstring ClipboardText() {
     }
     return out;
 }
+bool CopyToClipboard(const std::wstring& text) {
+    if (simulate) { // offscreen or scripted run: the owner's clipboard is not a test's to write
+        Log("clipboard (test run, not written): %s", port::Utf8(text).c_str());
+        return true;
+    }
+    return SDL_SetClipboardText(port::Utf8(text).c_str()) == 0;
+}
 bool OpenFolder(const std::wstring& dir) {
     if (simulate) return true; // offscreen or scripted run: nothing may open on the desktop
     std::string path = port::NativePath(dir);
@@ -1542,7 +1549,8 @@ int main(int argc, char** argv) {
     Clock::time_point start = Clock::now(), last = start;
     int frames = 0;
     double drawMs = 0, worstMs = 0;
-    bool cursorShown = true;
+    bool cursorShown = true, handShown = false;
+    SDL_Cursor* handCursor = nullptr; // made the first time it is wanted
 
     while (!quit) {
         const Uint32 flags = SDL_GetWindowFlags(window);
@@ -1572,6 +1580,13 @@ int main(int argc, char** argv) {
         } else if (!cursorShown) {
             SDL_ShowCursor(SDL_ENABLE);
             cursorShown = true;
+        }
+        // The hand over text a click copies (a friend code); the arrow elsewhere.
+        if (const bool hand = ui::MouseWantsHand(); hand != handShown) {
+            if (hand && !handCursor) handCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_HAND);
+            if (!hand) SDL_SetCursor(SDL_GetDefaultCursor());
+            else if (handCursor) SDL_SetCursor(handCursor);
+            handShown = hand;
         }
 
         Clock::time_point now = Clock::now();
@@ -1643,6 +1658,7 @@ int main(int argc, char** argv) {
         if (c) SDL_GameControllerClose(c), c = nullptr;
     if (audioDev) SDL_CloseAudioDevice(audioDev);
     if (frameTex) SDL_DestroyTexture(frameTex);
+    if (handCursor) SDL_FreeCursor(handCursor);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     friends::Shutdown(); // a user who shares says goodbye to their friends (a few seconds at most), the window already gone

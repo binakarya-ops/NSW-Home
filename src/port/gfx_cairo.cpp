@@ -123,6 +123,7 @@ void Img::reset() {
     if (bmp) bmp->Release();
     bmp = nullptr;
     failed = false;
+    ahead.reset();
 }
 
 // ---- fonts ----------------------------------------------------------------
@@ -1077,6 +1078,13 @@ void ToDesign(int px, int py, float& x, float& y) {
     }
 }
 
+float PixelsPerUnit() {
+    return scale;
+}
+
+// Pictures are decoded when they are first drawn here: nothing to start ahead.
+void Preload(Img&) {}
+
 // ---- shapes -----------------------------------------------------------------
 
 namespace {
@@ -1480,7 +1488,18 @@ void Decode(Img& img) {
         cairo_surface_mark_dirty(raw);
     }
     int longest = (std::max)(w, h);
-    if (img.maxSize > 0 && longest > img.maxSize) {
+    if (img.fitW > 0 && img.fitH > 0) {
+        // Decoded to exactly this size (see Img). Shrunk only: a picture
+        // smaller than that is enlarged when it is drawn, as any other.
+        if (img.fitW < w && img.fitH < h) {
+            if (cairo_surface_t* small = Shrink(raw, img.fitW, img.fitH)) {
+                cairo_surface_destroy(raw);
+                raw = small;
+                w = img.fitW;
+                h = img.fitH;
+            }
+        }
+    } else if (img.maxSize > 0 && longest > img.maxSize) {
         int tw = (std::max)(1, w * img.maxSize / longest), th = (std::max)(1, h * img.maxSize / longest);
         if (cairo_surface_t* small = Shrink(raw, tw, th)) {
             cairo_surface_destroy(raw);

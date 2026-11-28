@@ -207,6 +207,7 @@ struct Dialog {
     int lastSel = -1;     // the button the focus just left, whose fill is still fading
     double selAt = -1;
     bool busy = false;    // a waiting box: a spinner under the text
+    double deafUntil = 0; // A and B do nothing before this time: a box that came up by itself (FriendsStartFrame)
 } dlg;
 
 // Text entry
@@ -263,6 +264,7 @@ std::wstring UserNoun(int user) { // after "a": "¿Eliminar a ...?"
     return cfg.users[user].name.empty() ? std::wstring(L"este usuario") : cfg.users[user].name;
 }
 void FriendsMarkUser(int user, float cx, float cy, float r); // ui_friends.inc: requests waiting
+void FriendsStartAgain();                                    // ui_friends.inc: the question about sharing may come up again in this run
 // The friend code as it is shown: NH-1234-5678-9012.
 std::wstring FriendCode(int user) {
     const std::wstring d = Widen(cfg.users[user].friendCode);
@@ -281,18 +283,143 @@ void DrawAvatar(int user, float cx, float cy, float r) {
 }
 
 // Optional local icon pack (%APPDATA%\NSW-Home\pack\<name>.png), made by the
-// owner from their own capture with tools\make_icon_pack.py. Returns nullptr
-// when the pack has no such image, and the caller draws the built-in icon.
-Img* PackIcon(const std::wstring& name) {
-    static std::map<std::wstring, Img> pack;
-    auto it = pack.find(name);
-    if (it == pack.end()) {
-        Img im;
-        std::wstring path = DataDir() + L"\\pack\\" + name + L".png";
-        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) im.path = path;
-        it = pack.emplace(name, std::move(im)).first;
+// owner from their own capture with tools\make_icon_pack.py. PackIcon returns
+// nullptr when the pack has no such image, and the caller draws the built-in
+// icon.
+//
+// The pack's pictures have the capture's pixels: 1.5 to a layout unit, which
+// is what a 1920x1080 screen shows, and there they are drawn as they are. A
+// screen with more pixels would have to stretch them, and their soft, grainy
+// edges would show as steps. For those screens tools\pack_smooth.py puts a
+// clean copy four times the size next to each picture (<name>@4x.png). It is
+// used only above 1.5 pixels a unit and only where it exists. It is decoded
+// to the whole number of pixels nearest to the size the picture takes on the
+// screen, each side on its own, and gfx::Image then draws it pixel for pixel
+// with its corner on the nearest whole pixel: where the layout puts a picture
+// on a fraction of a pixel (at 2560x1440 the capture's grid falls on thirds)
+// it is moved by that fraction rather than blurred by it. Only while
+// something enlarges or turns the drawing, or the window is changing size, is
+// the copy stretched like any other picture.
+struct PackPic {
+    Img still, fine;  // the capture's picture; the clean large copy, when there is one
+    int w = 0, h = 0; // the size of the capture's picture, read from its file when the large copy is first wanted
+    double used = 0;  // when the large copy was last wanted
+};
+std::map<std::wstring, PackPic> packPics;
+
+// The width and height a PNG file says it has, without decoding it.
+bool PngSize(const std::wstring& file, int& w, int& h) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, file.c_str(), L"rb") || !f) return false;
+    unsigned char b[24] = {};
+    const bool ok = fread(b, 1, sizeof b, f) == sizeof b && !memcmp(b, "\x89PNG\r\n\x1a\n", 8) &&
+                    !memcmp(b + 12, "IHDR", 4);
+    fclose(f);
+    if (!ok) return false;
+    w = static_cast<int>((b[16] << 24) | (b[17] << 16) | (b[18] << 8) | b[19]);
+    h = static_cast<int>((b[20] << 24) | (b[21] << 16) | (b[22] << 8) | b[23]);
+    return w > 0 && h > 0 && w <= 16384 && h <= 16384;
+}
+
+// How many pixels a layout unit the large copies are decoded for. It follows
+// the screen, but not at once: while a window is dragged to a new size the
+// scale changes on every frame, and decoding every picture in sight again
+// each time would make the drag stutter. The copies decoded for the last
+// size go on being drawn, stretched, until the scale has stood still for a
+// moment.
+float PackScale() {
+    static float decodedFor = 0, seen = 0;
+    static double since = 0;
+    const float perUnit = PixelsPerUnit();
+    if (perUnit != seen) {
+        seen = perUnit;
+        since = now;
     }
-    return it->second.empty() || it->second.failed ? nullptr : &it->second;
+    if (decodedFor == 0 || (decodedFor != perUnit && (now - since >= 0.15 || now < since))) decodedFor = perUnit;
+    return decodedFor;
+}
+
+PackPic& PackFind(const std::wstring& name) {
+    auto it = packPics.find(name);
+    if (it == packPics.end()) {
+        PackPic pic;
+        const std::wstring base = DataDir() + L"\\pack\\" + name;
+        if (GetFileAttributesW((base + L".png").c_str()) != INVALID_FILE_ATTRIBUTES) {
+            pic.still.path = base + L".png";
+            if (GetFileAttributesW((base + L"@4x.png").c_str()) != INVALID_FILE_ATTRIBUTES)
+                pic.fine.path = base + L"@4x.png";
+        }
+        it = packPics.emplace(name, std::move(pic)).first;
+    }
+    return it->second;
+}
+
+// The large copy of a pack picture, set to be decoded for this screen, or
+// nullptr when the capture's own picture is the one to draw.
+Img* PackFine(PackPic& pic) {
+    const float perUnit = PackScale();
+    if (perUnit <= 1.501f || PixelsPerUnit() <= 1.501f || pic.fine.empty()) return nullptr;
+    if (!pic.w && !PngSize(pic.still.path, pic.w, pic.h)) {
+        pic.fine.path.clear(); // (its size cannot be told: the capture's picture it is)
+        return nullptr;
+    }
+    const int w = static_cast<int>(pic.w * perUnit / 1.5f + 0.5f), h = static_cast<int>(pic.h * perUnit / 1.5f + 0.5f);
+    if (pic.fine.fitW != w || pic.fine.fitH != h) {
+        pic.fine.reset();
+        pic.fine.fitW = w;
+        pic.fine.fitH = h;
+    }
+    pic.used = now;
+    return &pic.fine;
+}
+
+// The large copies are whole decoded pictures, and the animations have many
+// (a loading mark on a 3840x2160 screen is over a megabyte a frame). They are
+// kept while they are in use; once together they pass a limit, those that
+// have not been wanted for a few seconds are let go, the longest unused
+// first, and are decoded again if they come back.
+void PackTrim() {
+    constexpr size_t kMost = size_t(160) << 20;
+    size_t held = 0;
+    std::vector<PackPic*> idle;
+    for (auto& named : packPics) {
+        PackPic& pic = named.second;
+        if (!pic.fine.bmp) continue;
+        held += static_cast<size_t>(pic.fine.fitW) * pic.fine.fitH * 4;
+        if (now - pic.used > 3.0) idle.push_back(&pic);
+    }
+    if (held <= kMost) return;
+    std::sort(idle.begin(), idle.end(), [](const PackPic* a, const PackPic* b) { return a->used < b->used; });
+    for (PackPic* pic : idle) {
+        if (held <= kMost / 4 * 3) break;
+        held -= static_cast<size_t>(pic->fine.fitW) * pic->fine.fitH * 4;
+        pic->fine.reset();
+    }
+}
+
+Img* PackIcon(const std::wstring& name) {
+    PackPic& pic = PackFind(name);
+    if (pic.still.empty() || pic.still.failed) return nullptr;
+    if (Img* fine = PackFine(pic)) {
+        const bool fresh = !fine->bmp;
+        float w = 0, h = 0;
+        // (Decoded here to know that it can be: a copy that cannot be read is not used.)
+        if (ImageSize(*fine, w, h)) {
+            if (fresh) PackTrim();
+            return fine;
+        }
+    }
+    return &pic.still;
+}
+
+// Says that a pack picture will be drawn within the next frames (the next
+// frame of an animation that is playing): its large copy, when that is the
+// one in use, starts being decoded away from the drawing, so that the frame
+// that shows it first does not wait for a large file to be read.
+void PackAhead(const std::wstring& name) {
+    PackPic& pic = PackFind(name);
+    if (pic.still.empty()) return;
+    if (Img* fine = PackFine(pic)) Preload(*fine);
 }
 
 void RefreshAvatar(int user) {
@@ -305,6 +432,7 @@ struct Hit {
     std::function<void()> click;
     int scroll = -1;  // a list that a press here can drag (an index into `scrollers`, see the mouse block below)
     bool bar = false; // that list's scroll bar
+    bool hand = false; // text the mouse can copy: the pointer over it is the hand
 };
 std::vector<Hit> hits;
 
@@ -553,6 +681,37 @@ void MouseCheck() {
     mdrag.click = nullptr;
 }
 
+// ---- a friend code the mouse can copy ---------------------------------------
+// The line of text that shows a friend code ("Clave de amigo:  NH-..."), drawn
+// as Text draws it. Its glyphs take the pointer, which is the hand over them
+// (MouseWantsHand), and a click puts `code` on the clipboard. All there is to
+// see of that: the text at 55 % for an instant, back to full over a quarter of
+// a second. `top` and `bottom` cut the area to the part of a scrolling page
+// that shows. A code not yet made ("—") is plain text.
+float mouseX = -1e4f, mouseY = -1e4f; // the pointer, in layout units
+std::wstring copiedCode;              // the code last copied
+double copiedAt = -10;
+
+void CodeText(const std::wstring& line, const std::wstring& code, float x, float y, float w, float h, float size, Color c,
+              Align align = Left, bool takesMouse = true, float top = -1e4f, float bottom = 1e4f) {
+    const float since = static_cast<float>(now - copiedAt);
+    const bool flash = code == copiedCode && since >= 0 && since < 0.25f;
+    if (flash) Touch();
+    Text(line, x, y, w, h, size, flash ? alpha(c, 0.55f + 0.45f * since / 0.25f) : c, align);
+    if (!takesMouse || code.size() < 2) return;
+    const float tw = (std::min)(w, TextWidth(line, size)), th = (std::min)(h, size * 1.35f);
+    const float tx = align == Center ? x + (w - tw) / 2 : align == Right ? x + w - tw : x;
+    const float y0 = (std::max)(top, y + (h - th) / 2), y1 = (std::min)(bottom, y + (h + th) / 2);
+    if (y1 <= y0) return;
+    AddHit(tx - 3, y0, tw + 6, y1 - y0, [code] {
+        if (!CopyToClipboard(code)) return;
+        copiedCode = code;
+        copiedAt = now;
+        Touch();
+    });
+    hits.back().hand = true;
+}
+
 // ---- the console's pixel grid ------------------------------------------------
 // The second console draws its menu at 1920x1080, which is 1.5 pixels to a
 // layout unit, and everything thin on it (rules, bars, rings) is a whole
@@ -786,6 +945,7 @@ void Ask(const std::wstring& msg, std::vector<std::wstring> btns, std::function<
     dlg.pressAt = -1;
     dlg.tinted = false;
     dlg.result = 0;
+    dlg.deafUntil = 0;
     dlg.lastSel = -1;
     dlg.selAt = -1;
     dlg.busy = false;
@@ -1800,6 +1960,10 @@ bool barRing = false; // ... and whether its ring was showing (no dialog over th
 constexpr int kBarFrames = 21;
 Img* BarFrame(int button, int frame) {
     wchar_t name[32];
+    for (int next = frame + 1; next <= frame + 2 && next < kBarFrames; next++) {
+        swprintf_s(name, L"bar_%d_%02d_%s", button, next, cfg.dark ? L"d" : L"l");
+        PackAhead(name);
+    }
     swprintf_s(name, L"bar_%d_%02d_%s", button, (std::min)(frame, kBarFrames - 1), cfg.dark ? L"d" : L"l");
     return PackIcon(name);
 }
@@ -8189,6 +8353,10 @@ void PcFormat() {
     picker.open = false;
     homeRow = 1;
     gi = 0;
+    // The settings are new, and so is the question about sharing. (friends.dat
+    // stays, and the first user gets the same id again: one who was sharing
+    // still is, and is therefore not asked.)
+    FriendsStartAgain();
     SetupBegin(true);
     stack = {Scr::Home, Scr::Setup};
     Touch();
@@ -13899,7 +14067,8 @@ void DrawUserProfile(int u, bool live) {
         });
 
     // The friend code: NSW-Home's own for this user (the console's is not copied).
-    Text(L"Clave de amigo:  " + FriendCode(u), L.rowX + 17, cy + 148.67f, 500, 30, kUHead, T.text);
+    CodeText(L"Clave de amigo:  " + FriendCode(u), FriendCode(u), L.rowX + 17, cy + 148.67f, 500, 30, kUHead, T.text, Left,
+             live, Px(128), Px(968));
 
     float hy = kUserHeadY - userScroll;
     Rect(L.rowX, Snap(kUserRowsY - userScroll) - Px(53), Px(6), Px(35), T.text); // 6 x 35 px, rows 533-567
@@ -15082,6 +15251,13 @@ void DrawLaunch() {
         // When the game is ready everything fades out in 12 frames, linear in
         // light (w5 27.05 s).
         float f = FramesSince(launchAt);
+        // (All its frames are wanted within the next second or two, one new
+        // one on every frame of the screen while the mark draws itself.)
+        for (int i = 0; i <= 72; i++) {
+            wchar_t name[16];
+            swprintf_s(name, L"launch_%02d", i);
+            PackAhead(name);
+        }
         if (f >= 41.5f) {
             int c = static_cast<int>(f - 39 + 0.5f) % 320;
             int frame = c < 19 ? 0 : c < 74 ? c - 18 : c < 303 ? 55 : c - 247;
@@ -15096,6 +15272,11 @@ void DrawLaunch() {
         // short intro that holds, fades and repeats (timed on the capture:
         // 30 frames a second, 5.2 s per loop).
         constexpr int kFrames = 36;
+        for (int i = 0; i < kFrames; i++) {
+            wchar_t name[16];
+            swprintf_s(name, L"load_%02d", i);
+            PackAhead(name);
+        }
         float cycle = static_cast<float>(fmod(now - launchAt, 5.2));
         int frame = (std::min)(kFrames - 1, static_cast<int>(cycle * 30.0f));
         float out = cycle > 4.95f ? 1.0f - (cycle - 4.95f) / 0.25f : 1.0f;
@@ -15576,6 +15757,8 @@ void DrawDialog(float dt) {
 
 void DialogButton(Btn b) {
     int n = static_cast<int>(dlg.btns.size());
+    // A press meant for what was on screen before the box is not an answer to it.
+    if ((b == Btn::A || b == Btn::B) && now < dlg.deafUntil) return;
     if (!S2()) {
         if (b == Btn::Left && dlg.sel > 0) {
             dlg.sel--;
@@ -17377,6 +17560,7 @@ void Init() {
 }
 
 void FirstStart() {
+    fStartArmed = true; // a real start: the question about sharing may come up on HOME (FriendsStartFrame)
     if (cfg.setupDone) return;
     SetupBegin(true);
     stack = {Scr::Home, Scr::Setup};
@@ -17390,6 +17574,8 @@ void OnButton(Btn b) {
 void OnMouse(float x, float y, bool click) {
     if (PcInput()) return;
     lastMouseMove = now;
+    mouseX = x;
+    mouseY = y;
     Touch();
     if (AvatarFrameMouse(x, y, click ? 0 : 1)) return; // dragging the picture being framed
     if (!click) {
@@ -17403,6 +17589,10 @@ void OnMouse(float x, float y, bool click) {
 void OnMouseUp(float x, float y) {
     PcInput();
     lastMouseMove = now;
+    if (x > -5e3f) { // a capture that ended elsewhere reports no position: the pointer has not moved
+        mouseX = x;
+        mouseY = y;
+    }
     Touch();
     AvatarFrameMouse(x, y, 2); // the end of a drag of the picture being framed
     MouseRelease(x, y);
@@ -17641,10 +17831,10 @@ bool WantsText() {
     return entry.open || PcWantsText() || (!OnAndroid() && FriendPadOpen());
 }
 
-void OnChar(wchar_t c) {
+void OnChar(wchar_t c, bool repeat) {
     if (PcChar(c)) return;
     Touch();
-    if (!entry.open && FriendPadChar(c)) return;
+    if (!entry.open && FriendPadChar(c, repeat)) return;
     if (c == L'\r') {
         EntryAnswer(true);
     } else if (c == 27) {
@@ -17667,6 +17857,16 @@ void OnChar(wchar_t c) {
 
 bool MouseActive() {
     return now - lastMouseMove < 2.5;
+}
+
+// Whether what lies on top under the pointer is text a click copies. (Not
+// while a list is in hand, and not while a text box has the screen.)
+bool MouseWantsHand() {
+    if (!MouseActive() || entry.open || mdrag.mode == MDrag::Drag || mdrag.mode == MDrag::Thumb) return false;
+    for (auto it = hits.rbegin(); it != hits.rend(); ++it)
+        if (it->scroll < 0 && mouseX >= it->x && mouseX < it->x + it->w && mouseY >= it->y && mouseY < it->y + it->h)
+            return it->hand;
+    return false;
 }
 
 void DrawCaptureNotice(bool ok) {

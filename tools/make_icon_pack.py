@@ -12,6 +12,7 @@ with the cursor on a game (so no system button is highlighted).
 Needs ffmpeg on PATH and Pillow.
 """
 import argparse
+import math
 import os
 import subprocess
 import sys
@@ -24,6 +25,7 @@ SYS_COUNT = 10
 # Centres measured on the capture: the first button stands further apart.
 SYS_X = [269.5] + [360.6 + i * 81.3 for i in range(9)]
 SYS_Y, SYS_HALF = 559.7, 36.0
+SYS_KEEP = 54.5  # capture pixels: what lies further from a button's centre is not its picture
 PAD_BOX = (46, 654, 114, 708)
 # Status row icons, in layout units (x0, y0, x1, y1).
 WIFI_BOX = (1066.67, 60, 1106.67, 90)
@@ -76,6 +78,22 @@ def circle_mask(img, radius):
     return img
 
 
+def soft_circle(img, radius):
+    """Fade everything outside a centred circle over one pixel. The square cut
+    for a button reaches past the bar's round end (the last button) and past
+    the flat ground the colour was read on; left in, those corners show as
+    faint dark or light squares around the bar. Same circle as pack_bar.py."""
+    cx, cy = img.width / 2, img.height / 2
+    px = img.load()
+    for y in range(img.height):
+        for x in range(img.width):
+            keep = max(0.0, min(1.0, radius - math.hypot(x + 0.5 - cx, y + 0.5 - cy)))
+            if keep < 1.0:
+                r, g, b, a = px[x, y]
+                px[x, y] = (r, g, b, round(a * keep))
+    return img
+
+
 def build(frame, tag, out_dir):
     for i in range(SYS_COUNT):
         cx, cy = SYS_X[i] * SCALE, SYS_Y * SCALE
@@ -86,6 +104,7 @@ def build(frame, tag, out_dir):
         icon = color_to_alpha(crop, bg)
         if i == 0:
             icon = circle_mask(icon, 34 * SCALE)
+        icon = soft_circle(icon, SYS_KEEP)
         icon.save(os.path.join(out_dir, f"sys_{i}_{tag}.png"))
     box = tuple(round(v * SCALE) for v in PAD_BOX)
     crop = frame.crop(box)
