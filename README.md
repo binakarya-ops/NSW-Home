@@ -61,6 +61,27 @@ that is not in this list can be added there too, by saying whether it is based o
 Native PC programs (for example recompiled games) can be added as games too; no emulator is
 needed for them.
 
+## Supported game files
+
+NSW-Home looks in your game folders for `.nsp` and `.xci` dumps and for their compressed forms,
+`.nsz` and `.xcz` (games, updates and DLC alike). A compressed dump shows its title, icon and
+version like any other: NSW-Home reads them without decompressing anything.
+
+Not every emulator opens compressed dumps, so a game is only started with one that does:
+
+| Emulator | `.nsz` / `.xcz` |
+|---|---|
+| Lichii | Yes (files compressed in one stream, the `nsz` tool's default for `.nsz`: build 228 or later) |
+| Eden | Only files compressed in blocks (`nsz -B`, and the default for `.xcz`), and only in builds made after 26 October 2026; the stable 0.2.1 opens none |
+| Ryujinx, Ryubing, Kenji-NX, Suyu, yuzu | No |
+| Citron, Sudachi, programs added by hand | Not known: NSW-Home lets them try |
+
+When a game's emulator does not open its file, NSW-Home says so instead of starting it, and offers
+another emulator you have that does; the emulators' rows in the game's options carry the same
+note. Compressed updates and DLC are left out for the emulators that cannot read them. If a game
+is in your folders both plain and compressed it is listed once, and the plain file is the one
+started. Decompressing a file (with the tool that made it) makes it work everywhere.
+
 ## Features
 
 - Home menu, game row, all-software grid, album, user pages and settings in the style of the
