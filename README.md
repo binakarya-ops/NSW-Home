@@ -93,10 +93,13 @@ cmake -S . -B build-linux && cmake --build build-linux -j
 ```
 
 On Linux and macOS the menu is drawn by the processor, at the window's size in real pixels, 60
-times a second at most (the console's rate, also on a 120 Hz display). Only the part of the
-picture that changed since the frame before is drawn and sent to the graphics card, so a menu left
-alone costs what its cursor costs. Environment variables for a machine that still struggles, or
-to look into a drawing fault:
+times a second (the console's rate, also on a 120 or 240 Hz display). On a display whose rate 60
+does not divide, every frame stays up the same whole number of refreshes instead, the nearest to
+1/60 s: 75 frames a second at 75 Hz, 72 at 144 Hz, 55 at 165 Hz. Animations follow real time, so
+they last the same everywhere. Only the part of the picture that changed since the frame before is
+drawn and sent to the graphics card, so a menu left alone costs what its cursor costs: the home
+menu's cursor never stops pulsing, so a focused menu is not at zero. Environment variables for a
+machine that still struggles, or to look into a drawing fault:
 
 - `NSWHOME_RENDER_HEIGHT=<pixels>`: draw the picture no taller than this and let the graphics card
   stretch it (for example `982` on a 14" MacBook: a quarter of the pixels, softer text). Off by
@@ -104,6 +107,10 @@ to look into a drawing fault:
 - `NSWHOME_REDRAW_ALL=1`: draw and send every frame whole, as older versions did.
 - `NSWHOME_VERIFY_REDRAW=1`: check every frame, pixel for pixel, against a whole drawing of it and
   stop at the first difference (slow; for tests).
+- `NSWHOME_DISPLAY_CLOCK=1` or `0`: what times the frames. `1`: the display's refresh, which is
+  the default wherever showing a frame waits for it (OpenGL with vsync). `0`: the program's own
+  timer, the default on macOS (SDL's Metal renderer does not wait) and without vsync. To try the
+  other one if movement looks uneven.
 
 `nsw-home --help` lists the test options (`--frames`, `--size`, `--step`, `--shot`).
 
