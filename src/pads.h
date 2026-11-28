@@ -108,6 +108,19 @@ struct Pad {
 // Connected pads in player order, then the keyboard (always present).
 std::vector<Pad> List();
 
+// The pad in hand: the one a button last went down on (the sticks do not
+// count; of an XInput slot, only a press that is not the echo of a pad read
+// here, and not its arrows, which cannot be told from an echo). Its identity
+// as List() gives it, "" when there is none: nothing was pressed yet, the pad
+// has gone, or a key of the keyboard was pressed since (KeyboardUsed, called
+// by the front end for every key that goes down).
+std::string Active();
+void KeyboardUsed();
+// The players of a game that is about to start: List() with the pad in hand
+// as player 1 and everybody else behind it in the order they had. The same as
+// List() when no pad is in hand. The remembered order is not changed.
+std::vector<Pad> ListForGame();
+
 // The remembered order: identities, first = player 1 ("keyboard" may be one).
 // A connected pad that is not in it comes after those that are, in the order
 // they were connected. The keyboard is player 1 while no pad is connected and

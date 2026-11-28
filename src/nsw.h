@@ -14,7 +14,26 @@ struct Title {
     std::string titleId;                    // 16 lowercase hex chars
     std::wstring name, publisher, version;  // version = NACP display version
     std::vector<uint8_t> icon;              // JPEG, may be empty
+    // Every language the dump has a title in, in NACP order (`name` and `publisher` above are
+    // the one picked from these), and which languages it has an icon for; `iconLang` is the
+    // language of `icon`, -1 when there is none.
+    struct Names {
+        int lang;
+        std::wstring name, publisher;
+    };
+    std::vector<Names> all;
+    std::vector<int> iconLangs;
+    int iconLang = -1;
 };
+
+// NACP index of a language by its name ("AmericanEnglish", "Spanish"...), -1 if unknown.
+int LanguageIndex(const char* name);
+// The order in which the console looks for a title when its system language is `index`: that
+// language first, then its own list of the others. Empty for an index out of range.
+std::vector<int> LanguageOrder(int index);
+// The first language of `order` that is in `available`, else the lowest of `available`; -1 when
+// that is empty. The rule ReadTitle follows for the title and for the icon.
+int PickLanguage(const std::vector<int>& order, const std::vector<int>& available);
 
 // keysDir holds prod.keys/title.keys. languages = NACP language indices in preference order
 // (0 AmericanEnglish, 1 BritishEnglish, 2 Japanese, 3 French, 4 German, 5 LatinAmericanSpanish,

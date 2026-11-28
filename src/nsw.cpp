@@ -684,6 +684,8 @@ void readControl(Context& ctx, const Nca& nca, const std::vector<int>& preferred
 
     auto name = [&](int i) { return toWideTrimmed(cString(nacp, static_cast<size_t>(i) * 0x300, 0x200)); };
     auto publisher = [&](int i) { return toWideTrimmed(cString(nacp, static_cast<size_t>(i) * 0x300 + 0x200, 0x100)); };
+    for (int i = 0; i < 16; ++i)
+        if (!name(i).empty()) out.all.push_back({i, name(i), publisher(i)});
     int titleLang = pickLanguage(preferred, [&](int i) { return !name(i).empty(); });
     if (titleLang >= 0) {
         out.name = name(titleLang);
@@ -695,7 +697,10 @@ void readControl(Context& ctx, const Nca& nca, const std::vector<int>& preferred
         auto it = files.find(std::string("icon_") + kLanguages[i] + ".dat");
         return it != files.end() && it->second.size > 0 && it->second.size <= 0x800000 ? &it->second : nullptr;
     };
+    for (int i = 0; i < 16; ++i)
+        if (icon(i)) out.iconLangs.push_back(i);
     int iconLang = pickLanguage(preferred, [&](int i) { return icon(i) != nullptr; });
+    out.iconLang = iconLang;
     if (iconLang >= 0) {
         const RomFile* f = icon(iconLang);
         out.icon = view.read(f->offset, static_cast<size_t>(f->size));
@@ -789,6 +794,44 @@ void readTitleImpl(const std::wstring& path, const std::wstring& keysDir, const 
 }
 
 }  // namespace
+
+int LanguageIndex(const char* name) {
+    for (int i = 0; i < 16; ++i)
+        if (name && !std::strcmp(name, kLanguages[i])) return i;
+    return -1;
+}
+
+std::vector<int> LanguageOrder(int index) {
+    // One row per system language, as the console's own lists have them (the same lists the
+    // emulators carry). Brazilian Portuguese is in its own row only: a console in any other
+    // language never looks for it, and ReadTitle takes it when nothing else is there.
+    static const signed char kOrder[16][16] = {
+        {0, 1, 5, 7, 3, 4, 6, 8, 9, 10, 11, 2, 14, 13, 12, -1},    // AmericanEnglish
+        {1, 0, 3, 4, 6, 8, 9, 10, 11, 5, 7, 2, 14, 13, 12, -1},    // BritishEnglish
+        {2, 0, 1, 5, 7, 3, 4, 6, 8, 9, 10, 11, 14, 13, 12, -1},    // Japanese
+        {3, 7, 1, 0, 4, 6, 8, 9, 10, 11, 5, 2, 14, 13, 12, -1},    // French
+        {4, 1, 0, 3, 6, 8, 9, 10, 11, 5, 7, 2, 14, 13, 12, -1},    // German
+        {5, 6, 0, 1, 10, 7, 3, 8, 4, 9, 11, 2, 14, 13, 12, -1},    // LatinAmericanSpanish
+        {6, 5, 1, 0, 3, 4, 8, 9, 10, 11, 7, 2, 14, 13, 12, -1},    // Spanish
+        {7, 3, 0, 1, 5, 6, 4, 8, 9, 10, 11, 2, 14, 13, 12, -1},    // CanadianFrench
+        {8, 1, 0, 3, 4, 6, 9, 10, 11, 5, 7, 2, 14, 13, 12, -1},    // Italian
+        {9, 1, 0, 3, 4, 6, 8, 10, 11, 5, 7, 2, 14, 13, 12, -1},    // Dutch
+        {10, 1, 0, 3, 4, 6, 8, 9, 11, 5, 7, 2, 14, 13, 12, -1},    // Portuguese
+        {11, 1, 0, 3, 4, 6, 8, 9, 10, 5, 7, 2, 14, 13, 12, -1},    // Russian
+        {12, 0, 1, 5, 7, 3, 4, 6, 8, 9, 10, 11, 2, 14, 13, -1},    // Korean
+        {13, 14, 0, 1, 2, 5, 7, 3, 4, 6, 8, 9, 10, 11, 12, -1},    // TraditionalChinese
+        {14, 13, 0, 1, 2, 5, 7, 3, 4, 6, 8, 9, 10, 11, 12, -1},    // SimplifiedChinese
+        {15, 10, 5, 0, 1, 2, 3, 4, 6, 8, 9, 7, 11, 12, 14, 13},    // BrazilianPortuguese
+    };
+    std::vector<int> order;
+    if (index < 0 || index >= 16) return order;
+    for (int i = 0; i < 16 && kOrder[index][i] >= 0; ++i) order.push_back(kOrder[index][i]);
+    return order;
+}
+
+int PickLanguage(const std::vector<int>& order, const std::vector<int>& available) {
+    return pickLanguage(order, [&](int i) { return std::find(available.begin(), available.end(), i) != available.end(); });
+}
 
 bool ReadTitle(const std::wstring& file, const std::wstring& keysDir, const std::vector<int>& languages, Title& out,
                std::string& err) {

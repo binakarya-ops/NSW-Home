@@ -2,9 +2,11 @@
 //
 // Both families keep one controller entry per player in their settings file,
 // with the pad named by SDL's identifier and a whole button mapping attached.
-// This module never writes a mapping or an identifier of its own making: it
-// only MOVES entries that are already in the file (set up once by the user in
-// the emulator) to the player numbers NSW-Home's order gives their pads.
+// This module never writes a mapping of its own making: it MOVES entries that
+// are already in the file (set up once by the user in the emulator) to the
+// player numbers NSW-Home gives their pads, and, for a pad the file does not
+// know, it can COPY one of those entries under that pad's identifier (below).
+// No entry of the user's is ever changed inside or removed.
 //
 //   Ryujinx family, Config.json: each object of "input_config" has "backend",
 //   "id" and "player_index". Only the text of "player_index" values changes.
@@ -18,10 +20,55 @@
 //   for the rest (the pair "\default=false" + value, and only where the value
 //   in effect differs: its built-in default is true for player 0 only).
 //
-// A pad of NSW-Home's that has no entry in the file is left for the user to
-// set up in the emulator: nothing is written for it and it is reported in
-// `missing`. Entries nobody asked for keep their player number, or take the
-// lowest free one when theirs was given away.
+// The pads that have an entry take the players from 1 up, in NSW-Home's
+// order; a pad without one never leaves a player empty in front of them.
+// Entries nobody asked for keep their player number, or take the lowest free
+// one when theirs was given away. When none of the pads has an entry, a
+// yuzu-family file is not written at all.
+//
+// A copy is made for a DualSense, DualShock 4 or Switch Pro Controller (the
+// pads whose identifier can be worked out; an XInput pad has none and a
+// Joy-Con is named by each emulator's own driver) in these cases only. A pad
+// that gets none is left for the user to set up in the emulator and is
+// reported in `missing`.
+//
+//   Ryujinx family. The entry copied is one of SDL's whose letters sit the
+//   same way: a Sony or Xbox-type entry for a Sony pad, a Nintendo one for a
+//   Pro Controller (buttons are named as SDL's game controller interface
+//   names them, which is by position except on Nintendo pads; entries of
+//   other makers' pads are not used). The same model is preferred, then the
+//   entry of a pad that is not connected. The copy is the entry's own text,
+//   so mapping, motion, vibration, dead zones, controller type and "name"
+//   are the user's; only two values differ: "id" (the index among identical
+//   pads, then SDL's GUID with the bus the entry's backend writes, GamepadSDL3
+//   5 for Bluetooth, and the name part cleared or kept as every id of the
+//   file has it; kept, only Sony pads can be written) and "player_index". It
+//   is added after the last entry of "input_config", separated as the file
+//   separates its entries. Nothing is copied when the ids of the file
+//   disagree about the name part.
+//   Where Ryubing's "dynamic input swap" is on for any player
+//   ("enable_dynamic_input_swap" / "enable_dynamic_gamepad_swap": true), the
+//   emulator itself follows the device in use and the file is left alone.
+//
+//   yuzu family. Bindings there are button numbers of one device, so only an
+//   entry of the same vendor and product is copied: the same pad on the other
+//   link, or a second identical pad. The copy goes to the highest player (never
+//   the first) that is not connected and whose every line says "built-in
+//   value": each of its lines takes the value and flag of the same line of the
+//   copied player, with "guid:" (bus and version number replaced) and "port:"
+//   (the index among identical pads) changed in the bindings that named that
+//   pad. A pad on Bluetooth is bus 3 to SDL 2 and bus 5 to SDL 3; unless an
+//   identifier in the file shows the emulator has SDL 3, none is written for
+//   it.
+//
+// Sources read for this (2026-11-28): Ryubing master, Ryujinx.Input.SDL3/
+// SDL3GamepadDriver.cs (GenerateGamepadId), Ryujinx.Input/HLE/NpadManager.cs
+// and NpadController.cs (an entry whose pad is not there is dropped; without
+// dynamic swap the device opened is the entry's "id"), Ryujinx.Common/
+// Configuration/Hid/JsonInputConfigConverter.cs; Kenji-NX master, the same
+// files; Eden master, input_common/drivers/sdl_driver.cpp (GetGUID, the port)
+// and frontend_common/config.cpp (ReadPlayerValues); SDL release-2.26.x,
+// release-2.30.x and main, joystick/hidapi/SDL_hidapi_switch.c.
 //
 // The guarantees are ryucfg's: every other byte of the file stays as it was;
 // writes go through a temporary file; the first write keeps
@@ -51,7 +98,8 @@ std::vector<Want> WantsFrom(const std::vector<pads::Pad>& pads);
 struct Result {
     bool ok = false;      // the file was read and understood
     bool changed = false; // something was (or, checking only, would be) written
-    std::vector<int> missing; // players whose pad has no entry in the file
+    std::vector<int> missing; // players (as numbered in `wants`) whose pad has no entry in the file
+    int made = 0;         // entries copied for pads the file did not know
 };
 
 // `checkOnly`: work everything out but write nothing.

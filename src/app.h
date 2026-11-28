@@ -36,8 +36,35 @@ struct EmuDef {
     // beside the program or a folder of its own name).
     char family;
 };
+// The kinds of emulator NSW-Home knows. What is configured are installs (see
+// "installs" in data.cpp): the first of a kind under the kind's id, any other
+// under an id of its own ("eden.2", "custom.1") with a description made at run
+// time. FindEmu gives either; a pointer it returned stays valid for the run.
 extern const std::vector<EmuDef> kEmus;
 const EmuDef* FindEmu(const std::string& id);
+// Every description there is, configured or not: the table in its order, each
+// kind followed by its further installs, then the programs added by hand.
+std::vector<const EmuDef*> EmuDefs();
+// The kind an install behaves as: "eden" for "eden.2"; for a program added by
+// hand, the emulator it was said to be based on ("yuzu", "ryujinx").
+std::string EmuKind(const std::string& id);
+// A program the table does not know, added by hand.
+bool EmuIsCustom(const std::string& id);
+// What an install is called in the menu (the kind's name until it is given
+// another); empty for an id nothing answers to.
+std::wstring EmuName(const std::string& id);
+// The configured installs in the order the lists of choices show them: the
+// kinds by their ids (the order such a list always had with one install of
+// each), a kind's further installs after its first, programs added by hand last.
+std::vector<std::string> ConfiguredEmus();
+// The emulator used where the default one is not configured (any more): the
+// first configured one in the order of EmuDefs. A start, the pages of the
+// emulator's settings and the lists all take this one. "" when there is none.
+std::string FallbackEmu();
+// Some install of that kind is configured (programs added by hand not counted).
+bool EmuKindConfigured(const std::string& kind);
+// The id of the configured install whose program is that file; "" if none.
+std::string EmulatorWithExe(const std::wstring& exe);
 
 struct Played {
     std::string last; // ISO 8601 UTC
@@ -113,6 +140,14 @@ struct Game {
     std::wstring args; // pc: see PcGame
     std::string titleId;
     std::wstring name, publisher, version, file;
+    // The title and publisher in every language the dump has them in (`lang`: the dump's own
+    // number for the language); `name` and `publisher` are the menu language's pick of these.
+    // Empty for a game that was not read and for a PC game.
+    struct Names {
+        int lang;
+        std::wstring name, publisher;
+    };
+    std::vector<Names> names;
     uint64_t size = 0;
     std::string last; // most recent session by anyone
     uint64_t seconds = 0;
@@ -149,7 +184,9 @@ void RemovePcGame(const std::string& id);
 // Turns off the emulator's own start-up windows (log console, update check)
 // and makes it open at (screenX, screenY), i.e. behind the launch screen, so
 // nothing of it shows before the game does.
-void PrepareEmulator(const std::string& emuId, int screenX, int screenY);
+// `titleId`: the game about to start, when it is known (its controller
+// settings may be a file of its own; see PadsForGame).
+void PrepareEmulator(const std::string& emuId, int screenX, int screenY, const std::string& titleId = {});
 // The yuzu family opens its window where it last closed it, and a program that
 // is always ended never records that: this writes the place into its window
 // file (only that entry; backup kept), so the window opens under the launch
@@ -159,8 +196,18 @@ void PrepareEmulator(const std::string& emuId, int screenX, int screenY);
 void PlaceEmulatorWindow(const std::string& emuId, int x, int y, int screenWidth, int screenNumber);
 void LoadConfig();
 void SaveConfig();
+// The menu's language as the firmware's code ("USen", "EUes"...): the chosen one, or what a
+// config without one stands for.
+std::string MenuLanguage();
 // Blocking; meant for a worker thread. Does not touch `cfg` except to read it.
+// Titles, publishers and icons are the ones the console would show in the menu's language.
 std::vector<Game> ScanLibrary();
+// Gives every game the title and publisher of the menu's language as it is now, from what the
+// last search read (no file is opened), and puts the list back in order. Icons stay as they
+// are: a new search brings those. False when no game has a title that depends on the language.
+bool RetitleGames(std::vector<Game>& list);
+// The latest search was made for another language than the menu's.
+bool LibraryLanguageStale();
 User& CurUser();
 std::wstring AvatarPath(const std::string& userId);
 // One user's history with a game.
@@ -222,9 +269,12 @@ bool DeleteCapture(const std::wstring& file);
 // of the emulator found there ("" if none) and its executable.
 void FindEmulators();
 std::string FindEmulatorIn(const std::wstring& where, std::wstring& exe);
-// Makes this the emulator games start with, takes over the game folders (when
-// there are none yet), makes the first user the profile it was using, and saves.
-void AdoptEmulator(const std::string& id, const std::wstring& exe);
+// Makes the program, an emulator of that kind (or an install's id), the
+// emulator games start with, takes over the game folders (when there are none
+// yet), makes the first user the profile it was using, and saves. Returns the
+// id it is configured under: the kind's own, or a further install's when the
+// kind already has a working one elsewhere.
+std::string AdoptEmulator(const std::string& kind, const std::wstring& exe);
 // Copies the user's own key file to where the emulator expects it.
 // Returns "" or an error code (KEYS_INVALID, IO).
 // `emuId`: the emulator that gets them; empty for the one games start with.
@@ -236,6 +286,7 @@ std::string IdentifyEmulator(const std::wstring& exe);
 struct EmuStatus {
     bool found = false;     // the program is still where the configuration says
     bool ownFolder = false; // keeps its data beside the program, shared with nothing
+    bool chosenFolder = false; // its data folder is one the user pointed at
     bool keys = false, firmware = false;
     std::wstring dataDir, version;
     std::string sharedWith;   // another configured emulator using the same data folder (same saves)
@@ -243,9 +294,40 @@ struct EmuStatus {
     std::string firmwareFrom; // one of the same family that has the firmware this one lacks
 };
 EmuStatus EmuInfo(const std::string& id);
-// Adds the program under the id it really is (default if there was none) and
-// saves. Returns that id, "" if the file is not a known emulator.
+// Adds the program as the emulator it really is (default if there was none)
+// and saves. Returns the id it has from now on, "" if the file is not a known
+// emulator: the kind's own id when that is free (or its program is gone); the
+// id it already had when the same file is added again; otherwise a new id
+// beside the install there is, with a name made for it ("Eden (nightly)" when
+// its path says so, else "Eden (2)").
 std::string AddEmulator(const std::wstring& exe);
+// A program the table does not know, as one based on yuzu ('y') or on Ryujinx
+// ('r'). `dataDir`: its data folder when the user pointed at one (empty: the
+// usual places, see CustomDataGuess). Returns "" and the new id, or PC_MISSING
+// (no such file), EMU_EXISTS (already configured), NOT_DATA (see EmuDataFolderOk).
+std::string AddCustomEmulator(const std::wstring& exe, char family, const std::wstring& name, const std::wstring& dataDir,
+                              std::string& id);
+// Where such a program would keep its data: beside itself ("user" /
+// "portable") when that folder is there, else in the user's profile (the
+// shared Ryujinx folder; for the yuzu family a folder named after the program).
+// False when that folder does not exist yet, so there is something to ask.
+bool CustomDataGuess(const std::wstring& exe, char family, std::wstring& dir);
+// The folder holds what an emulator of that family keeps in its data folder.
+bool EmuDataFolderOk(const std::wstring& dir, char family);
+// The data folder of a program added by hand (empty: back to the usual
+// places). "" or NOT_DATA / IO.
+std::string SetEmulatorData(const std::string& id, const std::wstring& dataDir);
+// Points a configured install at another program file (a newer release
+// unpacked elsewhere): it keeps its id, its name, the games that chose it and
+// its place as the default. "" or PC_MISSING (no such file) / EMU_EXISTS
+// (another install is that program) / NOT_SAME (an install of a known emulator
+// only takes a program of that emulator; one added by hand, none the table knows).
+std::string SetEmulatorProgram(const std::string& id, const std::wstring& exe);
+// A new name for an install (an empty one changes nothing). Saves.
+void RenameEmulator(const std::string& id, const std::wstring& name);
+// Forgets an install: games that named it go back to the default, which moves
+// on when this was it. Nothing of the emulator is touched. Saves.
+void RemoveEmulator(const std::string& id);
 // Copies keys / installed firmware from the emulator EmuInfo names.
 // Return "" or an error code (NO_KEYS, NO_FIRMWARE, KEYS_INVALID, IO).
 std::string GiveKeys(const std::string& toId);
@@ -268,12 +350,18 @@ std::string NowIso();
 // Controllers (pads.h is the interface to the pads themselves). The players'
 // order is kept in the configuration ("pads.order") and handed to the
 // emulator's own settings by PrepareEmulator; see padcfg.h for what is written.
+// For a game, the pad it was started with comes first (pads::ListForGame)
+// unless the configuration has "pads.follow" = "off".
 void PadOrderLoad(); // once; later calls do nothing
 void PadOrderSave(const std::vector<std::string>& ids);
 // The players whose pad the emulator games start with has no entry for (to
 // be set up there once), and that emulator's name. False when its settings
 // cannot be read.
 bool PadsUnknown(std::vector<int>& players, std::wstring& emulator);
+// The controller part of PrepareEmulator on its own: that emulator's settings
+// (each install has its own; "" = the emulator games start with) are given
+// the players a game started now would have.
+void PadsForGame(const std::string& emuId, const std::string& titleId);
 
 // ---- app (main.cpp) -------------------------------------------------------
 

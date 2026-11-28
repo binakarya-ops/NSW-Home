@@ -52,7 +52,13 @@ sounds, font and wording are read from your firmware at run time (nothing is cop
 | Family | Emulators | Notes |
 |---|---|---|
 | Ryujinx | Ryujinx 1.1.x, Ryubing, Kenji-NX | Online play with friends: Ryubing and Kenji-NX only |
-| yuzu | Eden, Suyu, Citron | |
+| yuzu | Eden, Suyu, Citron, Lichii | Lichii: recognised and set up from its source; not yet tried with the program itself |
+
+Several installs of the same emulator (a stable and a nightly build, say) can be added side by side
+in Settings > NSW-Home > Add Emulator…, each with a name of its own, and chosen per game. A program
+that is not in this list can be added there too, by saying whether it is based on yuzu or on Ryujinx.
+When a newer release of an emulator is unpacked in another folder, its entry there has
+Change Program… to point it at the new file, keeping its name and the games that use it.
 
 Native PC programs (for example recompiled games) can be added as games too; no emulator is
 needed for them.
@@ -66,7 +72,7 @@ needed for them.
   you go to HOME.
 - Users mirrored into every emulator; separate saves per user.
 - Controllers read by NSW-Home itself (DualSense, DualShock 4, Switch Pro, Joy-Con, XInput) with
-  player order passed to the emulator.
+  player order passed to the emulator; the controller a game is started with is its player 1.
 - Screenshots taken by NSW-Home, an album, and a capture key.
 - Friends without a server, by request and acceptance, over the public BitTorrent DHT; online play
   with friends for games with a local wireless mode (Ryubing / Kenji-NX).
