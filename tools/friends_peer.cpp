@@ -27,6 +27,15 @@
 //     --join              answer "join" to every invitation that arrives
 //     --refuse            answer "no" to every invitation that arrives
 //     --message <s>       how often an awaited answer is read (default 4, the menu's own)
+//     --terms <n>         the terms this user has agreed to (default 1, as everyone has today;
+//                         2 names the profile picture)
+//     --picture <file>    this user's profile picture, a small JPEG as the menu would make it
+//                         (made to fit with PictureCanon; the picture switch is turned on).
+//                         Friends only get it with --terms 2.
+//     --picture-at <s>    hand the picture over at this time instead of at the start
+//     --expect <file>     the picture friends are expected to show: said in the PICTURE line
+//     --picture-refresh <s>  how often each piece of the own picture is written again (default 1800)
+//     --picture-retry <s>    a friend's piece that was not there is asked for again after this (default 20)
 //
 //   friends_peer --stranger <code> [--overwrite]
 //     Someone who has the code and nothing else, with the DHT directly: reads
@@ -36,7 +45,10 @@
 //
 // Every line starts with milliseconds of Unix time. NET lines come from the
 // module (one per network operation); START gives the own code; SELF is this
-// peer changing state; SEEN is a friend's status as the pages would show it;
+// peer changing state; SEEN is a friend's status as the pages would show it
+// (pic= the picture the friend is shown with, named= the one their status
+// names, "-" for none); OWNPIC is the own picture handed to the module;
+// PICTURE is a friend's picture as the pages get it (PictureOf);
 // RECEIVED / SENT / ACCEPTED / DECLINED / WITHDRAWN / REMOVED / GONE follow
 // the requests and friendships. INVITE / INVITE_STORED / INVITED (received) /
 // ANSWERED / READY / DECLINED / NOANSWER / UNSENT follow the invitations.
@@ -50,6 +62,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -173,7 +186,24 @@ int Stranger(const std::string& code, bool overwrite) {
 std::string Line(const friends::Friend& f) {
     return f.code + " nick=" + f.st.nick + " known=" + (f.known ? "1" : "0") + " state=" + std::to_string(f.st.state) + " game=" + f.st.game +
            " round=" + std::to_string(f.st.total >= 3600 ? f.st.total - 3600 : 0) +
-           " online=" + (friends::Online(f, friends::UnixNow()) ? "1" : "0");
+           " online=" + (friends::Online(f, friends::UnixNow()) ? "1" : "0") + " pic=" + (f.pic.empty() ? "-" : f.pic) +
+           " named=" + (f.st.pic.empty() ? "-" : frc::Hex(f.st.pic));
+}
+
+// A picture file as the module takes it (64 KB at most are read); empty when it is none.
+std::string PictureFile(const std::string& path) {
+    std::string raw, out;
+    FILE* f = nullptr;
+#ifdef _WIN32
+    if (fopen_s(&f, path.c_str(), "rb") != 0) f = nullptr;
+#else
+    f = fopen(path.c_str(), "rb");
+#endif
+    if (!f) return {};
+    char buf[4096];
+    for (size_t n; raw.size() <= 65536 && (n = fread(buf, 1, sizeof buf, f)) > 0;) raw.append(buf, n);
+    fclose(f);
+    return friends::PictureCanon(raw, out) ? out : std::string();
 }
 
 int Peer(int argc, char** argv) {
@@ -188,8 +218,9 @@ int Peer(int argc, char** argv) {
     int rounds = 0;
     double period = 45, first = 20, duration = -1, withdrawAt = -1, removeAt = -1;
     bool share = true, accept = false, decline = false, join = false, refuse = false;
-    double inviteAt = -1;
-    int invites = 1;
+    double inviteAt = -1, pictureAt = 0;
+    int invites = 1, terms = 1;
+    std::string picture, expect;
     friends::Tuning tune;
     for (int i = 3; i < argc; i++) {
         std::string a = argv[i];
@@ -215,6 +246,12 @@ int Peer(int argc, char** argv) {
         else if (a == "--join") join = true;
         else if (a == "--refuse") refuse = true;
         else if (a == "--message") tune.messageSeconds = atof(next().c_str());
+        else if (a == "--terms") terms = atoi(next().c_str());
+        else if (a == "--picture") picture = next();
+        else if (a == "--picture-at") pictureAt = atof(next().c_str());
+        else if (a == "--expect") expect = next();
+        else if (a == "--picture-refresh") tune.pictureSeconds = atof(next().c_str());
+        else if (a == "--picture-retry") tune.pictureRetrySeconds = atof(next().c_str());
     }
     if (duration < 0) duration = first + rounds * period + 30;
 
@@ -230,7 +267,13 @@ int Peer(int argc, char** argv) {
     st.games = {{"0100000000001000", "Juego de prueba", 3000}, {"", "Otro juego de prueba", 600}};
     friends::SetSelf(owner, st);
     if (share) friends::SetSharing(owner, true);
-    Say("START nick=" + nick + " code=" + code + " sharing=" + (share ? "1" : "0"));
+    friends::SetTerms(owner, terms);
+    if (!picture.empty()) friends::SetPictureOn(owner, true);
+    Say("START nick=" + nick + " code=" + code + " sharing=" + (share ? "1" : "0") + " terms=" + std::to_string(friends::Terms(owner)) +
+        " picture_wanted=" + (friends::PictureWanted(owner) ? "1" : "0"));
+    const std::string expected = expect.empty() ? std::string() : PictureFile(expect);
+    bool pictureGiven = picture.empty();
+    std::map<std::string, std::string> pictures; // per friend: the picture last reported
 
     const double start = static_cast<double>(NowMs()) / 1000;
     int done = 0;
@@ -303,6 +346,13 @@ int Peer(int argc, char** argv) {
             friends::SetSelf(owner, st);
             Say("SELF round=" + std::to_string(done) + " state=" + std::to_string(st.state) + " game=" + st.game);
         }
+        if (!pictureGiven && t >= pictureAt) {
+            pictureGiven = true;
+            const std::string bytes = PictureFile(picture);
+            const bool ok = !bytes.empty() && friends::SetPicture(owner, bytes);
+            Say("OWNPIC bytes=" + std::to_string(bytes.size()) + " pieces=" + std::to_string(friends::PicChunks(bytes.size())) + " hash=" +
+                (bytes.empty() ? "-" : frc::Hex(friends::PictureHash(bytes))) + " taken=" + std::to_string(ok));
+        }
         std::vector<friends::Friend> list = friends::List(owner);
         if (removeAt >= 0 && t >= removeAt && !removed) {
             removed = true;
@@ -324,6 +374,20 @@ int Peer(int argc, char** argv) {
             } else {
                 ++it;
             }
+        }
+        // A friend's picture, as a page would get it when the friend's entry names one.
+        for (const auto& f : list) {
+            std::string& last = pictures[f.code];
+            if (f.pic == last) continue;
+            std::string bytes;
+            const bool held = !f.pic.empty() && friends::PictureOf(f.pic, bytes);
+            if (!f.pic.empty() && !held) continue; // (dropped between the two calls: next time round)
+            last = f.pic;
+            if (f.pic.empty()) Say("PICTURE " + f.code + " none");
+            else
+                Say("PICTURE " + f.code + " pic=" + f.pic + " bytes=" + std::to_string(bytes.size()) + " hash_ok=" +
+                    std::to_string(frc::Hex(friends::PictureHash(bytes)) == f.pic) + " check=" + std::to_string(friends::PictureCheck(bytes)) +
+                    (expected.empty() ? "" : " as_expected=" + std::to_string(bytes == expected)));
         }
         shown.resize(list.size());
         for (size_t i = 0; i < list.size(); i++) {

@@ -9,10 +9,19 @@
 //   HKDF-SHA-256                RFC 5869, A.1 and A.3
 //   BEP 44                      the specification's two mutable-item examples
 //   bencoding; the card, request, note and status formats and their forgeries;
+//   the picture: its two keys in the status (and what a reader of before
+//   pictures makes of them), its pieces, and which bytes pass as a picture
+//   (real JPEG files in friends_test_pics.h, and hostile ones made from them);
 //   and the whole protocol between several users of one module over a network
 //   inside the process: request, accept, both see each other, removal,
 //   decline, withdrawal, two requests at once, someone who only has the code,
-//   and a version 1 friends.dat.
+//   and a version 1 friends.dat;
+//   the terms a user agreed to and the picture switch, kept in friends.dat
+//   across starts (the program runs itself again for each start), and that
+//   nothing about a picture goes out with the status;
+//   a friend's picture arriving: the same bytes, the one before kept until
+//   the new one is whole, pieces written over, a picture that is refused, the
+//   files in friendpics and their removal.
 //
 // Build and run: tools\build_friends.bat   (or, anywhere:
 //   g++ -std=c++17 -Wall -Wextra -O2 tools/friends_test.cpp src/fr_crypto.cpp src/fr_dht.cpp src/fr_net.cpp src/friends.cpp -lpthread)
@@ -21,12 +30,24 @@
 #include "../src/fr_crypto.h"
 #include "../src/fr_dht.h"
 #include "../src/friends.h"
+#include "friends_test_pics.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <initializer_list>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -426,6 +447,533 @@ void Formats() {
     Check(!Online(f, 1000001), "online: not after signing off");
 }
 
+// ---- pictures: the status' two keys, the pieces, and which bytes pass as a picture
+
+template <size_t N> std::string Pic(const unsigned char (&a)[N]) {
+    return std::string(reinterpret_cast<const char*>(a), N);
+}
+std::string Bytes(std::initializer_list<int> list) {
+    std::string out;
+    for (int b : list) out += static_cast<char>(b);
+    return out;
+}
+// Where the nth segment with this marker starts (at its FF) among the
+// segments up to the scan's; npos when there is none.
+size_t Seg(const std::string& j, int marker, int nth = 0) {
+    size_t p = 2;
+    while (p + 4 <= j.size() && static_cast<unsigned char>(j[p]) == 0xFF) {
+        const int m = static_cast<unsigned char>(j[p + 1]);
+        if (m == marker && nth-- == 0) return p;
+        if (m == 0xDA) break;
+        p += 2 + static_cast<unsigned char>(j[p + 2]) * 256u + static_cast<unsigned char>(j[p + 3]);
+    }
+    return std::string::npos;
+}
+// Bytes a segment takes, marker included.
+size_t SegSize(const std::string& j, size_t at) {
+    return 2 + static_cast<unsigned char>(j[at + 2]) * 256u + static_cast<unsigned char>(j[at + 3]);
+}
+// Where the image data starts.
+size_t ScanData(const std::string& j) {
+    const size_t at = Seg(j, 0xDA);
+    return at + SegSize(j, at);
+}
+std::string With(std::string j, size_t at, int value) {
+    j[at] = static_cast<char>(value);
+    return j;
+}
+std::string Insert(std::string j, size_t at, const std::string& what) {
+    j.insert(at, what);
+    return j;
+}
+std::string Cut(std::string j, size_t at, size_t n) {
+    j.erase(at, n);
+    return j;
+}
+void Refused(const std::string& j, const std::string& what) {
+    std::string out = "x";
+    Check(!friends::PictureCheck(j), "picture: " + what + " is refused");
+    Check(!friends::PictureCanon(j, out) && out.empty(), "picture: " + what + " is not made into a picture either");
+}
+
+// A status body read by the rules of before pictures existed (DecodeBody as
+// it was then, names not clipped): what a friend who has not updated makes
+// of a status that announces a picture.
+bool OldDecodeBody(const std::string& body, friends::Status& st) {
+    using namespace friends;
+    ben::Val d;
+    if (!ben::Decode(body, d) || d.type != ben::Val::Dict || d.Int_("v") != 2) return false;
+    if (!d.Has("n", ben::Val::Str) || !d.Has("t", ben::Val::Int)) return false;
+    st = Status();
+    st.nick = d.Str_("n");
+    int64_t state = d.Int_("s");
+    st.state = state == Playing ? Playing : state == SignedOff ? SignedOff : InMenu;
+    st.time = d.Int_("t");
+    st.total = static_cast<uint64_t>((std::max)(int64_t{0}, d.Int_("p")));
+    int64_t colour = d.Int_("c", -1);
+    st.colour = colour >= 0 && colour < 64 ? static_cast<int>(colour) : -1;
+    st.game = d.Str_("g");
+    st.gameId = frc::Hex(d.Str_("i").substr(0, 8));
+    if (const ben::Val* l = d.Get("l"))
+        if (l->type == ben::Val::List)
+            for (const auto& g : l->list) {
+                if (g.type != ben::Val::List || g.list.size() != 3 || g.list[0].type != ben::Val::Str ||
+                    g.list[1].type != ben::Val::Str || g.list[2].type != ben::Val::Int)
+                    continue;
+                GameTime t;
+                t.id = frc::Hex(g.list[0].s.substr(0, 8));
+                t.name = g.list[1].s;
+                t.seconds = static_cast<uint64_t>((std::max)(int64_t{0}, g.list[2].i));
+                st.games.push_back(std::move(t));
+            }
+    if (const ben::Val* w = d.Get("w"))
+        if (w->type == ben::Val::List)
+            for (const auto& t : w->list)
+                if (t.type == ben::Val::Str && t.s.size() == 6 && st.wake.size() < 12) st.wake.push_back(t.s);
+    return true;
+}
+
+void Pictures() {
+    using namespace friends;
+    const std::string small = Pic(kPicSmall), full = Pic(kPicFull), restart = Pic(kPicRestart), real = Pic(kPicReal), real2 = Pic(kPicReal2);
+    const std::string K = frc::Sha256("status key one"), K2 = frc::Sha256("status key two"), nonce = H("000102030405060708090a0b");
+
+    // ---- the status' two keys
+    Status st;
+    st.nick = "Prueba A";
+    st.state = Playing;
+    st.game = "Juego de ejemplo";
+    st.gameId = "0100abcdef012345";
+    st.time = 1790000000;
+    st.total = 123456;
+    st.colour = 3;
+    st.games = {{"0100abcdef012345", "Juego de ejemplo", 100000}, {"", "Otro juego", 23456}};
+    st.wake = {"wake01"};
+    Status gs;
+    bool moved = true;
+    {
+        // A status of today: neither key is in it, and it reads as "no picture".
+        ben::Val d;
+        Check(ben::Decode(UnsealLike(K, "status", SealStatus(K, st, false, nonce).substr(1)), d) && !d.Get("x") && !d.Get("z") &&
+                  d.dict.size() == 10,
+              "status: without a picture the body has the keys it always had");
+        Check(OpenStatus(K, SealStatus(K, st, false, nonce), gs, moved) && gs.pic.empty() && gs.picSize == 0 && gs.game == st.game,
+              "status: one without a picture reads as having none");
+    }
+    const std::string hash = PictureHash(real);
+    Check(hash.size() == kPicHash && hash == frc::Sha256(real).substr(0, 16) && hash != PictureHash(real2), "picture: named by SHA-256 cut to 16 bytes");
+    st.pic = hash;
+    st.picSize = static_cast<uint32_t>(real.size());
+    const std::string withPic = SealStatus(K, st, false, nonce);
+    Check(OpenStatus(K, withPic, gs, moved) && !moved && gs.pic == hash && gs.picSize == real.size() && gs.nick == st.nick &&
+              gs.state == Playing && gs.game == st.game && gs.gameId == st.gameId && gs.total == st.total && gs.colour == 3 &&
+              gs.games.size() == 2 && gs.wake.size() == 1,
+          "status: the picture's hash and length come back with everything else");
+    {
+        ben::Val d;
+        const std::string body = UnsealLike(K, "status", withPic.substr(1));
+        Check(ben::Decode(body, d) && d.Str_("x") == hash && d.Int_("z") == static_cast<int64_t>(real.size()) && d.Int_("v") == 2 &&
+                  withPic[0] == 2,
+              "status: keys x and z, the format version unchanged");
+        Status old;
+        Check(OldDecodeBody(body, old) && old.nick == st.nick && old.state == Playing && old.game == st.game && old.gameId == st.gameId &&
+                  old.time == st.time && old.total == st.total && old.colour == 3 && old.games.size() == 2 &&
+                  old.games[0].name == "Juego de ejemplo" && old.games[1].seconds == 23456 && old.wake.size() == 1,
+              "status: a reader of before pictures still gets nickname, state, game and play time from it");
+    }
+    {
+        // The largest list of games: the picture's keys take the room of at most one game.
+        Status big = st;
+        big.nick = std::string(200, 'N');
+        big.wake.assign(12, "wakeup");
+        big.games.clear();
+        for (int i = 0; i < 80; i++)
+            big.games.push_back({"0100000000000" + std::to_string(100 + i), "Juego con un nombre bastante largo " + std::to_string(i),
+                                 1000000u - static_cast<unsigned>(i)});
+        const std::string sealed = SealStatus(K, big, false, nonce);
+        Status plain = big;
+        plain.pic.clear();
+        plain.picSize = 0;
+        Status gp;
+        ben::Val v(sealed);
+        Check(sealed.size() <= 800 && ben::Encode(v).size() <= dht::kMaxValue,
+              "status: with a picture and a full list of games still at most 800 bytes, 1000 allowed (" + std::to_string(sealed.size()) + ")");
+        Check(OpenStatus(K, sealed, gs, moved) && gs.pic == hash && gs.picSize == real.size() && gs.wake.size() == 12 &&
+                  OpenStatus(K, SealStatus(K, plain, false, nonce), gp, moved) && !gs.games.empty() && gs.games.size() + 1 >= gp.games.size() &&
+                  gs.games.size() <= gp.games.size(),
+              "status: the picture costs at most one game of the list");
+        Status old;
+        Check(OldDecodeBody(UnsealLike(K, "status", sealed.substr(1)), old) && old.games.size() == gs.games.size() && old.nick.size() == 60,
+              "status: and the full one is read by a reader of before as well");
+        printf("  a full status with a picture carries %zu games in %zu bytes (%zu without)\n", gs.games.size(), sealed.size(), gp.games.size());
+    }
+    {
+        // What the writer does not announce: a hash or a length that is not one.
+        Status bad = st;
+        ben::Val d;
+        bool none = true;
+        for (int i = 0; i < 5; i++) {
+            bad = st;
+            if (i == 0) bad.pic = hash.substr(0, 15);
+            if (i == 1) bad.pic = hash + "x";
+            if (i == 2) bad.picSize = 0;
+            if (i == 3) bad.picSize = static_cast<uint32_t>(kPicMaxBytes + 1);
+            if (i == 4) bad.pic.clear();
+            none = none && ben::Decode(UnsealLike(K, "status", SealStatus(K, bad, false, nonce).substr(1)), d) && !d.Get("x") && !d.Get("z");
+        }
+        Check(none, "status: a hash of another length or a length out of range is not written at all");
+    }
+    {
+        // What a reader makes of the two keys when they are not as they must be:
+        // the status is read, without a picture.
+        struct Case {
+            const char* what;
+            bool hasX, hasZ;
+            ben::Val x, z;
+        } cases[] = {
+            {"a hash of 15 bytes", true, true, ben::Val(hash.substr(0, 15)), ben::Val(int64_t{3000})},
+            {"a hash of 17 bytes", true, true, ben::Val(hash + "x"), ben::Val(int64_t{3000})},
+            {"an empty hash", true, true, ben::Val(std::string()), ben::Val(int64_t{3000})},
+            {"a hash that is a number", true, true, ben::Val(int64_t{16}), ben::Val(int64_t{3000})},
+            {"a hash that is a list", true, true, ben::Val::MakeList(), ben::Val(int64_t{3000})},
+            {"a length of 0", true, true, ben::Val(hash), ben::Val(int64_t{0})},
+            {"a length of 6001", true, true, ben::Val(hash), ben::Val(int64_t{6001})},
+            {"a negative length", true, true, ben::Val(hash), ben::Val(int64_t{-1})},
+            {"a length of 2^32 + 3000", true, true, ben::Val(hash), ben::Val(INT64_C(4294970296))},
+            {"the largest length there is", true, true, ben::Val(hash), ben::Val(INT64_MAX)},
+            {"a length that is text", true, true, ben::Val(hash), ben::Val("3000")},
+            {"a hash without a length", true, false, ben::Val(hash), ben::Val()},
+            {"a length without a hash", false, true, ben::Val(), ben::Val(int64_t{3000})},
+        };
+        for (const Case& c : cases) {
+            ben::Val d = ben::Val::MakeDict();
+            d.Set("v", 2).Set("n", "Prueba A").Set("s", 1).Set("t", int64_t{1790000000}).Set("p", 5).Set("c", 3).Set("g", "Juego");
+            if (c.hasX) d.Set("x", c.x);
+            if (c.hasZ) d.Set("z", c.z);
+            const std::string v = std::string(1, 2) + SealLike(K, "status", nonce, ben::Encode(d));
+            gs.pic = "left over";
+            gs.picSize = 7;
+            Check(OpenStatus(K, v, gs, moved) && gs.nick == "Prueba A" && gs.game == "Juego" && gs.pic.empty() && gs.picSize == 0,
+                  std::string("status: ") + c.what + " leaves the status without a picture, and still read");
+        }
+        ben::Val d = ben::Val::MakeDict();
+        d.Set("v", 2).Set("n", "Prueba A").Set("t", int64_t{1790000000}).Set("x", hash).Set("z", int64_t{6000});
+        Check(OpenStatus(K, std::string(1, 2) + SealLike(K, "status", nonce, ben::Encode(d)), gs, moved) && gs.pic == hash && gs.picSize == 6000,
+              "status: a length of 6000 is the longest taken");
+        d.Set("z", 1);
+        Check(OpenStatus(K, std::string(1, 2) + SealLike(K, "status", nonce, ben::Encode(d)), gs, moved) && gs.pic == hash && gs.picSize == 1,
+              "status: a length of 1 is the shortest");
+    }
+
+    // ---- the pieces
+    Check(PicSalt(0) == "p0" && PicSalt(7) == "p7" && PicChunks(1) == 1 && PicChunks(750) == 1 && PicChunks(751) == 2 &&
+              PicChunks(kPicSendBytes) == 6 && PicChunks(kPicMaxBytes) == kPicMaxChunks && PicChunks(real.size()) == 6 && PicChunks(real2.size()) == 2,
+          "piece: 750 bytes each under salts p0 to p7; 4500 bytes are six, 6000 are eight");
+    {
+        std::string back;
+        bool allOpen = true, allSmall = true, same = true, unreadable = true;
+        std::vector<std::string> sealed;
+        for (int i = 0; i < PicChunks(real.size()); i++) {
+            const std::string data = real.substr(static_cast<size_t>(i) * kPicChunk, kPicChunk);
+            sealed.push_back(SealPicChunk(K, hash, i, data));
+            std::string got;
+            allOpen = allOpen && OpenPicChunk(K, sealed.back(), hash, i, got) && got == data;
+            allSmall = allSmall && !sealed.back().empty() && sealed.back().size() <= 800 && ben::Encode(ben::Val(sealed.back())).size() <= dht::kMaxValue;
+            same = same && SealPicChunk(K, hash, i, data) == sealed.back();
+            unreadable = unreadable && sealed.back().find("JFIF") == std::string::npos && sealed.back().find(hash) == std::string::npos &&
+                         sealed.back().find(data.substr(0, 8)) == std::string::npos;
+            back += got;
+        }
+        Check(allOpen && back == real && PictureHash(back) == hash && PictureCheck(back), "piece: sealed, opened and put together again: the same picture");
+        Check(allSmall, "piece: each at most 800 bytes (" + std::to_string(sealed[0].size()) + "), 1000 allowed");
+        Check(same, "piece: the same piece seals to the same bytes (kept alive without a visible change)");
+        Check(unreadable, "piece: nothing readable in the stored bytes, not even which picture it is");
+        Check(sealed[0] != sealed[1] && sealed[0].substr(1, 12) != sealed[1].substr(1, 12) &&
+                  SealPicChunk(K, hash, 1, real.substr(0, kPicChunk)).substr(1, 12) != sealed[0].substr(1, 12),
+              "piece: another piece, or the same bytes as another piece, never under the same nonce");
+        std::string got = "x";
+        Check(!OpenPicChunk(K2, sealed[0], hash, 0, got) && got.empty(), "piece: does not open with another status key (after a new key, the old one opens nothing)");
+        Check(!OpenPicChunk(K, SealPicChunk(K2, hash, 0, real.substr(0, kPicChunk)), hash, 0, got), "piece: one sealed with another key is refused");
+        Check(!OpenPicChunk(K, sealed[0], hash, 1, got) && !OpenPicChunk(K, sealed[1], hash, 0, got) && !OpenPicChunk(K, sealed[5], hash, 7, got),
+              "piece: one piece does not pass for another (a node cannot move it to another salt)");
+        Check(!OpenPicChunk(K, sealed[0], PictureHash(real2), 0, got) && !OpenPicChunk(K, sealed[0], std::string(16, '\0'), 0, got) &&
+                  !OpenPicChunk(K, sealed[0], hash.substr(0, 15), 0, got) && !OpenPicChunk(K, sealed[0], hash + "x", 0, got),
+              "piece: one of another picture is refused");
+        Check(!OpenPicChunk(K, sealed[0], hash, -1, got) && !OpenPicChunk(K, sealed[0], hash, 8, got) && !OpenPicChunk(K, sealed[0], hash, 256, got),
+              "piece: no piece before the first or after the eighth");
+        bool anyOpened = false;
+        for (size_t at : {size_t{0}, size_t{1}, size_t{12}, size_t{13}, size_t{14}, size_t{30}, size_t{31}, size_t{400}, sealed[0].size() - 17,
+                          sealed[0].size() - 1}) {
+            std::string bad = sealed[0];
+            bad[at] ^= 0x01;
+            anyOpened = anyOpened || OpenPicChunk(K, bad, hash, 0, got);
+        }
+        Check(!anyOpened, "piece: any byte changed is refused");
+        anyOpened = false;
+        for (size_t n = 0; n < sealed[0].size(); n++) anyOpened = anyOpened || OpenPicChunk(K, sealed[0].substr(0, n), hash, 0, got);
+        Check(!anyOpened && !OpenPicChunk(K, std::string(), hash, 0, got) && !OpenPicChunk(K, sealed[0] + std::string(1, '\0'), hash, 0, got),
+              "piece: cut short at any length, or with a byte added, is refused");
+        // Made by someone who has the key (a friend), outside the format.
+        auto forge = [&](const std::string& plain) { return std::string(1, 2) + SealLike(K, "pic", nonce, plain); };
+        const std::string head = Bytes({1}) + hash + Bytes({0});
+        Check(OpenPicChunk(K, forge(head + std::string(750, 'd')), hash, 0, got) && got.size() == 750, "piece: 750 bytes of data are the most");
+        Check(forge(head + std::string(751, 'd')).size() == 798 && !OpenPicChunk(K, forge(head + std::string(751, 'd')), hash, 0, got) && got.empty(),
+              "piece: 751 bytes of data are refused");
+        Check(forge(head + std::string(753, 'd')).size() == 800 && !OpenPicChunk(K, forge(head + std::string(753, 'd')), hash, 0, got),
+              "piece: a value of 800 bytes with more data than a piece holds is refused");
+        Check(forge(head + std::string(754, 'd')).size() == 801 && !OpenPicChunk(K, forge(head + std::string(754, 'd')), hash, 0, got) &&
+                  !OpenPicChunk(K, forge(head + std::string(5000, 'd')), hash, 0, got),
+              "piece: a value of 801 bytes is refused");
+        Check(!OpenPicChunk(K, forge(Bytes({2}) + hash + Bytes({0}) + "data"), hash, 0, got) &&
+                  !OpenPicChunk(K, forge(Bytes({0}) + hash + Bytes({0}) + "data"), hash, 0, got),
+              "piece: another layout byte is refused");
+        Check(!OpenPicChunk(K, forge(Bytes({1}) + hash), hash, 0, got) && !OpenPicChunk(K, forge(Bytes({1})), hash, 0, got) &&
+                  !OpenPicChunk(K, forge(std::string()), hash, 0, got),
+              "piece: one too short to say which piece it is is refused");
+        Check(!OpenPicChunk(K, std::string(1, 1) + sealed[0].substr(1), hash, 0, got) && !OpenPicChunk(K, std::string(1, 3) + sealed[0].substr(1), hash, 0, got),
+              "piece: another format version is refused");
+        // The status and the pieces lie at the same place under the same key: neither passes for the other.
+        Check(!OpenStatus(K, sealed[0], gs, moved) && !OpenPicChunk(K, withPic, hash, 0, got) &&
+                  !OpenPicChunk(K, std::string(1, 2) + SealLike(K, "status", nonce, head + "data"), hash, 0, got),
+              "piece: a status is not a piece and a piece is not a status");
+        Check(SealPicChunk(K, hash.substr(0, 15), 0, "d").empty() && SealPicChunk(K, hash, 8, "d").empty() && SealPicChunk(K, hash, -1, "d").empty() &&
+                  SealPicChunk(K, hash, 0, std::string(751, 'd')).empty(),
+              "piece: none is made with a wrong hash, index or length");
+        // The mark that a place holds no picture any more.
+        const std::string blank = SealPicChunk(K, std::string(16, '\0'), 3, std::string());
+        Check(!blank.empty() && OpenPicChunk(K, blank, std::string(16, '\0'), 3, got) && got.empty() && !OpenPicChunk(K, blank, hash, 3, got),
+              "piece: the blank mark opens as no data of no picture, never as a piece of one");
+    }
+
+    // ---- which bytes pass as a picture
+    Check(PictureCheck(small) && PictureCheck(full) && PictureCheck(restart) && PictureCheck(real) && PictureCheck(real2),
+          "picture: baseline JPEGs pass (4:2:0, 4:4:4, with restart marks, 128 pixels)");
+    Refused(Pic(kPicProgressive), "a progressive JPEG (SOF2)");
+    Refused(Pic(kPicWide), "one that is not square (48x32)");
+    Refused(Pic(kPicGrey), "one of a single component");
+    Check(!PictureCheck(Pic(kPicMeta)), "picture: one with Exif data and a comment is refused");
+    const size_t sof = Seg(small, 0xC0), sos = Seg(small, 0xDA), data = ScanData(small), dqt = Seg(small, 0xDB), dht = Seg(small, 0xC4);
+    Check(sof != std::string::npos && sos != std::string::npos && dqt != std::string::npos && dht != std::string::npos && Seg(small, 0xE0) == 2 &&
+              Seg(restart, 0xDD) != std::string::npos && data < small.size() - 2,
+          "picture: the test finds the segments it changes");
+    // The frame. (FF C0, length, precision, height, width, components, then id, sampling, table of each.)
+    for (int m = 0xC1; m <= 0xCF; m++)
+        if (m != 0xC4) Refused(With(small, sof + 1, m), "a frame of kind " + frc::Hex(Bytes({m})));
+    Refused(With(With(With(With(small, sof + 5, 0xFF), sof + 6, 0xFF), sof + 7, 0xFF), sof + 8, 0xFF), "65535x65535");
+    Refused(With(With(With(With(small, sof + 5, 0), sof + 6, 0), sof + 7, 0), sof + 8, 0), "0x0");
+    Refused(With(With(small, sof + 6, 31), sof + 8, 31), "31x31");
+    Refused(With(With(With(With(small, sof + 5, 1), sof + 6, 1), sof + 7, 1), sof + 8, 1), "257x257");
+    Refused(With(small, sof + 6, 33), "32 wide and 33 high");
+    Refused(With(small, sof + 5, 1), "32 wide and 288 high");
+    Check(PictureCheck(With(With(With(With(small, sof + 5, 1), sof + 6, 0), sof + 7, 1), sof + 8, 0)), "picture: 256x256 is the largest that passes");
+    Refused(With(small, sof + 4, 12), "12 bits a sample");
+    Refused(With(small, sof + 4, 16), "16 bits a sample");
+    {
+        std::string four = small;
+        four[sof + 3] = 20;
+        four[sof + 9] = 4;
+        four.insert(sof + 19, Bytes({4, 0x11, 0}));
+        const size_t s4 = Seg(four, 0xDA);
+        four[s4 + 3] = 14;
+        four[s4 + 4] = 4;
+        four.insert(s4 + 11, Bytes({4, 0x00}));
+        Refused(four, "four components");
+        Refused(With(small, sof + 9, 4), "four components claimed in a frame of three");
+        Refused(With(small, sof + 9, 1), "one component claimed in a frame of three");
+    }
+    Refused(With(small, sof + 11, 0x21), "brightness at 2x1");
+    Refused(With(small, sof + 11, 0x12), "brightness at 1x2");
+    Refused(With(small, sof + 11, 0x44), "brightness at 4x4");
+    Refused(With(small, sof + 11, 0x00), "brightness at 0x0");
+    Refused(With(small, sof + 14, 0x22), "colour at 2x2");
+    Refused(With(small, sof + 17, 0x21), "colour at 2x1");
+    Refused(With(small, sof + 12, 4), "a component with quantization table 4");
+    Refused(With(small, sof + 12, 2), "a component with a quantization table that was not given");
+    Refused(With(small, sof + 13, static_cast<unsigned char>(small[sof + 10])), "two components of the same name");
+    Refused(Insert(small, sof, small.substr(sof, SegSize(small, sof))), "two frames");
+    Refused(Cut(small, sof, SegSize(small, sof)), "no frame");
+    Refused(With(small, sof + 3, 16), "a frame segment shorter than its components");
+    // The scan. (FF DA, length, components, then name and tables of each, first and last coefficient, bits.)
+    Refused(With(small, sos + 11, 1), "a scan that starts at coefficient 1");
+    Refused(With(small, sos + 12, 62), "a scan that ends at coefficient 62");
+    Refused(With(small, sos + 12, 0), "a scan of the first coefficient only");
+    Refused(With(small, sos + 13, 0x10), "a scan of some bits only");
+    Refused(With(small, sos + 13, 0x01), "a scan of all but the last bit");
+    Refused(With(small, sos + 4, 1), "a scan of one component");
+    Refused(With(small, sos + 5, 9), "a scan of a component the frame does not have");
+    Refused(With(small, sos + 6, 0x20), "a scan with Huffman table 2");
+    Refused(With(small, sos + 6, 0x02), "a scan with AC table 2");
+    Refused(Insert(small, small.size() - 2, small.substr(sos, SegSize(small, sos)) + "more"), "two scans");
+    Refused(Insert(small, sof, small.substr(sos, SegSize(small, sos))), "a scan before the frame");
+    Refused(Cut(small, data, small.size() - 2 - data), "a scan without image data");
+    // The tables.
+    Refused(With(small, dqt + 4, 0x10), "a quantization table of 16 bits");
+    Refused(With(small, dqt + 4, 0x04), "quantization table 4");
+    Refused(With(small, dqt + 3, 66), "a quantization segment cut inside its table");
+    Refused(Cut(small, Seg(small, 0xDB, 1), SegSize(small, Seg(small, 0xDB, 1))), "a quantization table missing");
+    Refused(Insert(small, dqt, Bytes({0xFF, 0xDB, 0, 2})), "an empty quantization segment");
+    Refused(With(small, dht + 4, 0x20), "a Huffman table of class 2");
+    Refused(With(small, dht + 4, 0x02), "Huffman table 2");
+    Refused(With(small, dht + 4 + 16, 100), "a Huffman table with more symbols than its segment holds");
+    Refused(With(small, dht + 4 + 16, 255), "a Huffman table with more than 256 symbols");
+    Refused(With(small, dht + 4 + 1, 3), "a Huffman table with three codes of one bit");
+    Refused(With(small, dht + 4 + 17, 12), "a DC table with a symbol above 11");
+    Refused(Cut(small, Seg(small, 0xC4, 3), SegSize(small, Seg(small, 0xC4, 3))), "a Huffman table missing");
+    Refused(Insert(small, dht, Bytes({0xFF, 0xC4, 0, 2})), "an empty Huffman segment");
+    Refused(Insert(small, dht, Bytes({0xFF, 0xC4, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})), "a Huffman table without codes");
+    {
+        // The last table's counts run past the end of everything.
+        const size_t last = Seg(small, 0xC4, 3);
+        std::string cut = small.substr(0, last + SegSize(small, last));
+        Refused(With(cut, last + 4 + 16, 120), "a Huffman table that would be read past the end of the bytes");
+        Refused(With(With(small, last + 2, 0xFF), last + 3, 0xFF), "a segment whose length points past the end");
+        Refused(With(With(small, last + 2, 0), last + 3, 1), "a segment of length 1");
+        Refused(With(With(small, last + 2, 0), last + 3, 0), "a segment of length 0");
+    }
+    // What has no place in it.
+    const std::string exif = Bytes({0xFF, 0xE1, 0, 8}) + std::string("Exif\0\0", 6), comment = Bytes({0xFF, 0xFE, 0, 7}) + "hello";
+    const size_t afterHeader = 2 + SegSize(small, 2);
+    Check(!PictureCheck(Insert(small, afterHeader, exif)), "picture: an APP1 segment (Exif) is refused");
+    Check(!PictureCheck(Insert(small, afterHeader, comment)), "picture: a comment is refused");
+    Check(!PictureCheck(Insert(small, sos, comment)), "picture: a comment before the scan is refused");
+    for (int m = 0xE1; m <= 0xEF; m++)
+        Check(!PictureCheck(Insert(small, afterHeader, Bytes({0xFF, m, 0, 4, 1, 2}))), "picture: an APP" + std::to_string(m - 0xE0) + " segment is refused");
+    Check(!PictureCheck(Insert(small, afterHeader, small.substr(2, afterHeader - 2))), "picture: a second JFIF header is refused");
+    Check(!PictureCheck(Insert(Cut(small, 2, afterHeader - 2), dqt - (afterHeader - 2) + SegSize(small, dqt), small.substr(2, afterHeader - 2))),
+          "picture: a JFIF header that is not the first segment is refused");
+    Check(!PictureCheck(With(small, 6, 'X')) && !PictureCheck(With(small, 19, 1)) &&
+              !PictureCheck(Insert(With(small, 5, 19), afterHeader, std::string(3, '\0'))),
+          "picture: a header that is not plain JFIF, or carries a thumbnail, is refused");
+    // (Without the header, decoders do not agree on what the three components
+    // are: some take those named R, G and B as red, green and blue.)
+    Refused(Cut(small, 2, afterHeader - 2), "one without the JFIF header");
+    {
+        std::string rgb = Cut(small, 2, afterHeader - 2);
+        const size_t f = Seg(rgb, 0xC0), s = Seg(rgb, 0xDA);
+        for (int c = 0; c < 3; c++) rgb[f + 10 + 3 * c] = rgb[s + 5 + 2 * c] = "RGB"[c];
+        Refused(rgb, "one without the JFIF header whose components are named R, G and B");
+        Check(PictureCheck(Insert(rgb, 2, small.substr(2, afterHeader - 2))), "picture: with the JFIF header the components' names do not matter");
+    }
+    Refused(Insert(small, sos, Bytes({0xFF, 0xDC, 0, 4, 0, 32})), "a line count (DNL)");
+    Refused(Insert(small, sos, Bytes({0xFF, 0xCC, 0, 4, 0, 0})), "arithmetic coding (DAC)");
+    Refused(Insert(small, sos, Bytes({0xFF, 0xDD, 0, 6, 0, 0, 0, 4})), "a restart interval of four bytes");
+    Refused(Insert(small, sos, Bytes({0xFF, 0x01})), "a marker without a length among the segments");
+    Refused(Insert(small, sos, Bytes({0xFF, 0xFF})), "fill bytes between segments");
+    Refused(Insert(small, sos, Bytes({0x00})), "a byte that is no marker between segments");
+    Refused(Insert(small, 2, Bytes({0xFF, 0xD8})), "two start marks");
+    // The image data.
+    for (int m : {0xC0, 0xC4, 0xD8, 0xDA, 0xDB, 0xE1, 0xFE, 0xFF, 0x01, 0xD0, 0xD7})
+        Refused(Insert(small, data + 5, Bytes({0xFF, m})), "a marker " + frc::Hex(Bytes({m})) + " in the image data");
+    Check(PictureCheck(Insert(small, data + 5, Bytes({0xFF, 0x00}))), "picture: a data byte FF (written FF 00) in the image data passes");
+    Refused(Insert(small, data + 5, Bytes({0xFF, 0xD9})), "an end mark in the middle");
+    {
+        const size_t rdata = ScanData(restart), first = restart.find(Bytes({0xFF, 0xD0}), rdata);
+        Check(first != std::string::npos && restart.find(Bytes({0xFF, 0xD1}), first) != std::string::npos, "picture: the fixture has restart marks");
+        Refused(With(restart, first + 1, 0xD1), "restart marks out of their order");
+        Refused(Insert(restart, first, Bytes({0xFF, 0xD0})), "a restart mark too many");
+        const size_t dri = Seg(restart, 0xDD);
+        Refused(With(With(restart, dri + 4, 0), dri + 5, 0), "restart marks after an interval of zero");
+        Refused(Cut(restart, dri, SegSize(restart, dri)), "restart marks without an interval");
+    }
+    // The ends.
+    Refused(small + std::string(1, '\0'), "a byte after the end mark");
+    Refused(small + "x", "text after the end mark");
+    Refused(small + small, "two pictures one after the other");
+    Refused(small + Bytes({0xFF, 0xD9}), "two end marks");
+    Refused(With(With(small, small.size() - 2, 0), small.size() - 1, 0), "one without the end mark");
+    Refused(Cut(small, 0, 1), "one without its first byte");
+    Refused(With(small, 1, 0xD9), "one that starts with an end mark");
+    for (const std::string& whole : {small, full, restart, real}) {
+        bool any = false;
+        std::string out;
+        for (size_t n = 0; n < whole.size(); n++) any = any || PictureCheck(whole.substr(0, n)) || PictureCanon(whole.substr(0, n), out);
+        Check(!any, "picture: cut short at any of its " + std::to_string(whole.size()) + " lengths is refused");
+    }
+    {
+        // The length: image data made longer until the whole is 6000 bytes, then 6001.
+        const std::string longest = Insert(small, small.size() - 2, std::string(kPicMaxBytes - small.size(), '\0'));
+        Check(longest.size() == 6000 && PictureCheck(longest), "picture: 6000 bytes pass");
+        Refused(Insert(longest, longest.size() - 2, std::string(1, '\0')), "6001 bytes");
+        Refused(Insert(longest, longest.size() - 2, std::string(70000, '\0')), "76000 bytes");
+        Refused(std::string(), "nothing");
+        Refused(Bytes({0xFF, 0xD8, 0xFF, 0xD9}), "a start and an end mark alone");
+        Refused(std::string(124, '\xFF'), "124 bytes FF");
+        Refused(std::string(6000, '\xFF'), "6000 bytes FF");
+        Refused(Bytes({0xFF, 0xD8}) + std::string(5998, '\xFF'), "a start mark and 5998 bytes FF");
+        Refused(std::string(3000, '\0'), "3000 bytes zero");
+    }
+    // Other kinds of file.
+    Refused(std::string("\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x80\0\0\0\x80\x08\x02\0\0\0", 25) + std::string(400, '\x55'), "a PNG file");
+    Refused(std::string("GIF89a\x80\0\x80\0\xF7\0\0", 13) + std::string(400, '\x55'), "a GIF file");
+    Refused(std::string("BM", 2) + std::string(400, '\0'), "a BMP file");
+    Refused(std::string("RIFF\x24\x01\0\0WEBPVP8 ", 16) + std::string(400, '\x55'), "a WebP file");
+    {
+        // Every byte of real pictures changed in turn, to several values: no
+        // read outside the bytes (the test runs under a memory checker too),
+        // and the two functions agree with each other.
+        bool agree = true, sound = true;
+        size_t tried = 0, stillPass = 0;
+        for (const std::string& whole : {small, full, restart}) {
+            for (size_t at = 0; at < whole.size(); at++)
+                for (int v : {0x00, 0xFF, 0xD9, 0xDA, 0xC4, static_cast<unsigned char>(whole[at]) ^ 0x01, static_cast<unsigned char>(whole[at]) ^ 0x80,
+                              static_cast<unsigned char>(whole[at]) + 1}) {
+                    const std::string m = With(whole, at, v);
+                    std::string out;
+                    const bool ok = PictureCheck(m), made = PictureCanon(m, out);
+                    tried++;
+                    stillPass += ok ? 1 : 0;
+                    // What passes is left as it is; what is made passes.
+                    agree = agree && (!ok || (made && out == m));
+                    sound = sound && (made ? PictureCheck(out) && out.size() <= m.size() : out.empty());
+                }
+        }
+        Check(agree && sound, "picture: with any one byte changed, what the writer makes always passes the reader's check");
+        printf("  %zu pictures with one byte changed: %zu still pass the marker check (changes inside tables and image data)\n", tried, stillPass);
+    }
+
+    // ---- what the writer makes of an encoder's output
+    {
+        std::string out;
+        Check(PictureCanon(Pic(kPicMeta), out) && out == small && PictureCheck(out),
+              "canon: Exif data and a comment are taken out, and what is left is the plain picture, byte for byte");
+        Check(PictureCanon(small, out) && out == small && PictureCanon(real, out) && out == real && PictureCanon(restart, out) && out == restart,
+              "canon: a picture that passes is left as it is");
+        std::string busy = small;
+        busy = Insert(busy, Seg(busy, 0xDA), comment);
+        busy = Insert(busy, Seg(busy, 0xC0), Bytes({0xFF, 0xEE, 0, 14}) + std::string("Adobe\0d\0\0\0\0\1", 12));
+        busy = Insert(busy, afterHeader, Bytes({0xFF, 0xE2, 0, 16}) + std::string("ICC_PROFILE\0\1\1", 14));
+        busy = Insert(busy, afterHeader, Bytes({0xFF, 0xE0, 0, 8}) + std::string("JFXX\0\x10", 6));
+        busy = Insert(busy, 2, exif);
+        Check(!PictureCheck(busy) && PictureCanon(busy, out) && out == small,
+              "canon: application segments and comments anywhere before the scan are taken out, the JFIF header goes first");
+        out = "left over";
+        Check(!PictureCanon(Cut(small, 2, afterHeader - 2), out) && out.empty(), "canon: a picture without a JFIF header is not made into one with it");
+        Check(!PictureCanon(Insert(With(small, 5, 19), afterHeader, std::string(3, '\0')), out) && out.empty(),
+              "canon: a JFIF header with a thumbnail is taken out whole, and what is left has none");
+        // Adobe's segment: taken out when it says "brightness and colour"
+        // (above), but a picture it marks as red, green and blue is not made
+        // (without the mark every friend would see it in wrong colours).
+        for (int transform : {0, 2}) {
+            const std::string adobe = Bytes({0xFF, 0xEE, 0, 14}) + std::string("Adobe\0d\0\0\0\0", 11) + std::string(1, static_cast<char>(transform));
+            out = "left over";
+            Check(!PictureCheck(Insert(small, afterHeader, adobe)) && !PictureCanon(Insert(small, afterHeader, adobe), out) && out.empty() &&
+                      !PictureCanon(Insert(small, Seg(small, 0xDA), adobe), out),
+                  "canon: a picture Adobe's segment marks as not brightness and colour (transform " + std::to_string(transform) + ") is not made");
+        }
+        Check(!PictureCanon(Insert(small, afterHeader, Bytes({0xFF, 0xEE, 0, 7}) + "Adobe"), out) && out.empty(),
+              "canon: nor one whose Adobe segment is cut short of saying which");
+        Check(PictureCanon(Insert(small, afterHeader, Bytes({0xFF, 0xEE, 0, 7}) + "Ducky"), out) && out == small,
+              "canon: another program's segment under the same marker is taken out like any other");
+        const std::string heavy = Insert(small, afterHeader, Bytes({0xFF, 0xE1, 0xFF, 0xFF}) + std::string(65533, 'e'));
+        Check(heavy.size() > 65536 && !PictureCanon(heavy, out) && out.empty(), "canon: more than 64 KB is not looked at");
+        const std::string fits = Insert(small, afterHeader, Bytes({0xFF, 0xE1, 0xF0, 0x00}) + std::string(0xF000 - 2, 'e'));
+        Check(PictureCanon(fits, out) && out == small, "canon: 60 KB of metadata around a small picture are taken out");
+        out = "left over";
+        Check(!PictureCanon(Insert(small, small.size() - 2, std::string(kPicMaxBytes, '\0')), out) && out.empty(),
+              "canon: a picture that is too long is not made shorter");
+    }
+}
+
 // ---- the protocol, several users of one module over a network in this process
 
 bool WaitFor(const std::function<bool()>& cond, double seconds) {
@@ -461,6 +1009,175 @@ void PutAs(const friends::Keys& k, const std::string& salt, const std::string& v
     friends::MemPut(k.pub, salt, value, seq, frc::Ed25519Sign(k.seed, k.pub, dht::SignBuffer(salt, seq, value)));
 }
 
+// What the module's thread logs (one line per network operation), kept for
+// the tests that look at the order things were written in.
+std::mutex logM;
+std::vector<std::string> logLines;
+std::vector<double> logTimes; // when each line was logged (seconds, a steady clock)
+void KeepLog() {
+    friends::SetLog([](const std::string& l) {
+        if (getenv("FRIENDS_TEST_LOG")) printf("    | %s\n", l.c_str());
+        std::lock_guard<std::mutex> lk(logM);
+        logLines.push_back(l);
+        logTimes.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    });
+}
+std::string LogLine(long i) {
+    std::lock_guard<std::mutex> lk(logM);
+    return i >= 0 && static_cast<size_t>(i) < logLines.size() ? logLines[static_cast<size_t>(i)] : std::string();
+}
+double LogTime(long i) {
+    std::lock_guard<std::mutex> lk(logM);
+    return i >= 0 && static_cast<size_t>(i) < logTimes.size() ? logTimes[static_cast<size_t>(i)] : 0;
+}
+size_t LogSize() {
+    std::lock_guard<std::mutex> lk(logM);
+    return logLines.size();
+}
+// The index of the `nth` line from `from` on that holds both texts (-1: none).
+long LogFind(const std::string& a, const std::string& b, size_t from = 0, int nth = 1) {
+    std::lock_guard<std::mutex> lk(logM);
+    for (size_t i = from; i < logLines.size(); i++)
+        if (logLines[i].find(a) != std::string::npos && logLines[i].find(b) != std::string::npos && --nth == 0) return static_cast<long>(i);
+    return -1;
+}
+int LogCount(const std::string& a, const std::string& b, size_t from = 0) {
+    int n = 0;
+    while (LogFind(a, b, from, n + 1) >= 0) n++;
+    return n;
+}
+// A written piece of a picture; a status written with a picture named in it.
+const char* const kPieceLine = "put picture piece=";
+const char* const kStatusLine = "put status state=";
+const char* const kNamedMark = " pic=";
+
+// How many of a place's eight picture places hold anything at all.
+int PiecesAt(const std::string& place) {
+    int n = 0;
+    std::string v;
+    int64_t seq = 0;
+    for (int i = 0; i < friends::kPicMaxChunks; i++) n += friends::MemGet(place, friends::PicSalt(i), v, seq) ? 1 : 0;
+    return n;
+}
+// The status stored at a place, when it opens with the key and is not "moved".
+bool StatusAt(const std::string& key, const std::string& place, friends::Status& st) {
+    std::string v;
+    int64_t seq = 0;
+    bool moved = false;
+    st = friends::Status();
+    return friends::MemGet(place, friends::kStatusSalt, v, seq) && friends::OpenStatus(key, v, st, moved) && !moved;
+}
+// The picture a status names, read as a friend would: every piece there,
+// opening with the key as that piece of that picture, as long as it must be,
+// and the whole with that hash. `seqs`: the number each piece is stored under.
+bool FetchPicture(const std::string& key, const std::string& place, const std::string& hash, size_t size, std::string& out,
+                  std::vector<int64_t>* seqs = nullptr) {
+    out.clear();
+    if (seqs) seqs->clear();
+    if (size < 1 || size > friends::kPicMaxBytes) return false;
+    for (int i = 0; i < friends::PicChunks(size); i++) {
+        std::string v, data;
+        int64_t seq = 0;
+        if (!friends::MemGet(place, friends::PicSalt(i), v, seq) || v.size() > 800 || !friends::OpenPicChunk(key, v, hash, i, data)) return false;
+        if (data.size() != (std::min)(friends::kPicChunk, size - friends::kPicChunk * static_cast<size_t>(i))) return false;
+        out += data;
+        if (seqs) seqs->push_back(seq);
+    }
+    return out.size() == size && friends::PictureHash(out) == hash;
+}
+// True when the places `from` to `to - 1` each hold an empty piece (the mark of a picture taken back).
+bool BlanksAt(const std::string& key, const std::string& place, int from, int to) {
+    for (int i = from; i < to; i++) {
+        std::string v, data;
+        int64_t seq = 0;
+        if (!friends::MemGet(place, friends::PicSalt(i), v, seq) || !friends::OpenPicChunk(key, v, std::string(friends::kPicHash, '\0'), i, data) ||
+            !data.empty())
+            return false;
+    }
+    return true;
+}
+// The folder friends' pictures are kept in (the tests run in the data folder), and its files.
+std::string PicPath(const std::string& hash) {
+    return "friendpics/" + frc::Hex(hash) + ".jpg";
+}
+bool FileBytes(const std::string& path, std::string& out) {
+    out.clear();
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char buf[4096];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) out.append(buf, n);
+    fclose(f);
+    return true;
+}
+// (Asked without opening the file: on Windows a file that is open cannot be
+// deleted, and the module's thread may be deleting this one right now.)
+bool Exists(const std::string& path) {
+#ifdef _WIN32
+    return _access(path.c_str(), 0) == 0;
+#else
+    return access(path.c_str(), F_OK) == 0;
+#endif
+}
+bool FileIs(const std::string& path, const std::string& bytes) {
+    std::string got;
+    return FileBytes(path, got) && got == bytes;
+}
+void WriteFile(const std::string& path, const std::string& bytes) {
+    if (FILE* f = fopen(path.c_str(), "wb")) {
+        fwrite(bytes.data(), 1, bytes.size(), f);
+        fclose(f);
+    }
+}
+void MakePicDir() {
+#ifdef _WIN32
+    _mkdir("friendpics");
+#else
+    mkdir("friendpics", 0700);
+#endif
+}
+// Removes the folder with whatever the tests may have left in it.
+void CleanPics(std::initializer_list<std::string> more = {}) {
+    std::vector<std::string> names(more);
+    for (const std::string& pic : {Pic(kPicReal), Pic(kPicReal2), Pic(kPicSmall), Pic(kPicProgressive)}) {
+        names.push_back(PicPath(friends::PictureHash(pic)));
+        names.push_back(names.back() + ".tmp");
+    }
+    for (const std::string& n : names) remove(n.c_str());
+#ifdef _WIN32
+    _rmdir("friendpics");
+#else
+    rmdir("friendpics");
+#endif
+}
+bool ReadDat(ben::Val& users);
+// A value put at a place by whoever holds its key: above what is there.
+bool Plant(const std::string& seed, const std::string& salt, const std::string& value) {
+    const std::string pub = frc::Ed25519Public(seed);
+    std::string v;
+    int64_t seq = 0;
+    friends::MemGet(pub, salt, v, seq);
+    seq++;
+    return friends::MemPut(pub, salt, value, seq, frc::Ed25519Sign(seed, pub, dht::SignBuffer(salt, seq, value)));
+}
+const char* const kFetchLine = "get picture from=";
+
+friends::Tuning FastTuning() {
+    friends::Tuning t;
+    t.pollSeconds = t.watchSeconds = 0.3;
+    t.republishSeconds = 2;
+    t.inboxSeconds = 0.4;
+    t.answerSeconds = 0.2;
+    t.noteSeconds = 1;
+    t.noteWriteSeconds = 5;
+    t.cardSeconds = 1;
+    t.resendSeconds = 1;
+    t.pictureSeconds = 1;
+    t.pictureRetrySeconds = 0.2;
+    t.pictureChangeSeconds = 0;
+    t.queriesPerSecond = 1000;
+    return t;
+}
+
 void Protocol() {
     using namespace friends;
     // A version 1 friends.dat (round 1's trial): its identity and sharing choice stay, its friends go.
@@ -484,21 +1201,14 @@ void Protocol() {
         }
     }
     UseMemoryNetwork();
-    Tuning t;
-    t.pollSeconds = t.watchSeconds = 0.3;
-    t.republishSeconds = 2;
-    t.inboxSeconds = 0.4;
-    t.answerSeconds = 0.2;
-    t.noteSeconds = 1;
-    t.noteWriteSeconds = 5;
-    t.cardSeconds = 1;
-    t.resendSeconds = 1;
-    t.queriesPerSecond = 1000;
+    const Tuning t = FastTuning();
     SetTuning(t);
-    if (getenv("FRIENDS_TEST_LOG")) SetLog([](const std::string& l) { printf("    | %s\n", l.c_str()); });
+    KeepLog();
     Init(".", false);
     Check(Sharing("v1owner") && List("v1owner").empty() && Colour("v1owner", -9) == 4, "version 1 file: sharing and colour kept, its friends dropped");
     Check(OwnCode("v1owner") == CodeOf(frc::Ed25519Public(v1seed)), "version 1 file: the identity is kept and the code is made from it");
+    Check(Terms("v1owner") == 1 && !PictureOn("v1owner") && !PictureWanted("v1owner"),
+          "version 1 file: the terms of then (no picture named), the picture switch off");
 
     auto user = [](const std::string& id, const std::string& nick, int colour) {
         std::string code = OwnCode(id);
@@ -534,6 +1244,7 @@ void Protocol() {
 
     // ---- request, accept, both see each other
     const std::string a = user("A", "Prueba A", 1), b = user("B", "Prueba B", 2);
+    const Keys kA0 = DeriveKeys(a);
     Look how;
     Card cb = look(b, &how);
     Check(how == Look::Found && cb.nick == "Prueba B" && cb.colour == 2 && cb.code == b, "flow: the code's card is found (nickname and colour)");
@@ -559,8 +1270,482 @@ void Protocol() {
     printf("  a change seen after %.2f s (read every %.1f s)\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
            t.pollSeconds);
 
+    // ---- pictures: what a caller leaves in the status' picture fields never goes out
+    // (Once for a user of the terms of before, as everyone is today; once for
+    // one who has agreed to the picture and has the switch on: the hash that
+    // goes out is the module's own, of a picture it was given, never this one.)
+    {
+        Check(Terms("A") == 1 && !PictureOn("A") && !PictureWanted("A") && Terms("nobody") == 1 && !PictureOn("nobody") && !PictureWanted("nobody"),
+              "picture: a user starts with the terms of before and the switch off");
+        for (int round = 0; round < 2; round++) {
+            const std::string game = round == 0 ? "Ronda 1b" : "Ronda 1c", who = round == 0 ? "terms 1" : "terms 2, switch on";
+            if (round == 1) {
+                SetPictureOn("A", true);
+                Check(PictureOn("A") && !PictureWanted("A"), "picture: the switch alone is not enough under the terms of before");
+                SetTerms("A", kTermsVersion);
+                Check(Terms("A") == 2 && PictureWanted("A"), "picture: wanted with the new terms, the switch on and sharing on");
+            }
+            Status st;
+            st.nick = "Prueba A";
+            st.state = Playing;
+            st.game = game;
+            st.total = 3600;
+            st.pic = PictureHash(Pic(kPicReal));
+            st.picSize = static_cast<uint32_t>(sizeof kPicReal);
+            SetSelf("A", st);
+            Check(WaitFor([&] { return GameOf("B", a) == game; }, 10), "picture: a status set with a picture's hash in it is published (" + who + ")");
+            Friend fa;
+            std::string key, place, v;
+            int64_t seq = 0;
+            Status got;
+            bool moved = false;
+            ben::Val d;
+            Check(FindFriend("B", a, fa) && fa.st.pic.empty() && fa.st.picSize == 0 && TestPeek("B", a, key, place) &&
+                      MemGet(place, kStatusSalt, v, seq) && OpenStatus(key, v, got, moved) && got.game == game && got.pic.empty() &&
+                      got.picSize == 0 && ben::Decode(UnsealLike(key, "status", v.substr(1)), d) && !d.Get("x") && !d.Get("z"),
+                  "picture: ...without the hash and the length: those are not the caller's to send (" + who + ")");
+            bool any = false;
+            for (int i = 0; i < kPicMaxChunks; i++) any = any || MemGet(place, PicSalt(i), v, seq);
+            Check(!any, "picture: no piece of a picture is stored anywhere at the status' place (" + who + ")");
+        }
+        SetSharing("nobody", false);
+        SetTerms("nobody", kTermsVersion);
+        SetPictureOn("nobody", true);
+        Check(Terms("nobody") == 2 && PictureOn("nobody") && !PictureWanted("nobody"), "picture: not wanted for a user who does not share, whatever else");
+        SetPictureOn("A", false);
+        Check(Terms("A") == 2 && !PictureWanted("A"), "picture: not wanted with the switch off");
+        SetPictureOn("A", true);
+        SetTerms("A", 1);
+        Check(PictureOn("A") && Terms("A") == 1 && !PictureWanted("A"), "picture: not wanted under the terms of before");
+        SetTerms("A", -7);
+        SetPictureOn("A", false);
+        Check(Terms("A") == 1 && !PictureOn("A"), "picture: the terms are never below 1");
+        play("A", "Prueba A", "Ronda 1");
+        Check(WaitFor([&] { return GameOf("B", a) == "Ronda 1"; }, 10), "picture: (back to the status of before)");
+    }
+
+    // ---- pictures: the sender
+    const std::string real = Pic(kPicReal), real2 = Pic(kPicReal2);
+    const std::string hReal = PictureHash(real), hReal2 = PictureHash(real2);
+    {
+        std::string aKey, aPlace;
+        TestOwnPlace("A", aKey, aPlace);
+        Status st;
+        Friend fa;
+        std::string got;
+        auto pause = [] { std::this_thread::sleep_for(std::chrono::milliseconds(700)); };
+        // B's copy of A's status, once it shows `game`.
+        auto seenBy = [&](const std::string& game) { return WaitFor([&] { return GameOf("B", a) == game; }, 10) && FindFriend("B", a, fa); };
+        // Nothing of a picture anywhere: not in the status, not at the places, never written.
+        auto nothing = [&](const std::string& game, const std::string& who) {
+            play("A", "Prueba A", game);
+            const bool seen = seenBy(game);
+            pause();
+            Check(seen && fa.st.pic.empty() && fa.st.picSize == 0 && StatusAt(aKey, aPlace, st) && st.game == game && st.pic.empty() && st.picSize == 0,
+                  "sender: the status names no picture (" + who + ")");
+            Check(PiecesAt(aPlace) == 0, "sender: no piece of the picture is stored at the status' place (" + who + ")");
+            Check(LogCount(kPieceLine, "") == 0 && LogCount(kStatusLine, kNamedMark) == 0 && LogCount("picture", "") == 0,
+                  "sender: no write of a piece, and no status naming a picture, was ever made (" + who + ")");
+        };
+
+        // What is refused as a picture (tried on a user who shares nothing).
+        const std::string small = Pic(kPicSmall);
+        const std::string longest = Insert(small, small.size() - 2, std::string(kPicSendBytes - small.size(), '\0'));
+        Check(longest.size() == 4500 && SetPicture("nobody", longest) && SetPicture("nobody", small), "sender: a picture of 4500 bytes is taken");
+        Check(!SetPicture("nobody", Insert(longest, longest.size() - 2, std::string(1, '\0'))) && PictureCheck(Insert(longest, longest.size() - 2, std::string(1, '\0'))),
+              "sender: one of 4501 bytes is refused, though a reader would take it");
+        Check(!SetPicture("nobody", "not a picture") && !SetPicture("nobody", Pic(kPicProgressive)) && !SetPicture("nobody", Pic(kPicMeta)) &&
+                  !SetPicture("nobody", Pic(kPicWide)) && !SetPicture("nobody", real.substr(0, real.size() - 1)),
+              "sender: bytes that are no picture of the accepted kind are refused");
+
+        // Terms of before with the switch on; new terms with the switch off.
+        Check(Terms("A") == 1 && !PictureOn("A") && Sharing("A"), "sender: (A shares under the terms of before)");
+        SetPictureOn("A", true);
+        Check(SetPicture("A", real) && !PictureWanted("A"), "sender: a picture handed over under the terms of before is taken, and held");
+        nothing("Ronda 2a", "terms 1, switch on");
+        SetPictureOn("A", false);
+        SetTerms("A", kTermsVersion);
+        Check(SetPicture("A", real2) && SetPicture("A", real) && !PictureWanted("A"), "sender: and so with the new terms and the switch off");
+        nothing("Ronda 2b", "terms 2, switch off");
+        // A user who does not share, and one who shares but has no friend.
+        std::string nKey, nPlace, sKey, sPlace;
+        TestOwnPlace("nobody", nKey, nPlace);
+        Check(Terms("nobody") == 2 && PictureOn("nobody") && !Sharing("nobody"), "sender: (a user with the new terms and the switch on who does not share)");
+        user("solo", "Solo", 1);
+        SetTerms("solo", kTermsVersion);
+        SetPictureOn("solo", true);
+        TestOwnPlace("solo", sKey, sPlace);
+        Check(PictureWanted("solo") && SetPicture("solo", real2), "sender: (a user who may show a picture and has no friend)");
+        nothing("Ronda 2c", "others: not sharing, no friend");
+        Check(PiecesAt(nPlace) == 0 && !StatusAt(nKey, nPlace, st) && PiecesAt(sPlace) == 0 && !StatusAt(sKey, sPlace, st),
+              "sender: nothing at the place of the user who does not share, nor of the one without friends");
+
+        // The switch on: the pieces first, then the status names the picture.
+        // (Looked at as often as the test can: whenever the status names a
+        // picture, all of it must be there to fetch.)
+        bool early = false;
+        auto arrives = [&](const std::string& hash, const std::string& bytes, std::vector<int64_t>* seqs) {
+            return WaitFor([&] {
+                if (!StatusAt(aKey, aPlace, st) || st.pic.empty()) return false;
+                if (st.pic != hash || st.picSize != bytes.size() || !FetchPicture(aKey, aPlace, st.pic, st.picSize, got, seqs) || got != bytes) early = true;
+                return true;
+            }, 10);
+        };
+        std::vector<int64_t> seqs, seqs2;
+        size_t mark = LogSize();
+        SetPictureOn("A", true);
+        Check(PictureWanted("A") && arrives(hReal, real, &seqs) && !early, "sender: with the new terms and the switch on, the status names the picture, all of it there");
+        const long sixth = LogFind(kPieceLine, "", mark, 6), firstNamed = LogFind(kStatusLine, kNamedMark + frc::Hex(hReal.substr(0, 4)), mark);
+        Check(sixth >= 0 && firstNamed > sixth && LogFind(kPieceLine, "piece=5/6", mark) >= 0,
+              "sender: all six pieces were written before the first status that names the picture");
+        Check(seqs.size() == 6 && std::count(seqs.begin(), seqs.end(), seqs[0]) == 6 && PiecesAt(aPlace) == 6,
+              "sender: six pieces under one number, and nothing at the other two places");
+        Check(WaitFor([&] { return FindFriend("B", a, fa) && fa.st.pic == hReal && fa.st.picSize == real.size(); }, 10),
+              "sender: the friend's copy of the status names the picture");
+        Check(!FetchPicture(kA0.seal, aPlace, hReal, real.size(), got) && !FetchPicture(aPlace, aPlace, hReal, real.size(), got),
+              "sender: the pieces do not open with what a stranger with the code has");
+
+        // Kept alive: written again as the same bytes under the same number.
+        std::vector<std::string> before;
+        for (int i = 0; i < 6; i++) {
+            std::string v;
+            int64_t seq = 0;
+            MemGet(aPlace, PicSalt(i), v, seq);
+            before.push_back(v);
+        }
+        mark = LogSize();
+        Check(WaitFor([&] { return LogCount(kPieceLine, " refresh", mark) >= 12; }, 10), "sender: every piece is written again after a while");
+        bool same = FetchPicture(aKey, aPlace, hReal, real.size(), got, &seqs2) && seqs2 == seqs;
+        for (int i = 0; i < 6; i++) {
+            std::string v;
+            int64_t seq = 0;
+            same = same && MemGet(aPlace, PicSalt(i), v, seq) && v == before[static_cast<size_t>(i)];
+        }
+        Check(same && SetPicture("A", real), "sender: ...as the same bytes under the same number (and handing the same picture over again changes nothing)");
+
+        // Another picture: the status names the old one until the new one is whole.
+        bool gap = false;
+        early = false;
+        mark = LogSize();
+        Check(SetPicture("A", real2) && WaitFor([&] {
+                  if (!StatusAt(aKey, aPlace, st)) return false;
+                  if (st.pic != hReal && st.pic != hReal2) gap = true;
+                  if (st.pic != hReal2) return false;
+                  if (st.picSize != real2.size() || !FetchPicture(aKey, aPlace, hReal2, real2.size(), got, &seqs2) || got != real2) early = true;
+                  return true;
+              }, 10) && !gap && !early,
+              "sender: another picture is named once it is whole, and the one before until then");
+        {
+            const long last = LogFind(kPieceLine, "piece=1/2", mark), firstNew = LogFind(kStatusLine, kNamedMark + frc::Hex(hReal2.substr(0, 4)), mark);
+            Check(last >= 0 && firstNew > last && LogFind(kPieceLine, "piece=0/2", mark) >= 0 && LogFind(kPieceLine, "piece=0/2", mark) < firstNew,
+                  "sender: both its pieces were written before the first status that names it");
+        }
+        Check(seqs2.size() == 2 && seqs2[0] == seqs2[1] && seqs2[0] > seqs[0], "sender: its pieces go under a higher number");
+        Check(WaitFor([&] { return BlanksAt(aKey, aPlace, 2, 6); }, 10) && PiecesAt(aPlace) == 6 && !FetchPicture(aKey, aPlace, hReal, real.size(), got),
+              "sender: the places the longer picture used beyond the new one's are written over with empty pieces");
+        Check(WaitFor([&] { return FindFriend("B", a, fa) && fa.st.pic == hReal2 && fa.st.picSize == real2.size(); }, 10), "sender: the friend's copy names the new picture");
+
+        // Taken back, four ways; and shown again.
+        auto gone = [&](const std::string& how) {
+            Check(!PictureWanted("A") || how == "no picture",
+                  "sender: (" + how + ": the picture is not wanted)");
+            Check(WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.pic.empty() && st.picSize == 0 && BlanksAt(aKey, aPlace, 0, 6); }, 10),
+                  "sender: " + how + ": the status stops naming the picture and every place holds an empty piece");
+            Check(WaitFor([&] { return FindFriend("B", a, fa) && fa.st.pic.empty() && fa.st.picSize == 0; }, 10) && fa.st.nick == "Prueba A",
+                  "sender: " + how + ": the friend's copy names none");
+            Check(!FetchPicture(aKey, aPlace, hReal2, real2.size(), got) && !FetchPicture(aKey, aPlace, hReal, real.size(), got),
+                  "sender: " + how + ": no piece of either picture is left");
+        };
+        auto back = [&](const std::string& how) {
+            early = false;
+            const std::vector<int64_t> was = seqs2;
+            Check(PictureWanted("A") && arrives(hReal2, real2, &seqs2) && !early && seqs2.size() == 2 && seqs2[0] > was[0] && BlanksAt(aKey, aPlace, 2, 6),
+                  "sender: " + how + ": the picture is written again, above the empty pieces, and named once it is whole");
+            Check(WaitFor([&] { return FindFriend("B", a, fa) && fa.st.pic == hReal2; }, 10), "sender: " + how + ": the friend's copy names it again");
+        };
+        SetPictureOn("A", false);
+        gone("switch off");
+        SetPictureOn("A", true);
+        back("switch on");
+        SetTerms("A", 1);
+        gone("terms of before");
+        SetTerms("A", kTermsVersion);
+        back("new terms");
+        Check(SetPicture("A", ""), "sender: no picture is handed over (a disc was chosen)");
+        gone("no picture");
+        SetPictureOn("A", false);
+        SetPictureOn("A", true);
+        pause();
+        Check(PictureWanted("A") && StatusAt(aKey, aPlace, st) && st.pic.empty() && BlanksAt(aKey, aPlace, 0, 6),
+              "sender: with no picture handed over, the switch brings nothing back");
+        Check(SetPicture("A", real2), "sender: (the picture is handed over again)");
+        back("a picture again");
+
+        // Taken back, looked at closely: what is written first, what happens
+        // to a write that is on its way, and to a place that cannot be written.
+        {
+            Tuning quick = t;
+            quick.answerSeconds = 0.05;  // (an empty piece is written again after half a second, and again three seconds later)
+            quick.pictureSeconds = 1000; // (no piece is written again by itself)
+            SetTuning(quick);
+            // A piece of the six-piece picture at a place, as a friend reads it; the status naming it, all of it there.
+            auto realAt = [&](int i) {
+                std::string v, data;
+                int64_t seq = 0;
+                return MemGet(aPlace, PicSalt(i), v, seq) && OpenPicChunk(aKey, v, hReal, i, data) && !data.empty();
+            };
+            auto named6 = [&] { return WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.pic == hReal && FetchPicture(aKey, aPlace, hReal, real.size(), got); }, 10); };
+            // How many statuses naming a picture, logged from `from` on, were stored on a node.
+            auto namedStored = [&](size_t from) {
+                int n = 0;
+                for (int k = 1;; k++) {
+                    const long at = LogFind(kStatusLine, kNamedMark, from, k);
+                    if (at < 0) return n;
+                    n += LogLine(at).find(" stored=0/") == std::string::npos ? 1 : 0;
+                }
+            };
+            Check(SetPicture("A", real) && named6() && WaitFor([&] { return FindFriend("B", a, fa) && fa.st.pic == hReal; }, 10),
+                  "taken back: (the six-piece picture is out and named)");
+
+            // The status that stops naming the picture is written before any
+            // empty piece, also when the status changes again at that moment.
+            mark = LogSize();
+            SetPictureOn("A", false);
+            play("A", "Prueba A", "Ronda 2d");
+            Check(WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.game == "Ronda 2d" && st.pic.empty() && BlanksAt(aKey, aPlace, 0, 6); }, 10),
+                  "taken back: (the status names none and every place holds an empty piece)");
+            {
+                long bare = -1;
+                for (int k = 1; bare < 0; k++) {
+                    const long at = LogFind(kStatusLine, "", mark, k);
+                    if (at < 0) break;
+                    if (LogLine(at).find(kNamedMark) == std::string::npos) bare = at;
+                }
+                const long blank = LogFind("put picture blank", "", mark);
+                Check(bare >= 0 && blank > bare, "taken back: the status that no longer names the picture is written before the first empty piece");
+                Check(namedStored(mark) == 0 && LogCount(kPieceLine, "", mark) == 0, "taken back: no status naming it, and no piece, is stored after that moment");
+            }
+            // Each empty piece three times, the later ones as the same bytes under the same number.
+            {
+                std::string v0, v1;
+                int64_t seq0 = 0, seq1 = 0;
+                MemGet(aPlace, PicSalt(5), v0, seq0);
+                Check(WaitFor([&] { return LogCount("put picture blank", "", mark) >= 18; }, 10) && LogCount("put picture blank piece=5", " refresh", mark) == 2 &&
+                          MemGet(aPlace, PicSalt(5), v1, seq1) && v1 == v0 && seq1 == seq0,
+                      "taken back: each empty piece is written three times in all, the same bytes under the same number");
+                std::this_thread::sleep_for(std::chrono::milliseconds(800));
+                ben::Val users;
+                bool left = false;
+                if (ReadDat(users) && users.Get("A") && users.Get("A")->Get("e"))
+                    for (const auto& e : users.Get("A")->Get("e")->list) left = left || e.Int_("k") == 4;
+                Check(LogCount("put picture blank", "", mark) == 18 && !left, "taken back: and no more after that");
+            }
+
+            // A piece on its way (the nodes are being found) when the switch goes off: stopped, never stored.
+            MemTrouble(aPlace, PicSalt(3), 2.0, false);
+            mark = LogSize();
+            SetPictureOn("A", true);
+            Check(WaitFor([&] { return realAt(2); }, 5) && !realAt(3), "in flight: (pieces 0 to 2 are stored, piece 3 is on its way)");
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            SetPictureOn("A", false);
+            MemTrouble(aPlace, PicSalt(3), 0, false);
+            {
+                bool leaked = false;
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                while (std::chrono::steady_clock::now() < until) {
+                    leaked = leaked || realAt(3);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                const long line = LogFind(kPieceLine, "piece=3/6", mark);
+                Check(!leaked && line >= 0 && LogLine(line).find(" stored=0/0") != std::string::npos && LogCount(kPieceLine, "piece=3/6", mark) == 1,
+                      "in flight: a piece on its way when the switch goes off is stopped: it is stored nowhere, then or later");
+                Check(LogCount(kPieceLine, "piece=4/6", mark) == 0 && LogCount(kPieceLine, "piece=5/6", mark) == 0 && BlanksAt(aKey, aPlace, 0, 6) &&
+                          StatusAt(aKey, aPlace, st) && st.pic.empty(),
+                      "in flight: no further piece is written, and the places it did reach are written over");
+            }
+
+            // A status naming the picture on its way when the switch goes off: stopped as well.
+            SetPictureOn("A", true);
+            Check(named6(), "in flight: (the picture is out and named again)");
+            MemTrouble(aPlace, kStatusSalt, 4.0, false);
+            play("A", "Prueba A", "Ronda 2e");
+            std::this_thread::sleep_for(std::chrono::milliseconds(3000)); // (by now a status naming it is on its way, whichever was due first)
+            mark = LogSize();
+            SetPictureOn("A", false);
+            MemTrouble(aPlace, kStatusSalt, 0, false);
+            Check(WaitFor([&] { return LogFind(kStatusLine, kNamedMark, mark) >= 0; }, 6) && namedStored(mark) == 0,
+                  "in flight: a status naming the picture on its way when the switch goes off is stopped: stored nowhere");
+            Check(WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.game == "Ronda 2e" && st.pic.empty() && BlanksAt(aKey, aPlace, 0, 6); }, 10) && namedStored(mark) == 0,
+                  "in flight: the status written after it names none");
+
+            // A place that cannot be written does not hold up the others...
+            SetPictureOn("A", true);
+            Check(named6(), "failing place: (the picture is out and named again)");
+            MemTrouble(aPlace, PicSalt(5), 0, true);
+            SetPictureOn("A", false);
+            Check(WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.pic.empty() && BlanksAt(aKey, aPlace, 0, 5); }, 10) && realAt(5),
+                  "failing place: a place that cannot be written does not keep the others from being written over");
+            // ...and is not forgotten when the picture comes back and goes
+            // again before its new pieces have got that far.
+            MemTrouble(aPlace, PicSalt(1), 3.0, false);
+            SetPictureOn("A", true);
+            Check(WaitFor([&] { return realAt(0); }, 5) && !realAt(1) && realAt(5), "failing place: (shown again: piece 0 is stored, piece 1 on its way, place 5 as it was)");
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            MemTrouble(aPlace, PicSalt(5), 0, false);
+            SetPictureOn("A", false);
+            MemTrouble(aPlace, PicSalt(1), 0, false);
+            Check(WaitFor([&] { return BlanksAt(aKey, aPlace, 0, 6); }, 10) && StatusAt(aKey, aPlace, st) && st.pic.empty(),
+                  "failing place: taken back again at once, the place that still held a piece from before is written over too");
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            Check(BlanksAt(aKey, aPlace, 0, 6) && !FetchPicture(aKey, aPlace, hReal, real.size(), got), "failing place: and stays so");
+
+            SetTuning(t);
+            SetPictureOn("A", true);
+            Check(SetPicture("A", real2), "taken back: (the two-piece picture is handed over again)");
+            back("after all that");
+        }
+        // Sharing off: the goodbye names no picture, and the places are written over although the user no longer shares.
+        mark = LogSize();
+        SetSharing("A", false);
+        Check(WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.state == SignedOff && BlanksAt(aKey, aPlace, 0, 6); }, 10) && st.pic.empty() && st.picSize == 0,
+              "sender: sharing off: the last status names no picture and every place holds an empty piece");
+        // (From the first empty piece on: a write already on its way when sharing went off may still be logged before it.)
+        const long blank = LogFind("put picture blank", "", mark);
+        mark = blank >= 0 ? static_cast<size_t>(blank) : mark;
+        Check(blank >= 0 && LogCount(kStatusLine, kNamedMark, mark) == 0 && LogCount(kPieceLine, "", mark) == 0,
+              "sender: sharing off: nothing of the picture was written after it");
+        Check(WaitFor([&] { return FindFriend("B", a, fa) && fa.st.state == SignedOff && fa.st.pic.empty(); }, 10), "sender: sharing off: the friend's copy names none");
+        pause();
+        Check(LogCount(kStatusLine, kNamedMark, mark) == 0 && LogCount(kPieceLine, "", mark) == 0 && BlanksAt(aKey, aPlace, 0, 6),
+              "sender: sharing off: and nothing later either");
+        SetSharing("A", true);
+        back("sharing on");
+        play("A", "Prueba A", "Ronda 1");
+        Check(seenBy("Ronda 1") && fa.st.pic == hReal2, "sender: (back to the status of before, the picture named)");
+    }
+
+    // ---- pictures: the receiver (B, of A's picture)
+    const std::string xReal = frc::Hex(hReal), xReal2 = frc::Hex(hReal2);
+    {
+        std::string aKey, aPlace, got;
+        TestOwnPlace("A", aKey, aPlace);
+        Status st;
+        Friend fa, fb;
+        // What B is shown A with ("" is the disc). Whatever it names, the
+        // module must hold those very bytes, and they must be a picture.
+        bool torn = false;
+        auto shown = [&]() -> std::string {
+            Friend f;
+            std::string bytes;
+            for (int tries = 0; tries < 5; tries++) { // (it may change between the two calls)
+                if (!FindFriend("B", a, f)) return "?";
+                if (f.pic.empty()) return f.pic;
+                if (!PictureOf(f.pic, bytes)) continue;
+                if (frc::Hex(PictureHash(bytes)) != f.pic || !PictureCheck(bytes)) torn = true;
+                return f.pic;
+            }
+            torn = true;
+            return f.pic;
+        };
+        auto named = [&](const std::string& hash, const std::string& bytes) {
+            return WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.pic == hash && FetchPicture(aKey, aPlace, hash, bytes.size(), got); }, 10) &&
+                   WaitFor([&] { return FindFriend("B", a, fa) && fa.st.pic == hash; }, 10);
+        };
+        Check(WaitFor([&] { return shown() == xReal2; }, 10) && PictureOf(xReal2, got) && got == real2,
+              "receiver: the friend is shown with the picture, its bytes identical to those handed over");
+        Check(FileIs(PicPath(hReal2), real2) && !Exists(PicPath(hReal2) + ".tmp"), "receiver: and it is kept as a file in friendpics, named by its hash");
+        Check(!PictureOf(xReal, got) && got.empty() && !PictureOf("", got) && !PictureOf(std::string(32, 'g'), got) && !PictureOf(xReal2.substr(1), got) &&
+                  !PictureOf(xReal2 + "00", got) && !PictureOf(frc::Hex(hReal2.substr(0, 15)) + "zz", got),
+              "receiver: no bytes for a name that is not that of a picture held");
+        TestSetPicture(xReal, real);
+        Check(!PictureOf(xReal, got), "receiver: with a network, nothing is put among the pictures by hand");
+        Check(FindFriend("A", b, fb) && fb.pic.empty() && fb.st.pic.empty(), "receiver: a friend who shows no picture is shown with none");
+
+        // Another picture: shown once it is whole, the one before until then.
+        // (Twice, the second within pictureChangeSeconds of the first.)
+        Tuning slow = t;
+        slow.pictureChangeSeconds = 3;
+        SetTuning(slow);
+        bool lost = false;
+        auto becomes = [&](const std::string& from, const std::string& to) {
+            return WaitFor([&] {
+                const std::string x = shown();
+                lost = lost || (x != from && x != to);
+                return x == to;
+            }, 15);
+        };
+        Check(SetPicture("A", real) && becomes(xReal2, xReal) && !lost && PictureOf(xReal, got) && got == real && FileIs(PicPath(hReal), real),
+              "receiver: another picture is shown once it is whole; until then the one before, never the disc");
+        const auto t1 = std::chrono::steady_clock::now();
+        Check(WaitFor([&] { return !PictureOf(xReal2, got) && !Exists(PicPath(hReal2)); }, 5), "receiver: the picture that was replaced is dropped, its file deleted");
+        Check(SetPicture("A", real2) && named(hReal2, real2) && shown() == xReal && PictureOf(xReal, got) && got == real && !PictureOf(xReal2, got),
+              "receiver: the status names the next one, all of it there: still shown with the one held");
+        Check(becomes(xReal, xReal2) && !lost && std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() >= 2.5 && PictureOf(xReal2, got) && got == real2,
+              "receiver: a friend's next picture is not begun until pictureChangeSeconds after the last one was");
+
+        // Taken back: the disc at once.
+        Tuning held = t;
+        held.pictureChangeSeconds = 600;
+        held.pictureSeconds = 1000; // (A writes no piece again: what the test puts there stays)
+        SetTuning(held);
+        Check(SetPicture("A", "") && WaitFor([&] { return shown().empty() && !PictureOf(xReal2, got) && !Exists(PicPath(hReal2)); }, 10),
+              "receiver: taken back by the friend: the disc, and the picture is dropped, its file deleted");
+
+        ben::Val users;
+        const std::string aSeed = ReadDat(users) && users.Get("A") ? users.Get("A")->Str_("gs") : std::string();
+        Check(aSeed.size() == 32 && frc::Ed25519Public(aSeed) == aPlace, "receiver: (the test has the key of A's status place, as only A does)");
+
+        // A picture whose pieces do not make its hash: one piece is A's own
+        // seal over other bytes of the right length.
+        size_t mark = LogSize();
+        Check(SetPicture("A", real) && named(hReal, real) && shown().empty() && LogCount(kFetchLine + a, "", mark) == 0,
+              "receiver: (a new picture is named; B has not begun to fetch it)");
+        std::string wrong = real.substr(3 * kPicChunk, kPicChunk);
+        wrong[100] ^= 1;
+        Check(aSeed.size() == 32 && Plant(aSeed, PicSalt(3), SealPicChunk(aKey, hReal, 3, wrong)), "receiver: (piece 3 written over)");
+        held.pictureChangeSeconds = 0;
+        SetTuning(held);
+        Check(WaitFor([&] { return LogFind("picture from=" + a, " refused", mark) >= 0; }, 10) && shown().empty() && !PictureOf(xReal, got) &&
+                  !Exists(PicPath(hReal)) && !Exists(PicPath(hReal) + ".tmp"),
+              "receiver: a picture whose pieces do not make the hash named is refused: the disc, nothing kept");
+        const int gets = LogCount(kFetchLine + a, "", mark);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        Check(gets == 6 && LogCount(kFetchLine + a, "", mark) == gets && shown().empty() && FindFriend("B", a, fa) && fa.st.pic == hReal,
+              "receiver: and it is not fetched again while the status goes on naming it");
+
+        // A piece written over with something that is no piece: the disc
+        // stays and the piece is asked for again, until it is there.
+        held.pictureChangeSeconds = 600;
+        SetTuning(held);
+        mark = LogSize();
+        Check(SetPicture("A", real2) && named(hReal2, real2) && shown().empty() && LogCount(kFetchLine + a, "", mark) == 0,
+              "receiver: (another picture is named; B has not begun to fetch it)");
+        Check(aSeed.size() == 32 && Plant(aSeed, PicSalt(1), std::string(1, 2) + frc::RandomBytes(300)), "receiver: (piece 1 written over with random bytes)");
+        held.pictureChangeSeconds = 0;
+        SetTuning(held);
+        Check(WaitFor([&] { return LogCount(kFetchLine + a + " piece=1/2", " found=0", mark) >= 3; }, 10) && shown().empty() && !PictureOf(xReal2, got),
+              "receiver: a piece that is not there is asked for again and again; the disc stays");
+        Check(LogCount(kFetchLine + a + " piece=0/2", "", mark) == 1 && LogCount(kFetchLine + a + " piece=0/2", " found=1", mark) == 1,
+              "receiver: the piece already read is not asked for again");
+        {
+            // Each wait twice the one before: pictureRetrySeconds (0.2 here), then 0.4, then 0.8.
+            const std::string miss = kFetchLine + a + " piece=1/2";
+            Check(WaitFor([&] { return LogCount(miss, " found=0", mark) >= 4; }, 10), "receiver: (asked for a fourth time)");
+            double at[4];
+            for (int k = 0; k < 4; k++) at[k] = LogTime(LogFind(miss, " found=0", mark, k + 1));
+            Check(at[1] - at[0] >= 0.19 && at[2] - at[1] >= 0.39 && at[3] - at[2] >= 0.79 && at[1] - at[0] < 0.39,
+                  "receiver: each time after a wait twice as long as the one before");
+        }
+        Check(aSeed.size() == 32 && Plant(aSeed, PicSalt(1), SealPicChunk(aKey, hReal2, 1, real2.substr(kPicChunk))), "receiver: (piece 1 put back)");
+        RefreshNow();
+        Check(WaitFor([&] { return shown() == xReal2; }, 10) && PictureOf(xReal2, got) && got == real2 && FileIs(PicPath(hReal2), real2),
+              "receiver: once the piece is there the picture arrives, identical");
+        Check(!torn, "receiver: whatever picture a friend was shown with all along, the module held its bytes");
+        SetTuning(t);
+    }
+
     // ---- someone who only has A's code
-    const Keys kA = DeriveKeys(a);
+    const Keys kA = kA0;
     Person X = MakePerson("X", "Impostor", 3);
     {
         std::string v;
@@ -593,17 +1778,36 @@ void Protocol() {
           "remove: A has a second friend, K");
     std::string oldKey, oldPlace, bKey, bPlace;
     Check(TestPeek("B", a, oldKey, oldPlace) && TestPeek("A", b, bKey, bPlace), "remove: each holds the other's status key and place");
+    {
+        Friend fk;
+        std::string got;
+        Check(WaitFor([&] { return FindFriend("K", a, fk) && fk.st.pic == hReal2; }, 10) && FetchPicture(oldKey, oldPlace, hReal2, real2.size(), got) && got == real2,
+              "remove: (A's picture is named in K's copy of the status, and B can fetch it)");
+    }
+    {
+        Friend fk;
+        Check(WaitFor([&] { return FindFriend("K", a, fk) && fk.pic == xReal2; }, 10), "remove: (K is shown A with its picture, as B is)");
+    }
+    const size_t removeMark = LogSize();
     Remove("A", b);
     Check(!IsFriend("A", b), "remove: gone from A's list at once");
-    bool sawSecret = false;
+    bool sawSecret = false, kLost = false;
+    // (K's copy of A's status must name the picture all along: at the new
+    // place the status names it from the first one written there.)
+    auto watchK = [&] {
+        Friend fk;
+        kLost = kLost || !FindFriend("K", a, fk) || fk.st.pic != hReal2 || fk.pic != xReal2;
+    };
     Check(WaitFor([&] {
               sawSecret = sawSecret || GameOf("B", a) == "Secreto";
+              watchK();
               return !IsFriend("B", a);
           }, 10),
           "remove: gone from B's list too");
     play("A", "Prueba A", "Secreto");
     WaitFor([&] {
         sawSecret = sawSecret || GameOf("B", a) == "Secreto";
+        watchK();
         return false;
     }, 2.5);
     std::string newKey, newPlace;
@@ -620,6 +1824,20 @@ void Protocol() {
               "remove: what A publishes now does not open with the key B had");
     }
     Check(WaitFor([&] { return GameOf("K", a) == "Secreto"; }, 10), "remove: K, still a friend, follows A's status to the new place");
+    {
+        Status st;
+        std::string got;
+        std::vector<int64_t> seqs;
+        Check(WaitFor([&] { return StatusAt(newKey, newPlace, st) && st.pic == hReal2 && FetchPicture(newKey, newPlace, hReal2, real2.size(), got, &seqs); }, 10) &&
+                  got == real2 && PiecesAt(newPlace) == 2,
+              "remove: the picture is at the new place too, named by the status there");
+        Check(!FetchPicture(oldKey, newPlace, hReal2, real2.size(), got) && !BlanksAt(oldKey, newPlace, 0, 1),
+              "remove: its pieces there do not open with the key B had");
+        Friend fk;
+        Check(!kLost && FindFriend("K", a, fk) && fk.st.pic == hReal2 && fk.st.picSize == real2.size(), "remove: K's copy of the status named the picture all along");
+        Check(fk.pic == xReal2 && PictureOf(xReal2, got) && got == real2 && LogCount(kFetchLine, "", removeMark) == 0,
+              "remove: K was shown A with the picture all along and fetched nothing; B, removed, asked for nothing either");
+    }
     Check(!sawSecret, "remove: B never showed anything published after the removal");
     {
         std::string kb2, pb2;
@@ -718,15 +1936,624 @@ void Protocol() {
         Check(WaitFor([&] { return GameOf("E", g) == "Sigue aqui"; }, 10) && IsFriend("G", e), "stranger: cannot end a friendship it is not part of");
     }
 
+    // ---- pictures: a removed friend's picture is not kept (H removes I)
+    {
+        const std::string small = Pic(kPicSmall), hSmall = PictureHash(small), xSmall = frc::Hex(hSmall);
+        Friend fr;
+        std::string got;
+        SetTerms("I", kTermsVersion);
+        SetPictureOn("I", true);
+        Check(SetPicture("I", small) && WaitFor([&] { return FindFriend("H", i, fr) && fr.pic == xSmall && PictureOf(xSmall, got) && got == small; }, 10) &&
+                  FileIs(PicPath(hSmall), small),
+              "receiver: (H is shown I with its picture, of one piece)");
+        Remove("H", i);
+        Check(List("H").empty() && WaitFor([&] { return !PictureOf(xSmall, got) && !Exists(PicPath(hSmall)); }, 10),
+              "receiver: a removed friend's picture is dropped, its file deleted");
+    }
+
+    // ---- pictures: a friend whose status names bytes that are no picture of
+    // the accepted kind (a progressive JPEG, whole, with the right hash).
+    // G stops sharing, so that the status the test writes at G's place stays.
+    {
+        const std::string junk = Pic(kPicProgressive), hJunk = PictureHash(junk);
+        std::string gKey, gPlace, got;
+        TestOwnPlace("G", gKey, gPlace);
+        ben::Val users;
+        SetSharing("G", false);
+        Friend fr;
+        Check(WaitFor([&] { return FindFriend("E", g, fr) && fr.st.state == SignedOff && FindFriend("F", g, fr) && fr.st.state == SignedOff; }, 10),
+              "receiver: (G has stopped sharing; E and F see it signed off)");
+        const std::string gSeed = ReadDat(users) && users.Get("G") ? users.Get("G")->Str_("gs") : std::string();
+        bool planted = gSeed.size() == 32 && frc::Ed25519Public(gSeed) == gPlace && junk.size() <= kPicMaxBytes && !PictureCheck(junk);
+        const int n = PicChunks(junk.size());
+        for (int k = 0; k < n && planted; k++) planted = Plant(gSeed, PicSalt(k), SealPicChunk(gKey, hJunk, k, junk.substr(static_cast<size_t>(k) * kPicChunk, kPicChunk)));
+        Status forged;
+        forged.nick = "Prueba G";
+        forged.time = UnixNow() + 100000;
+        forged.pic = hJunk;
+        forged.picSize = static_cast<uint32_t>(junk.size());
+        const size_t mark = LogSize();
+        planted = planted && Plant(gSeed, kStatusSalt, SealStatus(gKey, forged, false, frc::RandomBytes(12)));
+        Check(planted, "receiver: (a status naming it, and its pieces, are at G's place)");
+        Check(WaitFor([&] { return LogCount("picture from=" + g, " refused", mark) >= 2; }, 10) && FindFriend("E", g, fr) && fr.st.pic == hJunk && fr.pic.empty() &&
+                  FindFriend("F", g, fr) && fr.st.pic == hJunk && fr.pic.empty() && !PictureOf(frc::Hex(hJunk), got) && !Exists(PicPath(hJunk)),
+              "receiver: bytes with the hash named that are not a picture of the accepted kind are refused: the disc, nothing kept");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        Check(LogCount(kFetchLine + g, "", mark) == 2 * n && LogCount("picture from=" + g, " taken", mark) == 0, "receiver: and not fetched again");
+
+        // A picture cut at other places than the module cuts it: every piece
+        // sealed with G's key as that piece of that picture, the whole of it
+        // there, but the first piece one byte shorter than it has to be.
+        const std::string cut = Pic(kPicReal), hCut = PictureHash(cut);
+        planted = planted && !PictureOf(frc::Hex(hCut), got);
+        size_t at = 0;
+        for (int k = 0; k < PicChunks(cut.size()) && planted; k++) {
+            const size_t len = k == 0 ? kPicChunk - 1 : kPicChunk;
+            planted = Plant(gSeed, PicSalt(k), SealPicChunk(gKey, hCut, k, cut.substr(at, len)));
+            at += len;
+        }
+        forged.time++;
+        forged.pic = hCut;
+        forged.picSize = static_cast<uint32_t>(cut.size());
+        const size_t mark2 = LogSize();
+        planted = planted && at >= cut.size() && Plant(gSeed, kStatusSalt, SealStatus(gKey, forged, false, frc::RandomBytes(12)));
+        Check(planted, "receiver: (a status naming another picture, and its pieces cut elsewhere, are at G's place)");
+        Check(WaitFor([&] { return LogCount(kFetchLine + g + " piece=0/6", " found=0", mark2) >= 4; }, 10) && LogCount("picture from=" + g, " taken", mark2) == 0 &&
+                  LogCount(kFetchLine + g + " piece=1/6", "", mark2) == 0 && FindFriend("E", g, fr) && fr.st.pic == hCut && fr.pic.empty() &&
+                  !PictureOf(frc::Hex(hCut), got),
+              "receiver: a piece that is not as long as that piece has to be is not taken, whatever it holds");
+    }
+
     Traffic tr = Counters();
     printf("  in-process network: %llu reads, %llu writes in all\n", static_cast<unsigned long long>(tr.gets), static_cast<unsigned long long>(tr.puts));
     Shutdown();
+    {
+        std::string key, place, got;
+        Status st;
+        TestOwnPlace("A", key, place);
+        Check(StatusAt(key, place, st) && st.state == SignedOff && st.pic == hReal2 && st.picSize == real2.size() &&
+                  FetchPicture(key, place, hReal2, real2.size(), got) && got == real2,
+              "exit: the 'signing off' status still names the picture, and its pieces stay");
+        TestOwnPlace("nobody", key, place);
+        Check(PiecesAt(place) == 0 && !StatusAt(key, place, st), "exit: still nothing at the place of the user who does not share");
+    }
     remove("friends.dat");
     remove("friends.dat.tmp");
+    CleanPics();
+}
+
+// ---- friends.dat across starts: the terms agreed to and the picture switch
+//
+// The module reads its file once, at Init, so each start is a run of this
+// program of its own (Stored() below starts them, one after the other, in the
+// same folder): "--dat-old" starts on a file as it was written before the two
+// were kept, "--dat-new" on the file that run left, "--dat-odd" on one whose
+// values are not what the module writes.
+
+void WriteDat(const ben::Val& users) {
+    ben::Val root = ben::Val::MakeDict();
+    root.Set("v", 2).Set("users", users);
+    const std::string text = ben::Encode(root);
+    FILE* f = fopen("friends.dat", "wb");
+    if (f) {
+        fwrite(text.data(), 1, text.size(), f);
+        fclose(f);
+    }
+}
+bool ReadDat(ben::Val& users) {
+    // (Tried for a second: while the module saves, the file is away for a
+    // moment on Windows, where one file is not moved over another in one step.)
+    for (int tries = 0; tries < 50; tries++) {
+        std::string text;
+        if (FILE* f = fopen("friends.dat", "rb")) {
+            char buf[4096];
+            for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+            fclose(f);
+            ben::Val root;
+            if (ben::Decode(text, root) && root.Int_("v") == 2 && root.Get("users")) {
+                users = *root.Get("users");
+                return users.type == ben::Val::Dict;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+}
+// A user as a version of before wrote one: every key it had, and no other.
+ben::Val OldUser(const std::string& name, bool sharing, bool withFriend) {
+    ben::Val u = ben::Val::MakeDict();
+    u.Set("on", sharing ? 1 : 0).Set("id", frc::Sha256("identity of " + name)).Set("col", 4).Set("code", "");
+    u.Set("cv", "").Set("cs", 0).Set("co", 0);
+    u.Set("g", 3).Set("gk", frc::Sha256("status key of " + name)).Set("gs", frc::Sha256("status place of " + name));
+    ben::Val f = ben::Val::MakeList();
+    if (withFriend) {
+        ben::Val body = ben::Val::MakeDict();
+        body.Set("v", 2).Set("n", "Amigo de antes").Set("s", 0).Set("t", int64_t{1790000000}).Set("p", 77).Set("c", 2).Set("l", ben::Val::MakeList());
+        ben::Val e = ben::Val::MakeDict();
+        e.Set("c", "123456789012").Set("n", "Amigo").Set("o", 2).Set("i", frc::Sha256("a friend's identity"));
+        e.Set("x", frc::X25519Base(frc::Sha256("a friend's secret")));
+        e.Set("k", frc::Sha256("a friend's status key")).Set("p", frc::Sha256("a friend's place")).Set("g", 1);
+        e.Set("s", int64_t{1790000100}).Set("a", int64_t{1780000000}).Set("b", ben::Encode(body));
+        f.list.push_back(e);
+    }
+    u.Set("f", f).Set("r", ben::Val::MakeList()).Set("q", ben::Val::MakeList()).Set("d", ben::Val::MakeList()).Set("e", ben::Val::MakeList());
+    return u;
+}
+
+int DatOld() {
+    using namespace friends;
+    ben::Val users = ben::Val::MakeDict();
+    users.Set("old", OldUser("old", true, true)).Set("off", OldUser("off", false, false));
+    WriteDat(users);
+    UseMemoryNetwork();
+    Init(".", false);
+    auto list = List("old");
+    Check(Sharing("old") && !Sharing("off") && Colour("old", -9) == 4 && list.size() == 1 && list[0].code == "123456789012" && list[0].known &&
+              list[0].st.nick == "Amigo de antes" && list[0].st.total == 77 && list[0].st.pic.empty(),
+          "old file: sharing, colour and the friend with their last status are all there");
+    Check(Terms("old") == 1 && !PictureOn("old") && !PictureWanted("old") && Terms("off") == 1 && !PictureOn("off") && !PictureWanted("off"),
+          "old file: every user has the terms of before and the picture switch off");
+    SetPictureOn("old", true);
+    Check(!PictureWanted("old"), "old file: the switch alone does not make a picture wanted");
+    SetTerms("old", kTermsVersion);
+    Check(Terms("old") == 2 && PictureOn("old") && PictureWanted("old"), "old file: wanted once the new terms are agreed to as well");
+    SetTerms("off", kTermsVersion);
+    SetPictureOn("off", true);
+    Check(Terms("off") == 2 && PictureOn("off") && !PictureWanted("off"), "old file: never wanted for the user who does not share");
+    Shutdown();
+    ben::Val now;
+    Check(ReadDat(now) && now.Get("old") && now.Get("off"), "new file: written, both users in it");
+    if (now.Get("old") && now.Get("off")) {
+        const ben::Val &o = *now.Get("old"), &was = *users.Get("old");
+        Check(o.Int_("tv") == 2 && o.Int_("px") == 1 && now.Get("off")->Int_("tv") == 2 && now.Get("off")->Int_("px") == 1 &&
+                  now.Get("off")->Int_("on", 1) == 0,
+              "new file: the terms and the switch are kept per user (keys tv and px)");
+        bool kept = true;
+        for (const char* key : {"on", "id", "col", "g", "gk", "gs"})
+            kept = kept && o.Get(key) && ben::Encode(*o.Get(key)) == ben::Encode(*was.Get(key));
+        for (const char* key : {"code", "cv", "cs", "co", "f", "r", "q", "d", "e"}) kept = kept && o.Get(key);
+        Check(kept && o.Get("f")->list.size() == 1 && o.Get("f")->list[0].Str_("c") == "123456789012" && o.dict.size() == was.dict.size() + 2,
+              "new file: everything a version of before reads is still there, as it was, with two keys more");
+    }
+    return failed;
+}
+
+int DatNew() {
+    using namespace friends;
+    UseMemoryNetwork();
+    Init(".", false);
+    Check(Terms("old") == 2 && PictureOn("old") && PictureWanted("old") && Sharing("old") && List("old").size() == 1,
+          "new file: after another start the terms, the switch and the friend are as they were left");
+    Check(Terms("off") == 2 && PictureOn("off") && !PictureWanted("off") && !Sharing("off"), "new file: and so for the user who does not share");
+    SetSharing("off", true);
+    Check(PictureWanted("off"), "new file: turning sharing on is the last thing that user's picture waited for");
+    SetSharing("off", false);
+    Check(!PictureWanted("off"), "new file: and turning it off ends it");
+    SetPictureOn("old", false);
+    Check(Terms("old") == 2 && !PictureWanted("old"), "new file: the switch off is enough to end it, the terms stay agreed");
+    Shutdown();
+    ben::Val now;
+    Check(ReadDat(now) && now.Get("old") && now.Get("old")->Int_("tv") == 2 && now.Get("old")->Int_("px", 1) == 0, "new file: the switch off is kept too");
+    return failed;
+}
+
+int DatOdd() {
+    using namespace friends;
+    // Values the module never writes there: read as the terms of before and
+    // the switch off, except where they plainly say more.
+    ben::Val users = ben::Val::MakeDict();
+    users.Set("negative", OldUser("negative", true, false).Set("tv", -3).Set("px", 1));
+    users.Set("zero", OldUser("zero", true, false).Set("tv", 0).Set("px", 1));
+    users.Set("text", OldUser("text", true, false).Set("tv", "2").Set("px", 1));
+    users.Set("list", OldUser("list", true, false).Set("tv", ben::Val::MakeList()).Set("px", 1));
+    users.Set("switch-text", OldUser("switch-text", true, false).Set("tv", 2).Set("px", "1"));
+    users.Set("later", OldUser("later", true, false).Set("tv", INT64_MAX).Set("px", 7));
+    users.Set("three", OldUser("three", true, false).Set("tv", 3).Set("px", -1));
+    WriteDat(users);
+    UseMemoryNetwork();
+    Init(".", false);
+    bool none = true;
+    for (const char* name : {"negative", "zero", "text", "list"}) none = none && Terms(name) == 1 && PictureOn(name) && !PictureWanted(name) && Sharing(name);
+    Check(none, "odd file: terms that are negative, zero or not a number are the terms of before");
+    Check(Terms("switch-text") == 2 && !PictureOn("switch-text") && !PictureWanted("switch-text"), "odd file: a switch that is not a number is off");
+    Check(Terms("later") >= kTermsVersion && PictureOn("later") && PictureWanted("later") && Terms("three") == 3 && PictureWanted("three"),
+          "odd file: terms of a later version still name the picture");
+    Shutdown();
+    return failed;
+}
+
+// ---- friends.dat across starts: the picture
+//
+// "--dat-pic1": two users of one module become friends and one shows a
+// picture; "--dat-pic2": the next start on that file (the network in this
+// process is empty again); "--dat-pic3": a start on a file with errands of
+// kind 4 and picture keys that are not what the module writes.
+
+int DatPic1() {
+    using namespace friends;
+    const std::string real = Pic(kPicReal), hash = PictureHash(real);
+    UseMemoryNetwork();
+    SetTuning(FastTuning());
+    KeepLog();
+    Init(".", false);
+    Status st;
+    st.nick = "Con imagen";
+    const std::string p = OwnCode("P"), q = OwnCode("Q");
+    SetSelf("P", st);
+    SetSharing("P", true);
+    st.nick = "Amigo";
+    SetSelf("Q", st);
+    SetSharing("Q", true);
+    Card cp;
+    bool found = false;
+    for (int tries = 0; tries < 40 && !found; tries++) {
+        StartLookup(p);
+        Look l = Look::Busy;
+        WaitFor([&] { return (l = LookupState(&cp)) != Look::Busy; }, 20);
+        CancelLookup();
+        found = l == Look::Found;
+        if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    Check(found && SendRequest("Q", cp) == Sent::Sent && WaitFor([&] { return HasCode(Received("P"), q); }, 10) && Accept("P", q) &&
+              WaitFor([&] { return IsFriend("Q", p, true) && IsFriend("P", q, true); }, 10),
+          "picture file: (P and Q are friends)");
+    SetTerms("P", kTermsVersion);
+    SetPictureOn("P", true);
+    std::string key, place, got;
+    std::vector<int64_t> seqs;
+    TestOwnPlace("P", key, place);
+    Check(SetPicture("P", real) && WaitFor([&] { return StatusAt(key, place, st) && st.pic == hash && FetchPicture(key, place, hash, real.size(), got, &seqs); }, 10),
+          "picture file: (P's picture is out and named)");
+    Friend fp;
+    Check(WaitFor([&] { return FindFriend("Q", p, fp) && fp.pic == frc::Hex(hash) && PictureOf(fp.pic, got) && got == real; }, 10),
+          "picture file: (Q is shown P with it)");
+    Shutdown();
+    ben::Val users;
+    Check(ReadDat(users) && users.Get("P") && users.Get("Q"), "picture file: written, both users in it");
+    if (users.Get("P") && users.Get("Q") && !seqs.empty()) {
+        const ben::Val &u = *users.Get("P"), &o = *users.Get("Q");
+        Check(u.Str_("ph") == hash && u.Int_("pz") == static_cast<int64_t>(real.size()) && u.Int_("pq") == seqs[0] && u.Str_("pd") == u.Str_("gs") &&
+                  u.Str_("pd").size() == 32 && u.Str_("pu") == hash && u.Int_("pn") == 6,
+              "picture file: the picture named, its number and where its pieces lie are kept (keys ph, pz, pq, pd, pu, pn)");
+        Check(!o.Get("ph") && !o.Get("pz") && !o.Get("pq") && !o.Get("pd") && !o.Get("pu") && !o.Get("pn"),
+              "picture file: a user who never showed a picture has none of those keys");
+        const ben::Val *qf = o.Get("f"), *pf = u.Get("f");
+        Check(qf && qf->list.size() == 1 && qf->list[0].Str_("ph") == hash && pf && pf->list.size() == 1 && !pf->list[0].Get("ph"),
+              "picture file: the picture a friend is shown with is kept by its hash in that friend's entry (key ph), and only there");
+        Check(FileIs(PicPath(hash), real), "picture file: its bytes are in friendpics, in a file named by the hash");
+    }
+    // The picture itself is not in the file: no run of 24 of its bytes.
+    std::string text;
+    if (FILE* f = fopen("friends.dat", "rb")) {
+        char buf[4096];
+        for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+        fclose(f);
+    }
+    bool inFile = text.empty();
+    for (size_t at = 0; at + 24 <= real.size(); at += 24) inFile = inFile || text.find(real.substr(at, 24)) != std::string::npos;
+    Check(!inFile, "picture file: no part of the picture's bytes is in friends.dat");
+    // Left in the folder for the next start: a picture nobody is shown with,
+    // a file that is not the picture its name says, one that is too long, one
+    // left half-written, and one that is not the module's.
+    const std::string other = Pic(kPicReal2);
+    WriteFile(PicPath(PictureHash(other)), other);
+    WriteFile(PicPath(PictureHash("not this")), other);
+    WriteFile(PicPath(PictureHash("too long")), std::string(7000, 'x'));
+    WriteFile(PicPath(PictureHash("half")) + ".tmp", other.substr(0, 100));
+    WriteFile("friendpics/notes.txt", "not the module's");
+    return failed;
+}
+
+int DatPic2() {
+    using namespace friends;
+    const std::string real = Pic(kPicReal), hash = PictureHash(real);
+    ben::Val users;
+    const bool read = ReadDat(users) && users.Get("P");
+    const int64_t pq = read ? users.Get("P")->Int_("pq") : -1;
+    UseMemoryNetwork();
+    SetTuning(FastTuning());
+    KeepLog();
+    Init(".", false);
+    std::string key, place, got;
+    std::vector<int64_t> seqs;
+    Status st;
+    TestOwnPlace("P", key, place);
+    Check(read && PictureWanted("P") && List("P").size() == 1 && PiecesAt(place) == 0 && !StatusAt(key, place, st),
+          "next start: (P may show a picture and has its friend; the network is empty)");
+    const std::string pCode = OwnCode("P"), x = frc::Hex(hash), other = Pic(kPicReal2);
+    Friend fp;
+    Check(WaitFor([&] { return FindFriend("Q", pCode, fp) && fp.pic == x; }, 5) && PictureOf(x, got) && got == real && LogCount(kFetchLine, "") == 0 &&
+              FileIs(PicPath(hash), real),
+          "next start: Q is shown P with the picture from its file, with nothing read from the network");
+    Check(WaitFor([&] { return !Exists(PicPath(PictureHash(other))); }, 5) && !PictureOf(frc::Hex(PictureHash(other)), got),
+          "next start: a picture in the folder that no friend is shown with is deleted");
+    Check(!Exists(PicPath(PictureHash("not this"))) && !Exists(PicPath(PictureHash("too long"))) && !Exists(PicPath(PictureHash("half")) + ".tmp") &&
+              !PictureOf(frc::Hex(PictureHash("not this")), got) && !PictureOf(frc::Hex(PictureHash("too long")), got),
+          "next start: so is a file that is not the picture its name says, one that is too long and one left half-written");
+    Check(FileIs("friendpics/notes.txt", "not the module's"), "next start: a file there that is not the module's is left alone");
+    st.nick = "Con imagen";
+    SetSelf("P", st);
+    // Nothing has handed the picture over in this run: the status names the one of before all the same.
+    Check(WaitFor([&] { return StatusAt(key, place, st); }, 10) && st.pic == hash && st.picSize == real.size(),
+          "next start: the first status names the picture it named before, at once");
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    Check(PiecesAt(place) == 0 && LogCount(kPieceLine, "") == 0, "next start: no piece is written before the picture is handed over (it is not in the file)");
+    Check(SetPicture("P", real) && WaitFor([&] { return FetchPicture(key, place, hash, real.size(), got, &seqs); }, 10) && got == real,
+          "next start: handed over, its pieces are written");
+    Check(seqs.size() == 6 && pq > 0 && std::count(seqs.begin(), seqs.end(), pq) == 6, "next start: under the number they had, as the same picture at the same place");
+    // Taken back and left so for the next start.
+    SetPictureOn("P", false);
+    Check(WaitFor([&] { return StatusAt(key, place, st) && st.pic.empty() && BlanksAt(key, place, 0, 6); }, 10), "next start: (the switch off takes it back)");
+    Check(WaitFor([&] { return FindFriend("Q", pCode, fp) && fp.pic.empty() && !PictureOf(x, got) && !Exists(PicPath(hash)); }, 10),
+          "next start: taken back, Q is shown P with the disc and the file is deleted");
+    Shutdown();
+    Check(StatusAt(key, place, st) && st.state == SignedOff && st.pic.empty(), "next start: the 'signing off' status of a user with the switch off names none");
+    Check(ReadDat(users) && users.Get("P") && !users.Get("P")->Get("ph") && !users.Get("P")->Get("pz") && !users.Get("P")->Get("pd") &&
+              !users.Get("P")->Get("pu") && !users.Get("P")->Get("pn") && users.Get("P")->Int_("pq") > pq && users.Get("P")->Int_("px", 1) == 0,
+          "next start: the file names no picture any more; the number has gone up");
+    Check(users.Get("Q") && users.Get("Q")->Get("f") && users.Get("Q")->Get("f")->list.size() == 1 && !users.Get("Q")->Get("f")->list[0].Get("ph"),
+          "next start: nor does Q's entry for P");
+    return failed;
+}
+
+int DatPic3() {
+    using namespace friends;
+    const std::string real = Pic(kPicReal), hash = PictureHash(real);
+    // (An empty piece still to be written: at which place, how many more times, under which number.)
+    auto errand = [](const std::string& name, int64_t from, int64_t left, int64_t seq) {
+        ben::Val e = ben::Val::MakeDict();
+        e.Set("c", "").Set("n", "").Set("o", -1).Set("i", "").Set("x", "");
+        e.Set("k", 4).Set("sd", frc::Sha256("status place of " + name)).Set("ky", frc::Sha256("status key of " + name)).Set("l", left).Set("t", seq).Set("fr", from);
+        return e;
+    };
+    auto with = [](ben::Val u, std::initializer_list<ben::Val> errands) {
+        ben::Val l = ben::Val::MakeList();
+        for (const ben::Val& e : errands) l.list.push_back(e);
+        u.Set("e", l);
+        return u;
+    };
+    ben::Val users = ben::Val::MakeDict();
+    // Empty pieces still to be written when the program was closed: for a user who shares, and for one who does not.
+    // (A second one for a place that has one already is passed over.)
+    users.Set("due", with(OldUser("due", true, true).Set("tv", 2).Set("px", 1),
+                          {errand("due", 1, 3, 5000), errand("due", 2, 1, 5000), errand("due", 3, 2, 5000), errand("due", 1, 3, 9000)}));
+    users.Set("quiet", with(OldUser("quiet", false, false).Set("tv", 2).Set("px", 1), {errand("quiet", 0, 3, 6000), errand("quiet", 1, 3, 6000)}));
+    // Errands that are not what the module writes: none of them writes anything.
+    ben::Val shortSeed = errand("odd", 0, 2, 7000), shortKey = errand("odd", 0, 2, 7000);
+    shortSeed.Set("sd", "short");
+    shortKey.Set("ky", std::string(31, 'k'));
+    users.Set("odd", with(OldUser("odd", true, true).Set("tv", 2).Set("px", 1),
+                          {errand("odd", 8, 1, 7000), errand("odd", 0, 4, 7000), errand("odd", -1, 2, 7000), errand("odd", 0, 0, 7000),
+                           errand("odd", INT64_MAX, 1, 7000), errand("odd", 1, INT64_MAX, 7000), errand("odd", 2, -1, 7000), shortSeed, shortKey}));
+    // A picture the status named when the program was closed, for a user who
+    // may show one, and nothing hands its bytes over in this run.
+    users.Set("unbacked", OldUser("unbacked", true, true).Set("tv", 2).Set("px", 1).Set("ph", PictureHash(Pic(kPicReal2)))
+                              .Set("pz", static_cast<int64_t>(sizeof kPicReal2)).Set("pq", 8000).Set("pd", frc::Sha256("status place of unbacked"))
+                              .Set("pu", PictureHash(Pic(kPicReal2))).Set("pn", 6));
+    // A picture named in the file for users who may not show one: under the
+    // terms of before, with the switch off, not sharing.
+    for (const char* name : {"terms", "switch", "off"}) {
+        const std::string n = name;
+        ben::Val u = OldUser(n, n != "off", true);
+        u.Set("tv", n == "terms" ? 1 : 2).Set("px", n == "switch" ? 0 : 1);
+        u.Set("ph", hash).Set("pz", static_cast<int64_t>(real.size())).Set("pq", 8000).Set("pd", frc::Sha256("status place of " + n)).Set("pu", hash).Set("pn", 6);
+        users.Set(n, u);
+    }
+    // Picture keys that are not what the module writes, for a user who may show one.
+    users.Set("keys", OldUser("keys", true, true).Set("tv", 2).Set("px", 1).Set("ph", std::string(15, 'h')).Set("pz", 70000).Set("pq", -5).Set("pd", "x").Set("pu", 3).Set("pn", 99));
+    users.Set("size", OldUser("size", true, true).Set("tv", 2).Set("px", 1).Set("ph", hash).Set("pz", INT64_MAX).Set("pq", INT64_MAX));
+    // Friends shown with a picture when the program was closed, and what is
+    // in the folder under that picture's name: the picture; another picture;
+    // bytes that do have that hash and are no picture of the accepted kind.
+    const std::string small = Pic(kPicSmall), prog = Pic(kPicProgressive), other = Pic(kPicReal2);
+    auto shownWith = [](ben::Val u, const std::string& bytes) {
+        ben::Val f = *u.Get("f");
+        ben::Val body = ben::Val::MakeDict();
+        body.Set("v", 2).Set("n", "Amigo de antes").Set("s", 0).Set("t", int64_t{1790000000}).Set("p", 77).Set("c", 2).Set("l", ben::Val::MakeList());
+        body.Set("x", PictureHash(bytes)).Set("z", static_cast<int64_t>(bytes.size()));
+        f.list[0].Set("b", ben::Encode(body)).Set("ph", PictureHash(bytes));
+        u.Set("f", f);
+        return u;
+    };
+    users.Set("file-good", shownWith(OldUser("file-good", true, true), small));
+    users.Set("file-other", shownWith(OldUser("file-other", true, true), real));
+    users.Set("file-kind", shownWith(OldUser("file-kind", true, true), prog));
+    // A friend's status as a version of before pictures kept it (read then,
+    // its picture keys passed over), and that very status still out there:
+    // it names a picture, and the picture's pieces are there.
+    const std::string upSeed = frc::Sha256("the place of an updated user's friend"), upKey = frc::Sha256("a friend's status key");
+    {
+        ben::Val u = OldUser("upgraded", true, true);
+        ben::Val f = *u.Get("f");
+        f.list[0].Set("p", frc::Ed25519Public(upSeed));
+        u.Set("f", f);
+        users.Set("upgraded", u);
+        Status theirs;
+        theirs.nick = "Amigo de antes";
+        theirs.time = 1790000000; // (the time of the copy in the file)
+        theirs.total = 77;
+        theirs.colour = 2;
+        theirs.pic = PictureHash(other);
+        theirs.picSize = static_cast<uint32_t>(other.size());
+        Check(Plant(upSeed, kStatusSalt, SealStatus(upKey, theirs, false, std::string(12, 'n'))) &&
+                  Plant(upSeed, PicSalt(0), SealPicChunk(upKey, theirs.pic, 0, other.substr(0, kPicChunk))) &&
+                  Plant(upSeed, PicSalt(1), SealPicChunk(upKey, theirs.pic, 1, other.substr(kPicChunk))),
+              "after an update: (the friend's status and picture are out there)");
+    }
+    MakePicDir();
+    WriteFile(PicPath(PictureHash(small)), small);
+    WriteFile(PicPath(hash), other);
+    WriteFile(PicPath(PictureHash(prog)), prog);
+    WriteDat(users);
+    UseMemoryNetwork();
+    Tuning tuning = FastTuning();
+    tuning.pictureWaitSeconds = 5;
+    SetTuning(tuning);
+    KeepLog();
+    Init(".", false);
+    std::string key, place;
+    Status st;
+    for (const char* name : {"due", "odd", "terms", "switch", "off", "keys", "size", "unbacked"}) {
+        st = Status();
+        st.nick = name;
+        SetSelf(name, st);
+    }
+    {
+        std::string bytes;
+        std::vector<Friend> l;
+        Check(WaitFor([&] { return (l = List("file-good")).size() == 1 && l[0].pic == frc::Hex(PictureHash(small)); }, 5) && PictureOf(l[0].pic, bytes) &&
+                  bytes == small && FileIs(PicPath(PictureHash(small)), small),
+              "picture files: a friend is shown with the picture kept in the folder");
+        l = List("file-other");
+        Check(l.size() == 1 && l[0].pic.empty() && l[0].st.pic == hash && !PictureOf(frc::Hex(hash), bytes) && !Exists(PicPath(hash)),
+              "picture files: a file that is not the picture its name says is not shown, and is deleted");
+        l = List("file-kind");
+        Check(l.size() == 1 && l[0].pic.empty() && l[0].st.pic == PictureHash(prog) && !PictureOf(frc::Hex(PictureHash(prog)), bytes) &&
+                  !Exists(PicPath(PictureHash(prog))),
+              "picture files: nor is one with the hash of its name that is no picture of the accepted kind");
+    }
+    TestOwnPlace("due", key, place);
+    Check(WaitFor([&] { return BlanksAt(key, place, 1, 4); }, 10) && PiecesAt(place) == 3, "errands: empty pieces left to write at the last exit are written at the next start");
+    {
+        std::string v;
+        int64_t seq = 0, seq1 = 0;
+        Check(MemGet(place, PicSalt(3), v, seq) && seq == 5000 && MemGet(place, PicSalt(1), v, seq1) && seq1 == 5000, "errands: under the number they were given");
+    }
+    {
+        // A friend's status kept by a version of before, read again by this one.
+        std::vector<Friend> l;
+        std::string bytes;
+        const std::string x = frc::Hex(PictureHash(other));
+        Check(WaitFor([&] { return (l = List("upgraded")).size() == 1 && l[0].st.pic == PictureHash(other) && l[0].pic == x; }, 10) &&
+                  PictureOf(x, bytes) && bytes == other && l[0].st.time == 1790000000 && LogFind("picture from=123456789012 hash=" + x.substr(0, 8), " taken") >= 0,
+              "after an update: a status held without its picture is taken once more when the same status names one, and the picture is fetched");
+    }
+    TestOwnPlace("quiet", key, place);
+    Check(WaitFor([&] { return BlanksAt(key, place, 0, 2); }, 10) && PiecesAt(place) == 2 && !StatusAt(key, place, st),
+          "errands: and so for a user who does not share (nothing else is written for that user)");
+    for (const char* name : {"terms", "switch", "off"}) {
+        const std::string n = name;
+        TestOwnPlace(n, key, place);
+        Check(!PictureWanted(n) && WaitFor([&] { return BlanksAt(key, place, 0, 6); }, 10),
+              "file naming a picture, user '" + n + "': every place that may hold a piece is written over");
+        if (n != "off")
+            Check(WaitFor([&] { return StatusAt(key, place, st); }, 10) && st.pic.empty() && st.picSize == 0, "file naming a picture, user '" + n + "': the status names none");
+        else
+            Check(!StatusAt(key, place, st), "file naming a picture, user 'off': no status is written");
+    }
+    TestOwnPlace("keys", key, place);
+    Check(PictureWanted("keys") && WaitFor([&] { return StatusAt(key, place, st); }, 10) && st.pic.empty() && st.picSize == 0,
+          "odd picture keys: a hash, length or place of the wrong size names no picture");
+    std::string key2, place2;
+    TestOwnPlace("size", key2, place2);
+    Check(WaitFor([&] { return StatusAt(key2, place2, st); }, 10) && st.pic.empty(), "odd picture keys: a length out of range names no picture");
+    // (A number at the far end of the range must not stop a picture being shown.)
+    std::string got;
+    Check(SetPicture("size", real) && WaitFor([&] { return StatusAt(key2, place2, st) && st.pic == hash && FetchPicture(key2, place2, hash, real.size(), got); }, 10),
+          "odd picture keys: a number at the end of the range does not stop a picture being shown");
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    TestOwnPlace("odd", key, place);
+    Check(PiecesAt(place) == 0 && PiecesAt(place2) == 6 && LogCount(kStatusLine, kNamedMark) >= 1,
+          "errands: those that are not what the module writes write nothing");
+    {
+        // The picture named in the file and never handed over: named at
+        // first, as after every start, then taken back.
+        TestOwnPlace("unbacked", key, place);
+        const std::string mark = kNamedMark + frc::Hex(PictureHash(other).substr(0, 4));
+        Check(PictureWanted("unbacked") && WaitFor([&] { return LogFind(kStatusLine, mark) >= 0; }, 10),
+              "picture never handed over: the status names the picture of before at first");
+        Check(WaitFor([&] { return StatusAt(key, place, st) && st.pic.empty() && st.picSize == 0 && BlanksAt(key, place, 0, 6); }, 15),
+              "picture never handed over: after pictureWaitSeconds the status names none and its places are written over");
+        ben::Val now;
+        Check(ReadDat(now) && now.Get("unbacked") && !now.Get("unbacked")->Get("ph") && !now.Get("unbacked")->Get("pd") && PictureWanted("unbacked"),
+              "picture never handed over: nor does the file name it any more (the user may still show one)");
+        std::string got2;
+        Check(SetPicture("unbacked", other) && WaitFor([&] { return StatusAt(key, place, st) && st.pic == PictureHash(other) && FetchPicture(key, place, st.pic, other.size(), got2); }, 10) &&
+                  BlanksAt(key, place, 2, 6),
+              "picture never handed over: handed over later, it is shown again");
+    }
+    {
+        TestOwnPlace("keys", key, place);
+        Check(PiecesAt(place) == 0, "odd picture keys: nothing is written at that user's picture places");
+    }
+    Shutdown();
+    return failed;
+}
+
+// "--pic-offline": the module as a test run of the menu has it (no thread, no
+// network, no disk), with a made-up friend and picture.
+int PicOffline() {
+    using namespace friends;
+    Init(".", true);
+    const std::string small = Pic(kPicSmall), x = frc::Hex(PictureHash(small)), y(32, '0');
+    Friend f;
+    f.code = "123456789012";
+    f.st.nick = "Amiga";
+    f.known = true;
+    f.pic = x;
+    TestAddFriend("U", f);
+    std::string got;
+    Check(List("U").size() == 1 && List("U")[0].pic == x && !PictureOf(x, got), "offline: a made-up friend names a picture; none is held yet");
+    const unsigned v = Version();
+    TestSetPicture(x, small);
+    Check(PictureOf(x, got) && got == small && Version() != v, "offline: the bytes given for a name are what PictureOf answers");
+    TestSetPicture(y, "not a picture");
+    Check(PictureOf(y, got) && got == "not a picture", "offline: as they are, checked by nothing (the page must cope with bytes that do not decode)");
+    TestSetPicture("xyz", small);
+    TestSetPicture(x + "00", small);
+    TestSetPicture(y, std::string(kPicMaxBytes + 1, 'x'));
+    Check(!PictureOf("xyz", got) && !PictureOf(x + "00", got) && PictureOf(y, got) && got == "not a picture", "offline: a name that is not 32 hex digits, or bytes too long, change nothing");
+    TestSetPicture(x, "");
+    Check(!PictureOf(x, got) && PictureOf(y, got), "offline: empty bytes take a picture away");
+    Shutdown();
+    Check(!Exists(PicPath(PictureHash(small))) && !Exists("friendpics/notes.txt") && !Exists("friends.dat"), "offline: nothing is written to disk");
+    return failed;
+}
+
+// Runs this program again with one argument; what it prints goes where ours does.
+int RunSelf(const std::string& self, const char* arg) {
+    fflush(stdout);
+#ifdef _WIN32
+    // (The command processor takes off the outermost pair of quotes.)
+    const std::string cmd = "\"\"" + self + "\" " + arg + "\"";
+#else
+    const std::string cmd = "\"" + self + "\" " + arg;
+#endif
+    return system(cmd.c_str());
+}
+
+void Stored(const std::string& self) {
+    remove("friends.dat");
+    CleanPics({"friendpics/notes.txt"});
+    Check(RunSelf(self, "--pic-offline") == 0, "offline: a made-up friend with a made-up picture (run --pic-offline)");
+    Check(RunSelf(self, "--dat-old") == 0, "friends.dat: a file of before the terms and the switch were kept (run --dat-old)");
+    Check(RunSelf(self, "--dat-new") == 0, "friends.dat: the file that run wrote, at the next start (run --dat-new)");
+    Check(RunSelf(self, "--dat-odd") == 0, "friends.dat: a file with values that are not the module's (run --dat-odd)");
+    remove("friends.dat");
+    Check(RunSelf(self, "--dat-pic1") == 0, "friends.dat: two friends, one shows a picture (run --dat-pic1)");
+    Check(RunSelf(self, "--dat-pic2") == 0, "friends.dat: the next start on that file (run --dat-pic2)");
+    Check(RunSelf(self, "--dat-pic3") == 0, "friends.dat: errands and picture keys that are not the module's (run --dat-pic3)");
+    remove("friends.dat");
+    remove("friends.dat.tmp");
+    CleanPics({"friendpics/notes.txt", PicPath(friends::PictureHash("not this")), PicPath(friends::PictureHash("too long")),
+               PicPath(friends::PictureHash("half")) + ".tmp"});
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc >= 2) {
+        const std::string arg = argv[1];
+        const int bad = arg == "--dat-old"    ? DatOld()
+                        : arg == "--dat-new"  ? DatNew()
+                        : arg == "--dat-odd"  ? DatOdd()
+                        : arg == "--dat-pic1" ? DatPic1()
+                        : arg == "--dat-pic2" ? DatPic2()
+                        : arg == "--dat-pic3" ? DatPic3()
+                        : arg == "--pic-offline" ? PicOffline()
+                                              : -1;
+        if (bad < 0) printf("usage: friends_test   (no arguments)\n");
+        return bad ? 1 : 0;
+    }
     Hashes();
     Cipher();
     Signatures();
@@ -734,6 +2561,8 @@ int main() {
     Bep44();
     Bencode();
     Formats();
+    Pictures();
+    Stored(argv[0]);
     Protocol();
     printf("%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
