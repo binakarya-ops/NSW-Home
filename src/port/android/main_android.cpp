@@ -873,7 +873,7 @@ std::string LaunchGame(const std::string& id) {
     if (per != cfg.perGame.end() && cfg.emulators.count(per->second)) emuId = per->second;
     if (!cfg.emulators.count(emuId)) {
         if (cfg.emulators.empty()) return "NO_EMULATOR";
-        emuId = cfg.emulators.begin()->first;
+        emuId = FallbackEmu();
     }
     const Target* target = FindTarget(emuId);
     std::string package = port::Utf8(cfg.emulators[emuId]), label;

@@ -71,6 +71,21 @@ std::wstring FriendText(const std::string& utf8, size_t maxChars) {
     lang::Ignore(out); // their words, not the menu's: never translated or reported
     return out;
 }
+// A game someone else named: the title this library has for it when the game
+// is here too (their menu may be in another language), else their words.
+std::wstring FriendGame(const std::string& titleId, const std::string& theirs) {
+    if (titleId.size() == 16)
+        for (const auto& g : games) {
+            if (g.pc || g.titleId.size() != 16 || g.name.empty()) continue;
+            bool same = true;
+            for (size_t i = 0; i < 16 && same; i++)
+                same = tolower(static_cast<unsigned char>(g.titleId[i])) == tolower(static_cast<unsigned char>(titleId[i]));
+            if (!same) continue;
+            lang::Ignore(g.name);
+            return g.name;
+        }
+    return FriendText(theirs, 60);
+}
 std::wstring NickText(const std::string& nick) {
     std::wstring n = FriendText(nick, 20);
     return n.empty() ? std::wstring(L"Usuario") : n;
@@ -169,7 +184,7 @@ FLine FriendLine(const friends::Friend& f, bool reading = true) {
     const int64_t t = friends::UnixNow();
     if (!f.known) return {L"Desconectado", L"", false};
     if (reading && friends::Online(f, t)) {
-        if (f.st.state == friends::Playing) return {L"Jugando a", FriendText(f.st.game, 60), true};
+        if (f.st.state == friends::Playing) return {L"Jugando a", FriendGame(f.st.gameId, f.st.game), true};
         return {L"En el menú", L"", true};
     }
     return {L"Desconectado", FriendAgo((std::max)(int64_t{0}, t - f.seen)), false};
@@ -959,7 +974,7 @@ std::vector<URow> FriendProfileRows(int u, const friends::Friend& f) {
     for (const auto& g : f.st.games) {
         if (!f.known) break;
         URow r;
-        r.label = FriendText(g.name, 60);
+        r.label = FriendGame(g.id, g.name);
         r.value = g.seconds < 60 ? std::wstring(L"Menos de 1 min") : PlayTime(g.seconds);
         const std::wstring label = r.label, value = r.value;
         r.act = [label, value, nick] { Info(label + L"\n\nTiempo de juego de " + nick + L": " + value); };

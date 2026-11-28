@@ -1037,6 +1037,24 @@ void TestRyuMade(const std::wstring& work) {
     r = padcfg::ApplyRyujinx(file, {usb1, Anonymous(2, Kind::JoyConPair)});
     Slurp(file, now);
     Check(r.ok && r.changed && now.find(kDsUsb) < now.find("\"Player1\"") && Count(now, "\"Player2\"") == 1, "the pad in hand instead: it is Player1, the Joy-Con entry Player2");
+    // The same when the entry is one of SDL's own for a Joy-Con (a single one, or the pair SDL joins into one pad).
+    for (const char* id : {"0-00000003-057e-0000-0620-000000006801", "0-00000003-057e-0000-0820-000000006801"}) {
+        original = RyuFile({{"GamepadSDL2", id, "Player1"}, {"GamepadSDL2", kDsUsb, "Player2"}});
+        Spit(file, original);
+        r = padcfg::ApplyRyujinx(file, {Anonymous(1, Kind::JoyConPair), usb2});
+        Slurp(file, now);
+        Check(r.ok && !r.changed && now == original, std::string("Joy-Con with an entry of SDL's (") + id + ") at Player1, a pad at Player2: both stay");
+        r = padcfg::ApplyRyujinx(file, {usb1, Anonymous(2, Kind::JoyConPair)});
+        Slurp(file, now);
+        Check(r.ok && r.changed && now.find(kDsUsb) < now.find("\"Player1\"") && Count(now, "\"Player2\"") == 1, "... the pad in hand instead: it is Player1, the Joy-Con entry Player2");
+    }
+    // A Pro Controller's entry is not a Joy-Con's: with that pad away, Player1 is not kept for the Joy-Con.
+    original = RyuFile({{"GamepadSDL2", "0-00000003-057e-0000-0920-000000006803", "Player1"}, {"GamepadSDL2", kDsUsb, "Player2"}});
+    Spit(file, original);
+    r = padcfg::ApplyRyujinx(file, {Anonymous(1, Kind::JoyConPair), usb2});
+    Slurp(file, now);
+    Check(r.ok && r.changed && now.find(kDsUsb) < now.find("\"Player1\"") && Count(now, "\"Player2\"") == 1,
+          "Joy-Con without an entry, an absent Pro Controller's at Player1: the configured pad takes Player1");
 
     // A DualShock 4 takes the DualSense's entry (same sort of pad); its id is
     // SDL's for it, name part included.

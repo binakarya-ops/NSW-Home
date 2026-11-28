@@ -86,6 +86,10 @@ void RecordTo(const std::wstring& file);
 void RecordFromEnv();
 // A text that is data, not NSW-Home's wording (a game's or a user's name): not to be reported.
 void Ignore(const std::wstring& s);
+// A name somebody gave to something (an install of an emulator): besides not being reported, it
+// is drawn as it was typed, alone or as a part of a pattern ("Eden (nightly)" is not a text in
+// brackets to set the language's way). A text the table has a line for stays wording.
+void Name(const std::wstring& s);
 
 // ---- line breaking
 // The places a line of text may be broken: at spaces, and in Chinese and Japanese text, which

@@ -235,7 +235,7 @@ bool EmuIsCustom(const std::string& id) {
 std::wstring EmuName(const std::string& id) {
     auto it = emuNames.find(id);
     if (it != emuNames.end()) {
-        lang::Ignore(it->second); // made for an install or typed by the user: not the menu's wording
+        lang::Name(it->second); // made for an install or typed by the user: not the menu's wording
         return it->second;
     }
     const EmuDef* e = FindEmu(id);
@@ -253,6 +253,13 @@ std::vector<std::string> ConfiguredEmus() {
         return InstallNumber(a) < InstallNumber(b);
     });
     return ids;
+}
+
+std::string FallbackEmu() {
+    for (const EmuDef* d : EmuDefs())
+        if (cfg.emulators.count(d->id)) return d->id;
+    // (An id nothing answers to, from a file edited by hand: a start says so.)
+    return cfg.emulators.empty() ? std::string() : cfg.emulators.begin()->first;
 }
 
 bool EmuKindConfigured(const std::string& kind) {
@@ -587,9 +594,8 @@ std::wstring EmuFiles(const EmuDef& e) {
 const EmuDef& MainEmu() {
     const EmuDef* e = FindEmu(cfg.defaultEmu);
     if (e && cfg.emulators.count(e->id)) return *e;
-    for (const EmuDef* d : EmuDefs())
-        if (cfg.emulators.count(d->id)) return *d;
-    return kEmus[0];
+    e = FindEmu(FallbackEmu());
+    return e ? *e : kEmus[0];
 }
 
 // The same, for what only the Ryujinx family has (its game list's folders and
@@ -1834,6 +1840,25 @@ std::string SetEmulatorData(const std::string& id, const std::wstring& dataDir) 
     return {};
 }
 
+std::string SetEmulatorProgram(const std::string& id, const std::wstring& exe) {
+    const EmuDef* def = FindEmu(id);
+    auto it = cfg.emulators.find(id);
+    if (!def || it == cfg.emulators.end()) return "IO";
+    if (!IsFile(exe)) return "PC_MISSING";
+    const std::string same = EmulatorWithExe(exe);
+    if (same == id) return {};
+    if (!same.empty()) return "EMU_EXISTS";
+    if (IdentifyExe(exe).id != (EmuIsCustom(id) ? std::string() : EmuKind(id))) return "NOT_SAME";
+    const std::wstring before = EmuDataDir(*def);
+    it->second = exe;
+    // With a data folder of its own beside the new program, who the first
+    // user is there is decided again, as for a newly added one.
+    if (_wcsicmp(before.c_str(), EmuDataDir(*def).c_str()))
+        for (User& u : cfg.users) u.emu.erase(id);
+    InstallAdded(id);
+    return {};
+}
+
 void RenameEmulator(const std::string& id, const std::wstring& name) {
     if (name.empty() || !FindEmu(id)) return;
     if (EmuInstall* in = InstallOf(id)) SetInstallName(*in, name);
@@ -2300,6 +2325,14 @@ std::string NowIso() {
 }
 
 void LoadConfig() {
+    // Read again in the same run (data brought from a folder, everything
+    // erased): the installs and names of the configuration being replaced go
+    // with it. Entries stay in the list, since their `def` may be pointed at.
+    {
+        std::lock_guard<std::mutex> hold(installsLock);
+        for (auto& in : installs) in.gone = true;
+    }
+    emuNames.clear();
     Json j;
     bool fresh = !LoadJson(DataDir() + L"\\config.json", j) || j.type != Json::Obj;
     if (fresh) FirstRun();
@@ -2366,6 +2399,10 @@ void LoadConfig() {
     // its own identity, once.
     const bool renamed = !fresh && j.number("emuIdent", 0) < 1;
     if (renamed) ReIdentify();
+    // A default that is not configured (the file comes back from version
+    // 0.1.0, which drops the installs it does not know but keeps the default's
+    // id; or it was edited by hand): the one everything would fall back to.
+    if (!cfg.emulators.empty() && !cfg.emulators.count(cfg.defaultEmu)) cfg.defaultEmu = FallbackEmu();
     size_t before = cfg.users.size();
     if (cfg.users.empty()) {
         // One user, with no name and a plain picture (the assistant offers
@@ -2632,10 +2669,12 @@ std::vector<Game> ScanLibrary() {
             g.names.clear();
             for (const nsw::Title::Names& n : t.all) g.names.push_back({n.lang, n.name, n.publisher});
             icons = t.iconLangs;
-            iconLanguage = t.iconLang;
             marked = true;
-            if (!t.icon.empty())
-                WriteAll(DataDir() + L"\\icons\\" + Widen(t.titleId) + L".jpg", t.icon.data(), t.icon.size());
+            // The icon file may be open (the menu is drawing it) and then cannot
+            // be replaced: the language it is in stays the one written down, so
+            // that the next search asks for it again.
+            if (t.icon.empty() || WriteAll(DataDir() + L"\\icons\\" + Widen(t.titleId) + L".jpg", t.icon.data(), t.icon.size()))
+                iconLanguage = t.iconLang;
             return {};
         };
 
@@ -2815,7 +2854,13 @@ std::vector<std::wstring> ListScreenshots() {
         dirs.push_back(std::wstring(pics) + L"\\Ryujinx");
         CoTaskMemFree(pics);
     }
-    for (const EmuDef* e : EmuDefs()) dirs.push_back(EmuDataDir(*e) + L"\\screenshots");
+    // Installs that share a data folder share its pictures: each folder once.
+    for (const EmuDef* e : EmuDefs()) {
+        const std::wstring d = EmuDataDir(*e) + L"\\screenshots";
+        bool have = false;
+        for (const auto& o : dirs) have = have || !_wcsicmp(o.c_str(), d.c_str());
+        if (!have) dirs.push_back(d);
+    }
 
     std::vector<std::pair<uint64_t, std::wstring>> found;
     for (const auto& d : dirs)
@@ -2837,7 +2882,7 @@ std::string GameEmulator(const std::string& gameId) {
     std::string emuId = cfg.defaultEmu;
     auto per = cfg.perGame.find(gameId);
     if (per != cfg.perGame.end() && cfg.emulators.count(per->second)) emuId = per->second;
-    if (!cfg.emulators.count(emuId)) emuId = cfg.emulators.empty() ? std::string() : cfg.emulators.begin()->first;
+    if (!cfg.emulators.count(emuId)) emuId = FallbackEmu();
     return emuId;
 }
 

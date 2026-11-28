@@ -85,6 +85,28 @@ check "an XInput pad started the game, the configured pad is second: that one st
 run ryujinx 0 "" "pro ds5"
 check "a Pro Controller (only a Sony pad is set up): the same" "untouched(r'$(W "$RY")')"
 
+echo "Ryujinx: Joy-Con set up as Player1 (the menu cannot tell a Joy-Con from its entry), a DualSense as Player2"
+JCL=0-00000003-057e-0000-0620-000000006801
+py ryu "$(W "$RY")" "$JCL=Player1" "$RUSB=Player2"
+run ryujinx - "" "jc ds5"
+check "nobody pressed anything: the Joy-Con keep Player1, nothing written" "untouched(r'$(W "$RY")')"
+run ryujinx 0 "" "jc ds5"
+check "the game started with the Joy-Con: the same" "untouched(r'$(W "$RY")')"
+run ryujinx 0 "" "jcl ds5"
+check "... with a single left Joy-Con: the same" "untouched(r'$(W "$RY")')"
+run ryujinx 2 "" "jc ds5" # (the pair is two of the made-up pads)
+check "the game started with the DualSense: it is Player1, the Joy-Con entry Player2" "ryu(r'$(W "$RY")') == {'$RUSB': 'Player1', '$JCL': 'Player2'}"
+
+echo "Ryujinx: a settings file that cannot be replaced (read-only)"
+py ryu "$(W "$RY")" "$RUSB=Player1"
+attrib +R "$(W "$RY")"
+run ryujinx 0 "" "ds5bt"
+attrib -R "$(W "$RY")"
+check "the file is as it was" "asseed(r'$(W "$RY")')"
+if [ -e "$RY.dockside-tmp" ]; then bad "a temporary file was left beside it"; else ok "nothing is left beside it but the copy of the original"; fi
+if [ "$(attrib "$(W "$RY.dockside-backup")" | cut -c1-12 | tr -d ' A')" = "" ]; then ok "... which is not read-only itself"; else bad "the copy of the original was left read-only"; fi
+rm -f "$RY.dockside-backup"
+
 echo "Ryubing: a game with settings of its own"
 OWN="$T/appdata/Ryujinx/games/0100abcd12340000/Config.json"
 py ryu "$(W "$RY")" "$RUSB=Player1" "$RBT=Player2"
