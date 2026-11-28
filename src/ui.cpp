@@ -9524,13 +9524,8 @@ bool DebugPadRows(const std::wstring& name) {
 // need two translations in two places, and text that is built from parts the
 // table has no pattern for (tools/lang_missing.py lists what is left).
 
-// The language a config with none has: Spanish when it was written before
-// NSW-Home had languages (its first-start assistant has been through: the
-// owner's own), English (United States) for a new install.
 std::string LangCode() {
-    auto it = cfg.console.find("system.language");
-    if (it != cfg.console.end() && lang::Find(it->second) >= 0) return it->second;
-    return cfg.setupDone ? "EUes" : "USen";
+    return MenuLanguage();
 }
 
 const std::wstring& LangText(const std::wstring& s) {
@@ -9570,6 +9565,30 @@ void LangToEmulator(const lang::Language& l) {
         }
 }
 
+// Games' names are data, not NSW-Home's wording: never reported as missing.
+void LangIgnoreGames() {
+    for (const Game& g : games) {
+        lang::Ignore(g.name);
+        lang::Ignore(g.publisher);
+    }
+}
+
+// The games take the titles they have in the menu's language, at once and
+// from what is already known of them; the game under the cursor stays the
+// one it was although the row is put in order again. Then a search brings
+// the icons of that language (it reads only the dumps of the games that have
+// another icon for it). While a search is running none is started here:
+// OnLibraryChanged does this again when its result is not in the menu's
+// language.
+void LangToGames() {
+    const std::string selected = gi >= 0 && gi < static_cast<int>(games.size()) ? games[gi].id : std::string();
+    if (!RetitleGames(games)) return;
+    LangIgnoreGames();
+    for (int k = 0; k < static_cast<int>(games.size()); k++)
+        if (games[k].id == selected) gi = k;
+    if (!scanning) RescanAsync();
+}
+
 // `firstStart`: as the console's first start does, the language also brings
 // its region's clock (12-hour in the United States).
 void LangChoose(int i, bool firstStart) {
@@ -9580,6 +9599,7 @@ void LangChoose(int i, bool firstStart) {
     SaveConfig();
     LangApply();
     LangToEmulator(l);
+    LangToGames();
 }
 
 std::vector<std::wstring> LangNames() {
@@ -9619,6 +9639,7 @@ bool DebugLang(const std::wstring& name) {
         cfg.console["system.language"] = lang::All()[i].code;
         if (noFirmware) lang::Use(i, L"", L"");
         else LangApply();
+        LangToGames();
         DebugGoto(name.substr(colon + 1));
         cfg.clock24 = lang::All()[i].clock24;
         return true;
@@ -17659,6 +17680,10 @@ bool Animating() {
 }
 
 void OnLibraryChanged() {
+    // A search that began before the menu changed language brings the titles
+    // of the old one.
+    if (LibraryLanguageStale()) LangToGames();
+    LangIgnoreGames();
     if (selectFirstAfterScan) {
         gi = 0;
         homeScroll = 0;

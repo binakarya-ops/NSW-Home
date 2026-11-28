@@ -1,6 +1,7 @@
 // Settings, emulator detection and the game library.
 #include "app.h"
 #include "content.h"
+#include "lang.h"
 #include "nsw.h"
 #include "padcfg.h"
 #include "padwish.h"
@@ -10,6 +11,7 @@
 #include <wincrypt.h>
 #include <shlobj.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2055,8 +2057,69 @@ void SaveConfig() {
     WriteAll(DataDir() + L"\\config.json", o.data(), o.size());
 }
 
+// The language a config with none has: Spanish when it was written before
+// NSW-Home had languages (its first-start assistant has been through: the
+// owner's own), English (United States) for a new install.
+std::string MenuLanguage() {
+    auto it = cfg.console.find("system.language");
+    if (it != cfg.console.end() && lang::Find(it->second) >= 0) return it->second;
+    return cfg.setupDone ? "EUes" : "USen";
+}
+
+namespace {
+
+// The language the latest search picked titles for, as a dump numbers them; -1 before any.
+std::atomic<int> scanLanguage{-1};
+
+// The menu's language as a dump numbers them.
+int TitleLanguage() {
+    const int i = lang::Find(MenuLanguage());
+    const int n = i < 0 ? -1 : nsw::LanguageIndex(lang::All()[i].ryujinx);
+    return n < 0 ? 0 : n;
+}
+
+// A game's title and publisher for a console whose order of languages is `order`.
+void PickTitle(Game& g, const std::vector<int>& order) {
+    std::vector<int> have;
+    for (const Game::Names& n : g.names) have.push_back(n.lang);
+    const int pick = nsw::PickLanguage(order, have);
+    for (const Game::Names& n : g.names)
+        if (n.lang == pick) {
+            g.name = n.name;
+            g.publisher = n.publisher;
+        }
+}
+
+// Latest session first; games never played, by name.
+void SortGames(std::vector<Game>& list) {
+    std::stable_sort(list.begin(), list.end(), [](const Game& a, const Game& b) {
+        if (a.last != b.last) return a.last > b.last;
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+}
+
+} // namespace
+
+bool RetitleGames(std::vector<Game>& list) {
+    const std::vector<int> order = nsw::LanguageOrder(TitleLanguage());
+    bool any = false;
+    for (Game& g : list) {
+        if (g.names.empty()) continue;
+        PickTitle(g, order);
+        any = true;
+    }
+    if (any) SortGames(list);
+    return any;
+}
+
+bool LibraryLanguageStale() {
+    return scanLanguage.load() != TitleLanguage();
+}
+
 std::vector<Game> ScanLibrary() {
     // Snapshot what the scan needs so the UI thread can keep using cfg.
+    const int titleLanguage = TitleLanguage();
+    const std::vector<int> order = nsw::LanguageOrder(titleLanguage);
     const std::vector<std::wstring> dirs = cfg.gameDirs;
     const std::map<std::string, Played> played = cfg.played;
     const std::vector<PcGame> programs = cfg.pcGames;
@@ -2081,7 +2144,15 @@ std::vector<Game> ScanLibrary() {
     for (const auto& d : dirs) walk(d, 2);
 
     // Cache of what was read from each dump, keyed by path; an entry is reused
-    // while the file's size and modification time are unchanged.
+    // while the file's size and modification time are unchanged. An entry
+    // marked "v": 2 holds the title in every language the dump has ("names":
+    // [language, title, publisher]...), the languages it has an icon in
+    // ("icons") and the one the icon file was written from ("iconLang"), so
+    // the menu can change language without opening a dump, unless the game has
+    // another icon for the new language. "name" and "publisher" are the pick
+    // at the time of writing: all that a version from before the mark reads.
+    // Such a version wrote the Spanish title whatever the menu's language, and
+    // writes no mark: its entries are read from the dump once more.
     const std::wstring cachePath = DataDir() + L"\\library.json";
     Json cache;
     LoadJson(cachePath, cache);
@@ -2096,7 +2167,32 @@ std::vector<Game> ScanLibrary() {
         g.file = f.file;
         g.size = f.size;
         size_t slash = f.file.find_last_of(L'\\');
-        g.name = f.file.substr(slash + 1, f.file.size() - slash - 5);
+        const std::wstring fileName = f.file.substr(slash + 1, f.file.size() - slash - 5);
+        g.name = fileName;
+
+        std::vector<int> icons; // the languages the dump has an icon in
+        int iconLanguage = -1;  // the one icons\<title id>.jpg was written from
+        bool marked = false;    // the entry holds every language ("v": 2)
+        // Reads the dump: the title, publisher and icon of the menu's
+        // language. Returns the error and leaves the game as it was when it
+        // cannot be read.
+        auto read = [&]() -> std::string {
+            nsw::Title t;
+            std::string err;
+            if (!nsw::ReadTitle(f.file, keys, order, t, err)) return err.empty() ? "READ_FAILED" : err;
+            g.titleId = t.titleId;
+            g.name = t.name.empty() ? fileName : t.name;
+            g.publisher = t.publisher;
+            g.version = t.version;
+            g.names.clear();
+            for (const nsw::Title::Names& n : t.all) g.names.push_back({n.lang, n.name, n.publisher});
+            icons = t.iconLangs;
+            iconLanguage = t.iconLang;
+            marked = true;
+            if (!t.icon.empty())
+                WriteAll(DataDir() + L"\\icons\\" + Widen(t.titleId) + L".jpg", t.icon.data(), t.icon.size());
+            return {};
+        };
 
         const Json* hit = cache.get(key.c_str());
         if (hit && static_cast<uint64_t>(hit->number("size", 0)) == f.size && hit->s("mtime") == std::to_string(f.mtime)) {
@@ -2105,29 +2201,50 @@ std::vector<Game> ScanLibrary() {
             g.publisher = Widen(hit->s("publisher"));
             g.version = Widen(hit->s("version"));
             g.error = hit->s("error");
+            if (!g.error.empty()) {
+                // A dump that could not be read: the same in every language.
+            } else if (hit->number("v", 0) == 2) {
+                marked = true;
+                if (const Json* names = hit->get("names"))
+                    for (const Json& n : names->arr)
+                        if (n.arr.size() == 3 && n.arr[0].type == Json::Num)
+                            g.names.push_back({static_cast<int>(n.arr[0].num), Widen(n.arr[1].str), Widen(n.arr[2].str)});
+                if (const Json* list = hit->get("icons"))
+                    for (const Json& n : list->arr)
+                        if (n.type == Json::Num) icons.push_back(static_cast<int>(n.num));
+                iconLanguage = static_cast<int>(hit->number("iconLang", -1));
+                PickTitle(g, order);
+                // The icon is in another language than the one this menu
+                // would get: only the dump has the right one. If it cannot be
+                // read now the old icon stays, and is asked for again next time.
+                if (!keys.empty() && nsw::PickLanguage(order, icons) != iconLanguage) read();
+            } else if (!keys.empty()) {
+                // Written before titles followed the menu's language. Without
+                // keys, or if the dump cannot be read now, the entry is kept
+                // as it is (and unmarked) rather than lost.
+                read();
+            }
         } else if (keys.empty()) {
             g.error = "NO_KEYS";
         } else {
-            nsw::Title t;
-            std::string err;
-            // Spanish, Latin American Spanish, then English.
-            if (nsw::ReadTitle(f.file, keys, {6, 5, 0, 1}, t, err)) {
-                g.titleId = t.titleId;
-                if (!t.name.empty()) g.name = t.name;
-                g.publisher = t.publisher;
-                g.version = t.version;
-                if (!t.icon.empty())
-                    WriteAll(DataDir() + L"\\icons\\" + Widen(t.titleId) + L".jpg", t.icon.data(), t.icon.size());
-            } else {
-                g.error = err.empty() ? "READ_FAILED" : err;
-            }
+            g.error = read();
         }
         // A missing-keys failure is retried next time; everything else is cached.
         if (g.error != "NO_KEYS") {
             newCache += "  " + Quote(key) + ": {\"size\": " + std::to_string(f.size) + ", \"mtime\": " +
                         Quote(std::to_string(f.mtime)) + ", \"titleId\": " + Quote(g.titleId) + ", \"name\": " +
                         Quote(g.name) + ", \"publisher\": " + Quote(g.publisher) + ", \"version\": " +
-                        Quote(g.version) + ", \"error\": " + Quote(g.error) + "},\n";
+                        Quote(g.version) + ", \"error\": " + Quote(g.error);
+            if (marked) {
+                newCache += ", \"v\": 2, \"names\": [";
+                for (size_t i = 0; i < g.names.size(); i++)
+                    newCache += (i ? ", [" : "[") + std::to_string(g.names[i].lang) + ", " + Quote(g.names[i].name) + ", " +
+                                Quote(g.names[i].publisher) + "]";
+                newCache += "], \"icons\": [";
+                for (size_t i = 0; i < icons.size(); i++) newCache += (i ? ", " : "") + std::to_string(icons[i]);
+                newCache += "], \"iconLang\": " + std::to_string(iconLanguage);
+            }
+            newCache += "},\n";
         }
 
         // A dump of updates or DLC alone is not a game, whatever its name; an
@@ -2185,10 +2302,8 @@ std::vector<Game> ScanLibrary() {
     WriteAll(cachePath, newCache.data(), newCache.size());
     content::SaveCache();
 
-    std::stable_sort(out.begin(), out.end(), [](const Game& a, const Game& b) {
-        if (a.last != b.last) return a.last > b.last;
-        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
-    });
+    SortGames(out);
+    scanLanguage = titleLanguage;
     return out;
 }
 

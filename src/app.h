@@ -113,6 +113,14 @@ struct Game {
     std::wstring args; // pc: see PcGame
     std::string titleId;
     std::wstring name, publisher, version, file;
+    // The title and publisher in every language the dump has them in (`lang`: the dump's own
+    // number for the language); `name` and `publisher` are the menu language's pick of these.
+    // Empty for a game that was not read and for a PC game.
+    struct Names {
+        int lang;
+        std::wstring name, publisher;
+    };
+    std::vector<Names> names;
     uint64_t size = 0;
     std::string last; // most recent session by anyone
     uint64_t seconds = 0;
@@ -159,8 +167,18 @@ void PrepareEmulator(const std::string& emuId, int screenX, int screenY);
 void PlaceEmulatorWindow(const std::string& emuId, int x, int y, int screenWidth, int screenNumber);
 void LoadConfig();
 void SaveConfig();
+// The menu's language as the firmware's code ("USen", "EUes"...): the chosen one, or what a
+// config without one stands for.
+std::string MenuLanguage();
 // Blocking; meant for a worker thread. Does not touch `cfg` except to read it.
+// Titles, publishers and icons are the ones the console would show in the menu's language.
 std::vector<Game> ScanLibrary();
+// Gives every game the title and publisher of the menu's language as it is now, from what the
+// last search read (no file is opened), and puts the list back in order. Icons stay as they
+// are: a new search brings those. False when no game has a title that depends on the language.
+bool RetitleGames(std::vector<Game>& list);
+// The latest search was made for another language than the menu's.
+bool LibraryLanguageStale();
 User& CurUser();
 std::wstring AvatarPath(const std::string& userId);
 // One user's history with a game.
