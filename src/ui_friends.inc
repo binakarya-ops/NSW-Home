@@ -377,7 +377,7 @@ std::wstring FriendLineJoined(const friends::Friend& f) {
 
 // Someone who is not a friend (yet) is the disc of the colour they chose with
 // their initial, or one picked by their code when they use a picture: no
-// picture goes to whoever only has the code.
+// picture goes to whoever only has the code (a friend's does: DrawFriendDisc).
 void DrawPersonDisc(const std::string& code, const std::string& nick, int colour, float cx, float cy, float r) {
     int c = colour;
     if (c < 0) {
@@ -458,8 +458,19 @@ void FriendsCloseSub() {
 // What agreeing to share means; the same words wherever the question comes up.
 std::wstring FriendsConsentText() {
     return L"Quienes tengan tu clave de amigo podrán ver tu apodo\ny el color de tu icono, y enviarte solicitudes de amistad.\n\n"
-           L"Solo los amigos que aceptes verán a qué juegas,\ntu tiempo de juego y si estás conectado.\n\n"
+           L"Solo los amigos que aceptes verán tu imagen de perfil,\na qué juegas, tu tiempo de juego y si estás conectado.\n\n"
            L"Se comparte a través de una red pública entre pares,\nque puede ver tu dirección IP.";
+}
+
+// The user agreed to that text, wherever it was shown: sharing is on, under
+// the terms that name the profile picture (friends::kTermsVersion), and the
+// picture's own switch is on, since the text they agreed to says friends will
+// see it. (Sharing last: nothing goes out under terms older than these.)
+void FriendsAccept(const std::string& owner) {
+    friends::SetTerms(owner, friends::kTermsVersion);
+    friends::SetPictureOn(owner, true);
+    friends::SetSharing(owner, true);
+    FriendsTrace("accepted the text", owner);
 }
 
 // Said once, before anything of the user's leaves the PC; `then` runs if they agree.
@@ -470,7 +481,7 @@ void FriendsConsent(int u, std::function<void()> then) {
     }
     Ask(FriendsConsentText(), {L"Ahora no", L"Aceptar"}, [u, then](int b) {
         if (b != 1 || u >= static_cast<int>(cfg.users.size())) return;
-        friends::SetSharing(cfg.users[u].id, true);
+        FriendsAccept(cfg.users[u].id);
         then();
     });
     dlg.sel = 0; // agreeing to send something off the PC is never the button a stray press lands on
@@ -486,6 +497,80 @@ void FriendsToggleSharing(int u) {
         {L"Cancelar", L"Desactivar"}, [u](int b) {
             if (b == 1 && u < static_cast<int>(cfg.users.size())) friends::SetSharing(cfg.users[u].id, false);
         });
+}
+
+// ---- the picture: its switch, and the question for who agreed before it ------
+// Someone who turned sharing on before pictures went to friends agreed to a
+// text that named the nickname, the disc's colour and the activity, and no
+// picture (friends::Terms below kTermsVersion). Everything they had goes on
+// as it was; the picture stays on the PC until they are asked, once, with a
+// short box: when one of the two friends sections of their page is on screen
+// (after half a second of it, "Ahora no" focused, deaf at first like the
+// question at a start). Either answer is remembered as having seen the terms
+// of now, and the box never comes back; only "Compartir" turns the picture's
+// switch on. A box taken away unanswered (HOME) is no answer: it comes back
+// in another run, and until then the switch row asks the same question.
+// A user who does not share is not asked: turning sharing on shows the whole
+// text, which names the picture.
+
+bool fTermsArmed = false;            // a real start (ui::FirstStart ran), or a test state that asks for the box
+std::vector<std::string> fTermsSeen; // the users the box came up for in this run
+double fTermsCalm = -1;              // since when a friends section has been all there is
+
+bool FriendsPictureShown(int u) {
+    FriendsEnsure();
+    const std::string& id = cfg.users[u].id;
+    return friends::PictureOn(id) && friends::Terms(id) >= friends::kTermsVersion;
+}
+
+void FriendsPictureQuestion(int u) {
+    const std::string id = cfg.users[u].id;
+    Ask(L"Ahora puedes mostrar tu imagen de perfil a tus amigos.\nSolo la verán los amigos que aceptes.\n\n¿Quieres compartirla?",
+        {L"Ahora no", L"Compartir"}, [id](int b) {
+            bool user = false;
+            for (const User& one : cfg.users) user = user || one.id == id;
+            if (!user) return;
+            friends::SetTerms(id, friends::kTermsVersion); // answered, either way
+            if (b == 1) friends::SetPictureOn(id, true);
+            FriendsTrace(b == 1 ? "picture question: Compartir" : "picture question: Ahora no", id);
+        });
+    dlg.sel = 0; // as in FriendsConsent
+}
+
+// The row "Mostrar mi imagen a mis amigos" (there only while the user shares).
+void FriendsTogglePicture(int u) {
+    if (!FriendsSharing(u)) return;
+    const std::string id = cfg.users[u].id;
+    if (friends::Terms(id) < friends::kTermsVersion) {
+        FriendsPictureQuestion(u); // never agreed to showing it: asked first
+        return;
+    }
+    friends::SetPictureOn(id, !friends::PictureOn(id));
+    FriendsTrace("picture switch pressed", id);
+}
+
+void FriendsTermsFrame() {
+    if (!fTermsArmed) return;
+    const int u = pageUser;
+    const bool calm = !stack.empty() && stack.back() == Scr::User && uSub == USub::None && fSub == FSub::None && !dlg.open &&
+                      !entry.open && !picker.open && !trans.on && fade <= 0 && u >= 0 && u < static_cast<int>(cfg.users.size()) &&
+                      userShown >= 0 && (UserSectionIndex("friends") == userShown || UserSectionIndex("add_friend") == userShown);
+    if (!calm || now < fTermsCalm) {
+        fTermsCalm = -1;
+        return;
+    }
+    const std::string id = cfg.users[u].id;
+    if (!friends::Sharing(id) || friends::Terms(id) >= friends::kTermsVersion) return;
+    for (const std::string& seen : fTermsSeen)
+        if (seen == id) return;
+    if (fTermsCalm < 0) fTermsCalm = now;
+    if (now - fTermsCalm < 0.5) { // the page arrives first
+        Touch();
+        return;
+    }
+    fTermsSeen.push_back(id);
+    FriendsPictureQuestion(u);
+    dlg.deafUntil = now + 0.7; // it came up by itself: a press meant for the page is no answer
 }
 
 // ---- the question at a start ------------------------------------------------
@@ -541,7 +626,7 @@ void FriendsStartFrame() {
         if (b != 1) return;
         for (const User& user : cfg.users)
             if (user.id == id) {
-                friends::SetSharing(id, true);
+                FriendsAccept(id); // the same as agreeing anywhere else
                 break;
             }
     });
@@ -1372,6 +1457,7 @@ void FriendsFrame() {
         Touch();
     }
     FriendsStartFrame();
+    FriendsTermsFrame();
 }
 
 // Test states (--shot / --shotseq): made-up friends, one in each state,
@@ -1395,6 +1481,13 @@ void FriendsFrame() {
 //                     the cursor on "1")
 //   friends-found     what the search found, with "Enviar solicitud de amistad"
 //   friends-consent   the consent box
+//   friends-terms     the list of a user who shares since before pictures went to
+//                     friends, with the short question about the picture
+//                     (friends-terms-wait: it comes up by itself, as in a real run,
+//                     once the page has been there for half a second)
+//   friends-add-old   "Añadir un amigo" of such a user, the cursor on "Mostrar mi imagen
+//                     a mis amigos" (off; nothing comes up by itself: A asks the question)
+//   friends-add-pic   the same row of a user who shows the picture (on)
 //   friends-off       the list with sharing turned off
 //   friends-received  "Solicitudes de amistad recibidas" with three waiting
 //                     (friends-received-empty; friends-received-trouble: with both warnings)
@@ -1412,6 +1505,9 @@ void FriendsFrame() {
 //                     friends module about consent and the user's picture written
 //                     down, a line each, in <data>\friends_trace.txt (FriendsTrace);
 //                     friends-tracet:<state>: and the picture made on its own thread
+// In all but friends-terms, friends-terms-wait and friends-add-old a user who
+// shares has agreed to the terms of now, with the picture's switch off
+// (friends-add-pic: on).
 #include "friends_testpics.inc"
 
 bool DebugFriends(const std::wstring& name) {
@@ -1506,6 +1602,10 @@ bool DebugFriends(const std::wstring& name) {
     const bool start = name.rfind(L"friends-start", 0) == 0;
     const bool on = name != L"friends-add" && name != L"friends-consent" && name != L"friends-off" && (!start || name == L"friends-start-on");
     friends::SetSharing(owner, on);
+    const bool oldTerms = name.rfind(L"friends-terms", 0) == 0 || name == L"friends-add-old";
+    friends::SetTerms(owner, on && !oldTerms ? friends::kTermsVersion : 1);
+    friends::SetPictureOn(owner, name == L"friends-add-pic");
+    if (name == L"friends-terms-wait") fTermsArmed = true;
     if (name == L"friends-received-trouble") {
         friends::Trouble tr;
         tr.card = tr.inbox = true;
@@ -1539,8 +1639,10 @@ bool DebugFriends(const std::wstring& name) {
         for (int i = 0; i < static_cast<int>(rows.size()); i++)
             if (rows[i].label == label) userRow = i;
     };
-    if (name == L"friends-list" || name == L"friends-off" || name == L"friends-list-pic" || name == L"friends-pic-bad") {
+    if (name == L"friends-list" || name == L"friends-off" || name == L"friends-list-pic" || name == L"friends-pic-bad" ||
+        name == L"friends-terms" || name == L"friends-terms-wait") {
         section("friends", true);
+        if (name == L"friends-terms") FriendsPictureQuestion(u);
     } else if (name == L"friends-sec" || empty) {
         section("friends", false);
     } else if (name.rfind(L"friends-profile", 0) == 0) {
@@ -1552,7 +1654,7 @@ bool DebugFriends(const std::wstring& name) {
         FriendOpenProfile(list[userRow].code);
     } else if (name.rfind(L"friends-add", 0) == 0 || name == L"friends-consent") {
         section("add_friend", true);
-        rowLabelled(L"Buscar por clave de amigo");
+        rowLabelled(name == L"friends-add-old" || name == L"friends-add-pic" ? L"Mostrar mi imagen a mis amigos" : L"Buscar por clave de amigo");
         if (name == L"friends-consent") FriendsSearch(u);
     } else if (name == L"friends-reqsec") {
         section("add_friend", false);

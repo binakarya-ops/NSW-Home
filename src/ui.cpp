@@ -13425,6 +13425,8 @@ int FriendsOnline(int user);
 bool FriendsSharing(int user);
 void FriendsSearch(int user);
 void FriendsToggleSharing(int user);
+bool FriendsPictureShown(int user);
+void FriendsTogglePicture(int user);
 void FriendsNoteDisc(int user, int colour);
 void FriendsCloseSub();
 void FriendsOpenReceived(int user);
@@ -13729,7 +13731,11 @@ std::vector<URow> UserRows(const std::string& section, int u) {
     auto sharing = [&] {
         head(L"NSW-Home");
         item(L"Compartir mi actividad", FriendsSharing(u) ? L"Activado" : L"Desactivado", [u] { FriendsToggleSharing(u); },
-             L"Quienes tengan tu clave de amigo ven tu apodo y el color de tu icono. Solo tus amigos ven a qué juegas y tu tiempo de juego.");
+             L"Quienes tengan tu clave de amigo ven tu apodo y el color de tu icono. Solo tus amigos ven tu imagen de perfil, a qué juegas y tu tiempo de juego.");
+        // The picture has a switch of its own, there only while the user shares.
+        if (FriendsSharing(u))
+            item(L"Mostrar mi imagen a mis amigos", FriendsPictureShown(u) ? L"Activado" : L"Desactivado", [u] { FriendsTogglePicture(u); },
+                 L"Tus amigos pueden conservar la imagen que ya han recibido.");
     };
 
     if (!cfg.identical) {
@@ -17574,6 +17580,7 @@ void Init() {
 
 void FirstStart() {
     fStartArmed = true; // a real start: the question about sharing may come up on HOME (FriendsStartFrame)
+    fTermsArmed = true; // and the one about the picture on the friends pages (FriendsTermsFrame)
     if (cfg.setupDone) return;
     SetupBegin(true);
     stack = {Scr::Home, Scr::Setup};

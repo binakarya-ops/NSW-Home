@@ -32,7 +32,7 @@ SECTIONS = ["help", "airplane", "brightness", "bluetooth", "internet", "parental
 UPD = ["row", "check", "latest", "newer", "noasset", "none", "offline", "refused", "odd", "fetch", "done", "bad", "ro",
        "locked", "aside", "net", "cancelled", "game"]
 FRIENDS = ["list", "sec", "empty", "profile", "profile:2", "profile:5", "add", "add-on", "add-nf", "add-net", "add-unv", "pad",
-           "found", "consent", "off", "received", "received-empty", "received-trouble", "asker", "sent", "asked", "reqsec",
+           "found", "consent", "terms", "add-old", "add-pic", "off", "received", "received-empty", "received-trouble", "asker", "sent", "asked", "reqsec",
            "home"]
 STATES = (["home", "sys", "settings", "all", "all-open", "album", "album-empty", "pads", "pads-none", "user", "user-rows",
            "user-icon", "user-new", "user-plus", "who", "dialog", "dlg-close", "dlg-power", "dlg-sleep", "dlg-upd",
