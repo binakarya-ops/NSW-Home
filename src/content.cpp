@@ -15,7 +15,7 @@
 #include <system_error>
 
 // Defined in nsw.cpp beside the rest of the dump reader (not in nsw_core.h,
-// which its other users share): the NCAs a .nsp/.xci holds.
+// which its other users share): the NCAs a .nsp/.xci (or .nsz/.xcz) holds.
 namespace nsw {
 namespace core {
 std::vector<Entry> openContainer(const View& file);
@@ -633,6 +633,10 @@ void LoadCacheLocked() {
         d.size = NumU64(e.get("size"));
         d.mtime = NumU64(e.get("mtime"));
         if (const J* er = e.get("error")) d.error = er->s;
+        // (A compressed dump kept without its kind: read again.)
+        if (!e.get("packed") && nsw::IsPackedName(d.file)) continue;
+        d.packed = static_cast<int>(NumU64(e.get("packed")));
+        if (d.packed > 2) d.packed = 0;
         if (const J* ms = e.get("metas"))
             for (const J& m : ms->a) {
                 Meta x;
@@ -863,6 +867,11 @@ bool Probe(const std::wstring& file, const std::wstring& keysDir, Dump& out) {
         d.metas.clear();
         d.error = "INTERNAL";
     }
+    // Which kind of compression, as the library has it: told without keys, and a file named
+    // .nsz / .xcz is a compressed one to an emulator whatever it holds.
+    d.packed = nsw::PackedKind(file);
+    if (d.packed < 0 || d.packed > 2) d.packed = 0;
+    if (!d.packed && nsw::IsPackedName(file)) d.packed = 1;
     // Missing keys may be put right later: such a failure is not remembered.
     if (d.error != "NO_KEYS") {
         std::lock_guard<std::mutex> g(cacheLock);
@@ -884,6 +893,7 @@ void SaveCache() {
         e.o.emplace_back("size", J::num(std::to_string(d.size)));
         e.o.emplace_back("mtime", J::num(std::to_string(d.mtime)));
         e.o.emplace_back("error", J::str(d.error));
+        if (d.packed) e.o.emplace_back("packed", J::num(std::to_string(d.packed)));
         J ms = J::arr();
         for (const Meta& m : d.metas) {
             J x = J::obj();
@@ -935,7 +945,7 @@ std::vector<Dump> Collect(const std::vector<std::wstring>& dirs, int depth, cons
             const std::wstring full = Join(dir, e.name);
             if (e.dir) {
                 if (left > 0) walk(full, left - 1);
-            } else if ((EndsWithI(e.name, L".nsp") || EndsWithI(e.name, L".xci")) && seen.insert(SameKey(full)).second) {
+            } else if (nsw::IsDumpName(e.name) && seen.insert(SameKey(full)).second) {
                 Dump d;
                 Probe(full, keysDir, d);
                 out.push_back(d);

@@ -262,6 +262,54 @@ std::string FallbackEmu() {
     return cfg.emulators.empty() ? std::string() : cfg.emulators.begin()->first;
 }
 
+// Which emulators open compressed dumps (.nsz, .xcz). The one place that says so.
+// `blocks`: a file compressed by blocks (what nsz writes for an .xcz, and for an
+// .nsz with -B); `solid`: one zstd stream (what it writes for an .nsz otherwise).
+// 1 yes, 0 no, -1 not known. Read from each project's sources in November 2026:
+//   Lichii   opens both (src/core/loader/loader.cpp, nsp.cpp; solid ones since
+//            build-228, 2026-11-15, commit 108b3473a9; block ones before that).
+//   Eden     block ones only, and only in builds after 2026-10-26 (commit
+//            58968bd127, "Support block-compressed NSZ and XCZ"; its
+//            crypto/ncz_decompressor.h: "Solid NCZ is not supported"). The stable
+//            0.2.1 opens neither, and a build's age cannot be told here: unknown.
+//   Ryujinx, Ryubing, Kenji-NX   no: a start chooses by extension, .xci, .nsp or
+//            .pfs0, anything else is taken for homebrew (Ryubing
+//            src/Ryujinx/Systems/AppHost.cs, Kenji-NX src/Ryujinx/AppHost.cs).
+//   Suyu, yuzu (and Torzu, which runs under yuzu's name)   no: loader.cpp knows
+//            nro, nso, nca, xci, nsp and kip, and submission_package.cpp opens
+//            "<id>.nca" only.
+//   Citron, Sudachi   not listed: their own trees could not be read (copies of
+//            them have no such loader, users report that Citron opens block ones).
+// An emulator not listed, a program added by hand and every Android app: not
+// known. A wrong "no" keeps a game from starting, a wrong "yes" or "not known"
+// only lets the emulator fail by itself: when in doubt, leave it out.
+namespace {
+const struct {
+    const char* kind;
+    int blocks, solid;
+} kPackedSupport[] = {
+    {"lichii", 1, 1}, {"eden", -1, 0}, {"ryujinx", 0, 0}, {"ryubing", 0, 0},
+    {"kenjinx", 0, 0}, {"suyu", 0, 0},  {"yuzu", 0, 0},
+};
+} // namespace
+
+int EmuOpensPacked(const std::string& id, int packed) {
+    if (packed == 0) return 1;
+    const EmuDef* e = FindEmu(id);
+    if (!e || e->family == 'a' || EmuIsCustom(id)) return -1;
+    const std::string kind = EmuKind(id);
+    for (const auto& p : kPackedSupport)
+        if (kind == p.kind) return packed == 2 ? p.solid : p.blocks;
+    return -1;
+}
+
+std::wstring PackedOpeners(int packed) {
+    std::wstring names;
+    for (const auto& e : kEmus)
+        if (e.family != 'a' && EmuOpensPacked(e.id, packed) == 1) names += (names.empty() ? L"" : L", ") + std::wstring(e.label);
+    return names;
+}
+
 bool EmuKindConfigured(const std::string& kind) {
     for (const auto& kv : cfg.emulators)
         if (!EmuIsCustom(kv.first) && EmuKind(kv.first) == kind) return true;
@@ -2618,12 +2666,16 @@ std::vector<Game> ScanLibrary() {
             std::wstring full = dir + L"\\" + e.name;
             if (e.dir) {
                 if (depth > 0) walk(full, depth - 1);
-            } else if (EndsWithI(e.name, L".nsp") || EndsWithI(e.name, L".xci")) {
+            } else if (nsw::IsDumpName(e.name)) {
                 files.push_back({full, e.size, e.mtime});
             }
         }
     };
     for (const auto& d : dirs) walk(d, 2);
+    // A game there both plain and compressed (.nsz, .xcz) is one game, and the
+    // first file of a title is the one that counts: the plain one, which every
+    // emulator opens.
+    std::stable_partition(files.begin(), files.end(), [](const Found& f) { return !nsw::IsPackedName(f.file); });
 
     // Cache of what was read from each dump, keyed by path; an entry is reused
     // while the file's size and modification time are unchanged. An entry
@@ -2666,6 +2718,7 @@ std::vector<Game> ScanLibrary() {
             g.name = t.name.empty() ? fileName : t.name;
             g.publisher = t.publisher;
             g.version = t.version;
+            g.packed = t.packed;
             g.names.clear();
             for (const nsw::Title::Names& n : t.all) g.names.push_back({n.lang, n.name, n.publisher});
             icons = t.iconLangs;
@@ -2679,12 +2732,14 @@ std::vector<Game> ScanLibrary() {
         };
 
         const Json* hit = cache.get(key.c_str());
-        if (hit && static_cast<uint64_t>(hit->number("size", 0)) == f.size && hit->s("mtime") == std::to_string(f.mtime)) {
+        const bool cached = hit && static_cast<uint64_t>(hit->number("size", 0)) == f.size && hit->s("mtime") == std::to_string(f.mtime);
+        if (cached) {
             g.titleId = hit->s("titleId");
             if (!hit->s("name").empty()) g.name = Widen(hit->s("name"));
             g.publisher = Widen(hit->s("publisher"));
             g.version = Widen(hit->s("version"));
             g.error = hit->s("error");
+            g.packed = static_cast<int>(hit->number("packed", 0));
             if (!g.error.empty()) {
                 // A dump that could not be read: the same in every language.
             } else if (hit->number("v", 0) == 2) {
@@ -2713,12 +2768,18 @@ std::vector<Game> ScanLibrary() {
         } else {
             g.error = read();
         }
+        // Which kind of compression a dump has takes no keys to find out: also
+        // looked at for one that could not be read.
+        if (!cached && !g.error.empty() && nsw::IsPackedName(f.file)) g.packed = nsw::PackedKind(f.file);
+        if (g.packed < 0 || g.packed > 2) g.packed = 0;
+        if (g.packed == 0 && nsw::IsPackedName(f.file)) g.packed = 1;
         // A missing-keys failure is retried next time; everything else is cached.
         if (g.error != "NO_KEYS") {
             newCache += "  " + Quote(key) + ": {\"size\": " + std::to_string(f.size) + ", \"mtime\": " +
                         Quote(std::to_string(f.mtime)) + ", \"titleId\": " + Quote(g.titleId) + ", \"name\": " +
                         Quote(g.name) + ", \"publisher\": " + Quote(g.publisher) + ", \"version\": " +
                         Quote(g.version) + ", \"error\": " + Quote(g.error);
+            if (g.packed) newCache += ", \"packed\": " + std::to_string(g.packed);
             if (marked) {
                 newCache += ", \"v\": 2, \"names\": [";
                 for (size_t i = 0; i < g.names.size(); i++)

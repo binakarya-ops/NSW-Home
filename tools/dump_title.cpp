@@ -1,5 +1,5 @@
 // Test CLI for src/nsw.cpp.
-// Usage: dump_title <file.nsp|file.xci> [outDir] [--keys <dir>] [--lang 6,0]
+// Usage: dump_title <file.nsp|file.xci|file.nsz|file.xcz> [outDir] [--keys <dir>] [--lang 6,0]
 // Prints the title metadata as JSON (UTF-8) and writes the icon to <outDir>\<titleId>.jpg.
 // Default keys dir: %APPDATA%\Ryujinx\system. Default languages: Spanish, AmericanEnglish.
 
@@ -95,7 +95,7 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     if (positional.empty()) {
-        std::fputs("usage: dump_title <file.nsp|file.xci> [outDir] [--keys <dir>] [--lang 6,0]\n", stderr);
+        std::fputs("usage: dump_title <file.nsp|file.xci|file.nsz|file.xcz> [outDir] [--keys <dir>] [--lang 6,0]\n", stderr);
         return 2;
     }
     const std::wstring& file = positional[0];
