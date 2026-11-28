@@ -187,6 +187,11 @@ def main():
     add('good', 'plain [UPD].nsz', pfs0(update(A, 0x10000, t('Plain'), 'solid')), ok(A, 'Plain', packed=2), 2)
     add('good', 'plain [DLC].nsz', pfs0(dlc(A, 1, 'block')), 'ok %016x "" - packed 1' % (A + 0x1001), 1)
 
+    # ---- the other way round (for an emulator that opens one kind only): the update by blocks,
+    # the DLC as one stream
+    add('kinds', 'other [UPD].nsz', pfs0(update(A, 0x20000, t('Plain'), 'block')), ok(A, 'Plain', packed=1), 1)
+    add('kinds', 'other [DLC].nsz', pfs0(dlc(A, 2, 'solid')), 'ok %016x "" - packed 2' % (A + 0x1002), 2)
+
     # ---- one game twice
     H = 0x0100f000000a0000
     add('both', 'twice (a).nsz', pfs0(game(H, t('Twice'), 'solid')), ok(H, 'Twice', packed=2), 2)

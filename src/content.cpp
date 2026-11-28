@@ -633,6 +633,10 @@ void LoadCacheLocked() {
         d.size = NumU64(e.get("size"));
         d.mtime = NumU64(e.get("mtime"));
         if (const J* er = e.get("error")) d.error = er->s;
+        // (A compressed dump kept without its kind: read again.)
+        if (!e.get("packed") && nsw::IsPackedName(d.file)) continue;
+        d.packed = static_cast<int>(NumU64(e.get("packed")));
+        if (d.packed > 2) d.packed = 0;
         if (const J* ms = e.get("metas"))
             for (const J& m : ms->a) {
                 Meta x;
@@ -863,6 +867,11 @@ bool Probe(const std::wstring& file, const std::wstring& keysDir, Dump& out) {
         d.metas.clear();
         d.error = "INTERNAL";
     }
+    // Which kind of compression, as the library has it: told without keys, and a file named
+    // .nsz / .xcz is a compressed one to an emulator whatever it holds.
+    d.packed = nsw::PackedKind(file);
+    if (d.packed < 0 || d.packed > 2) d.packed = 0;
+    if (!d.packed && nsw::IsPackedName(file)) d.packed = 1;
     // Missing keys may be put right later: such a failure is not remembered.
     if (d.error != "NO_KEYS") {
         std::lock_guard<std::mutex> g(cacheLock);
@@ -884,6 +893,7 @@ void SaveCache() {
         e.o.emplace_back("size", J::num(std::to_string(d.size)));
         e.o.emplace_back("mtime", J::num(std::to_string(d.mtime)));
         e.o.emplace_back("error", J::str(d.error));
+        if (d.packed) e.o.emplace_back("packed", J::num(std::to_string(d.packed)));
         J ms = J::arr();
         for (const Meta& m : d.metas) {
             J x = J::obj();
