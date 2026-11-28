@@ -61,6 +61,11 @@ std::vector<std::string> ConfiguredEmus();
 bool EmuKindConfigured(const std::string& kind);
 // The id of the configured install whose program is that file; "" if none.
 std::string EmulatorWithExe(const std::wstring& exe);
+// Whether that install opens a compressed dump of kind `packed` (Game::packed):
+// 1 yes, 0 no, -1 not known (then a start is tried: the emulator says so itself).
+int EmuOpensPacked(const std::string& id, int packed);
+// The names of the emulators of the table that do ("Lichii"), for a message.
+std::wstring PackedOpeners(int packed);
 
 struct Played {
     std::string last; // ISO 8601 UTC
@@ -150,6 +155,10 @@ struct Game {
     std::string ryuLast; // what Ryujinx itself recorded before users existed
     uint64_t ryuSeconds = 0;
     std::string error;
+    // A compressed dump (.nsz, .xcz, or .ncz entries inside): 0 no; 1 yes, by blocks or in a
+    // way that could not be told; 2 yes, with at least one single-stream ("solid") entry.
+    // Not every emulator opens these: see EmuOpensPacked.
+    int packed = 0;
     gfx::Img icon;
 };
 
