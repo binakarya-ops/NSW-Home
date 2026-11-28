@@ -110,7 +110,7 @@ std::unordered_map<std::wstring, Entry> exact;
 std::vector<Pattern> patterns;
 std::unordered_map<std::wstring, std::wstring> memo;
 std::unordered_map<std::wstring, char> memoSrc;
-std::set<std::wstring> missing, ignored;
+std::set<std::wstring> missing, ignored, named;
 // Translations given out lately. Text wrapped by hand is translated whole and then measured and
 // drawn a line at a time: those lines have no entries, and are not missing either.
 std::vector<std::wstring> given;
@@ -458,6 +458,7 @@ bool Lookup(const std::wstring& s, std::wstring& out, char& src) {
         src = e->src;
         return true;
     }
+    if (named.count(s)) return false; // somebody's name for something (Name): as it was typed
     if (ByPattern(s, out, src)) return true;
     // Several lines: each on its own (a title and its text joined by the caller).
     if (s.find(L'\n') != std::wstring::npos) {
@@ -677,6 +678,15 @@ void RecordFromEnv() {
 
 void Ignore(const std::wstring& s) {
     if (ignored.size() < 20000) ignored.insert(s);
+}
+
+void Name(const std::wstring& s) {
+    Ignore(s);
+    if (named.size() < 20000 && named.insert(s).second) {
+        // What was worked out for it before it was known to be a name.
+        memo.erase(s);
+        memoSrc.erase(s);
+    }
 }
 
 namespace {

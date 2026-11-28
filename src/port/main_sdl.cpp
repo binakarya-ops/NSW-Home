@@ -675,15 +675,15 @@ void DetectNativeEmulators() {
         if (configured) continue;
         std::string id = IdentifyEmulator(port::Wide(hit));
         if (id.empty()) id = emu.id;
-        if (cfg.emulators.count(id)) continue;
+        if (EmuKindConfigured(id)) continue; // one of each kind is found; further installs are added by hand
         cfg.emulators[id] = port::Wide(hit);
         changed = true;
         Log("found %s at %s", id.c_str(), hit.c_str());
     }
     if (cfg.defaultEmu.empty())
-        for (const auto& emu : kEmus)
-            if (cfg.emulators.count(emu.id)) {
-                cfg.defaultEmu = emu.id;
+        for (const EmuDef* emu : EmuDefs())
+            if (cfg.emulators.count(emu->id)) {
+                cfg.defaultEmu = emu->id;
                 changed = true;
                 break;
             }
@@ -1069,7 +1069,7 @@ std::string LaunchGame(const std::string& id) {
         if (per != cfg.perGame.end() && cfg.emulators.count(per->second)) emuId = per->second;
         if (!cfg.emulators.count(emuId)) {
             if (cfg.emulators.empty()) return "NO_EMULATOR";
-            emuId = cfg.emulators.begin()->first;
+            emuId = FallbackEmu();
         }
         def = FindEmu(emuId);
         exe = port::NativePath(cfg.emulators[emuId]);
@@ -1081,7 +1081,7 @@ std::string LaunchGame(const std::string& id) {
         Display screen = TargetDisplay();
         // Both only touch an emulator's files where its folders exist; the window
         // place is a request the desktop may overrule (Wayland places windows itself).
-        PrepareEmulator(emuId, screen.bounds.x, screen.bounds.y);
+        PrepareEmulator(emuId, screen.bounds.x, screen.bounds.y, game->titleId);
         PlaceEmulatorWindow(emuId, screen.bounds.x, screen.bounds.y, screen.bounds.w, screen.index);
 
         // The same arguments as on Windows (the user by name or by index, the
