@@ -1626,7 +1626,7 @@ int main(int argc, char** argv) {
     using Clock = std::chrono::steady_clock;
     Clock::time_point start = Clock::now(), last = start;
     int frames = 0;
-    double drawMs = 0, worstMs = 0;
+    double drawMs = 0, worstMs = 0, showMs = 0;
     bool cursorShown = true;
     // The console draws 60 frames a second and so does the menu, however fast
     // the display is: no frame starts before `nextFrame`.
@@ -1639,9 +1639,10 @@ int main(int argc, char** argv) {
         bool foreground = windowVisible && MenuFocused();
         bool render = windowVisible && (forceForeground || !(flags & SDL_WINDOW_MINIMIZED)) &&
                       (foreground || ui::Animating() || redrawOnce);
-        // An active menu is paced by the display. Hidden behind a game it
-        // wakes 10 times a second for the Guide button and the emulator;
-        // otherwise it idles until something happens.
+        // An active menu runs 60 times a second (below). Hidden behind a game
+        // it wakes 10 times a second for the Guide button and the emulator;
+        // otherwise it idles until something happens, and an event wakes it
+        // at once.
         if (!render) {
             SDL_WaitEventTimeout(nullptr, gamePid ? 100 : 250);
         } else if (!stepping) {
@@ -1693,12 +1694,15 @@ int main(int argc, char** argv) {
             float dt = std::chrono::duration<float>(now - last).count();
             last = now;
             FitToWindow();
+            const Clock::time_point began = Clock::now();
             ui::Draw(std::chrono::duration<double>(now - start).count(), (std::min)(dt, 0.1f));
             gfx::End();
-            double ms = std::chrono::duration<double, std::milli>(Clock::now() - now).count();
+            const Clock::time_point drawn = Clock::now();
+            double ms = std::chrono::duration<double, std::milli>(drawn - began).count();
             drawMs += ms;
             worstMs = (std::max)(worstMs, ms);
             Present(again);
+            showMs += std::chrono::duration<double, std::milli>(Clock::now() - drawn).count();
             frames++;
             if (runFrames > 0 && frames >= runFrames) quit = true;
         } else {
@@ -1712,13 +1716,13 @@ int main(int argc, char** argv) {
         bool saved = framesFile.empty() || gfx::SaveOffscreenPng(framesFile);
         printf("frames %d, picture %dx%d, draw %.2f ms average, %.2f ms worst, video %s, renderer %s%s, audio %s, "
                "font %s%s, games %zu, pads %d%s, sent %d frames (%d whole, %.1f %% of the pixels on average), "
-               "%.2f s\n",
+               "sending and showing %.2f ms average, %.2f s\n",
                frames, w, h, frames ? drawMs / frames : 0.0, worstMs, driver ? driver : "?", info.name ? info.name : "?",
                vsync ? " (vsync)" : "", audioDev ? SDL_GetCurrentAudioDriver() : "none", gfx::FontDescription().c_str(),
                consoleFont ? " (console font)" : "", games.size(),
                static_cast<int>(padConnected[0] + padConnected[1] + padConnected[2] + padConnected[3]),
                saved ? "" : ", PICTURE NOT SAVED", sentFrames, sentWhole, sentFrames ? sentShare * 100.0 / sentFrames : 0.0,
-               std::chrono::duration<double>(Clock::now() - start).count());
+               frames ? showMs / frames : 0.0, std::chrono::duration<double>(Clock::now() - start).count());
     }
 
     // Turning the console off ends the game too.

@@ -1429,7 +1429,8 @@ void Finish() {
         // from the frame before.
         if (cr) cairo_destroy(cr);
         cr = cairo_create(target);
-        const bool whole = d[0] <= 0 && d[1] <= 0 && d[2] >= tw && d[3] >= th;
+        // More than half of the picture: a part would cost as much as all of it.
+        const bool whole = static_cast<double>(d[2] - d[0]) * (d[3] - d[1]) > 0.5 * tw * th;
         if (whole || !DrawPart(frameNow, d)) {
             d[0] = d[1] = 0;
             d[2] = tw;
