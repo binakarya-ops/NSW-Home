@@ -359,6 +359,48 @@ bool SetPicture(const std::string& owner, const std::string& jpeg);
 //     (the friend was removed, changed it or took it back) is deleted.
 bool PictureOf(const std::string& name, std::string& bytes);
 
+// The icons of the user's games, as its friends are to get them. Each entry
+// is a game by its title ID (16 hex digits) and its icon as a JPEG that
+// passes PictureCheck, kIconSendBytes at most (PictureCanon makes an
+// encoder's output fit): the page makes them, the module encodes nothing.
+// The list is in the order the games were last played, the latest first, and
+// replaces the one handed over before; an empty list hands over none. An
+// entry that is not as said, a game's second entry and a second game with the
+// very same bytes are passed over; the first twelve good ones are held (in
+// memory only, never in friends.dat). Returns how many were taken.
+//
+// What goes out, and when: only ever while the user shares (nothing else is
+// asked: what the user plays is what sharing shows friends), has at least one
+// friend and a status is set. With nothing handed over nothing is sent.
+//   - Which: the icon of the game being played first, then the others in the
+//     order handed over; only of games the status lists (the one being
+//     played, and those of Status::games that fit a status); kIconSend at
+//     most. A program without a title ID never has an icon sent.
+//   - An icon's pieces are all stored first, at places made from its hash
+//     under the status key (IconSalt); only then does the status name it.
+//     Each piece is written again every Tuning::iconSeconds.
+//   - After a start the status goes on naming the icons it named before, and
+//     their pieces are written again when they are due, once the icons are
+//     handed over: a page calls this once per start for every user who
+//     shares. If nothing is handed over Tuning::pictureWaitSeconds after the
+//     module's thread started, the status stops naming them.
+//   - After the status has moved to a new place (a friend was removed) it
+//     goes on naming them, and the pieces are written there right after.
+//   - An icon no longer among those sent (the game left the list, or its icon
+//     changed) is no longer named, and its pieces are left to run out: a
+//     place made from a hash the status does not give cannot be worked out.
+//   - The moment the user stops sharing, the status stops naming every icon
+//     (the "signed off" status written then names none), and every place that
+//     may still hold a piece, also of an icon no longer sent, is written over
+//     with an empty one, each a few times, as the picture's are. A piece, or
+//     a status naming icons, on its way at that moment is stopped.
+//   - The "signing off" status written at exit still names them.
+struct IconOut {
+    std::string id;   // title ID, 16 hex digits
+    std::string jpeg; // the icon
+};
+int SetIcons(const std::string& owner, const std::vector<IconOut>& icons);
+
 // The status of a user; published (while the user shares and has friends)
 // whenever it changes and every ten minutes. `time` is filled in here.
 void SetSelf(const std::string& owner, const Status& st);
@@ -444,6 +486,7 @@ struct Tuning {
     double pictureWaitSeconds = 600;   // after a start: how long the status goes on naming the picture of before while nothing hands its bytes over
     double pictureRetrySeconds = 20;   // a piece of a friend's picture that was not there: asked for again (then twice as long, and so on)
     double pictureChangeSeconds = 600; // after a friend's picture was begun to be fetched, another one of theirs is not begun for this long
+    double iconSeconds = 3600;     // each piece of the own games' icons written again
 };
 void SetTuning(const Tuning& t);
 // One line per network operation, from the module's thread.
