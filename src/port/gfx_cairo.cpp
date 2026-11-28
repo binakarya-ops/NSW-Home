@@ -1913,13 +1913,20 @@ float TextWidth(const std::wstring& text, float size, int weight) {
 
 namespace {
 
-bool ReadFileBytes(const std::wstring& path, std::vector<uint8_t>& out) {
+// `most` (above 0): a file longer than that many bytes is not read (false,
+// and `out` empty).
+bool ReadFileBytes(const std::wstring& path, std::vector<uint8_t>& out, size_t most = 0) {
     FILE* f = fopen(port::NativePath(path).c_str(), "rb");
     if (!f) return false;
     uint8_t buf[65536];
     size_t n;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
+    bool whole = true;
+    while (whole && (n = fread(buf, 1, sizeof buf, f)) > 0) {
+        out.insert(out.end(), buf, buf + n);
+        whole = !most || out.size() <= most;
+    }
     fclose(f);
+    if (!whole) out.clear();
     return !out.empty();
 }
 
@@ -1943,7 +1950,13 @@ void JpegNoWarnings(j_common_ptr info, int level) {
 // decoder's error jump. `strict` (Img::jpegOnly): refused, before anything is
 // decoded, unless the header says square and kStrictSide pixels at most, and
 // refused as well when the decoder has anything to say against the data.
-cairo_surface_t* DecodeJpeg(const uint8_t* data, size_t size, bool strict = false) {
+// `thumb` (above 0; MakeThumbJpeg): the picture is wanted for a square of that
+// many pixels. Refused, before anything is decoded, when the header says more
+// than kThumbSource pixels either way; and one several times larger than
+// wanted is decoded at a half, a quarter or an eighth, the largest step that
+// still leaves twice the pixels wanted along its shorter side.
+constexpr int kThumbSource = 4096;
+cairo_surface_t* DecodeJpeg(const uint8_t* data, size_t size, bool strict = false, int thumb = 0) {
     jpeg_decompress_struct info;
     JpegError err;
     cairo_surface_t* volatile surface = nullptr;
@@ -1963,6 +1976,15 @@ cairo_surface_t* DecodeJpeg(const uint8_t* data, size_t size, bool strict = fals
     if (strict && (info.image_width == 0 || info.image_width != info.image_height ||
                    info.image_width > static_cast<JDIMENSION>(kStrictSide)))
         longjmp(err.jump, 1);
+    if (thumb > 0) {
+        if (info.image_width > static_cast<JDIMENSION>(kThumbSource) || info.image_height > static_cast<JDIMENSION>(kThumbSource))
+            longjmp(err.jump, 1);
+        const JDIMENSION shorter = (std::min)(info.image_width, info.image_height);
+        unsigned denom = 1;
+        while (denom < 8 && shorter / (denom * 2) >= static_cast<JDIMENSION>(thumb) * 2) denom *= 2;
+        info.scale_num = 1;
+        info.scale_denom = denom;
+    }
     info.out_color_space = JCS_RGB;
     jpeg_start_decompress(&info);
     const int w = static_cast<int>(info.output_width), h = static_cast<int>(info.output_height);
@@ -2334,20 +2356,30 @@ bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t
     out.clear();
     if (pixels) pixels->clear();
     if (srcImage.empty() || side < 1 || side > 1024) return false;
+    // The file is read whole and the picture decoded whole, so both are held
+    // to a size first: no more than kThumbFile bytes, no more than
+    // kThumbSource pixels either way, as the picture's own header says (a
+    // picture of a user or of a game is a few hundred pixels; one far past
+    // that is not worth the memory it would take, and has no small copy).
+    constexpr size_t kThumbFile = 24u << 20;
     std::vector<uint8_t> bytes;
-    if (!ReadFileBytes(srcImage, bytes)) return false;
+    if (!ReadFileBytes(srcImage, bytes, kThumbFile)) return false;
     const uint8_t* d = bytes.data();
     const size_t n = bytes.size();
     cairo_surface_t* raw = nullptr;
-    if (n >= 8 && !memcmp(d, "\x89PNG\r\n\x1a\n", 8)) {
+    if (n >= 24 && !memcmp(d, "\x89PNG\r\n\x1a\n", 8)) {
+        // (Width and height: the first eight bytes of the header chunk, which comes first.)
+        const uint32_t pw = (static_cast<uint32_t>(d[16]) << 24) | (d[17] << 16) | (d[18] << 8) | d[19];
+        const uint32_t ph = (static_cast<uint32_t>(d[20]) << 24) | (d[21] << 16) | (d[22] << 8) | d[23];
+        if (memcmp(d + 12, "IHDR", 4) || pw > static_cast<uint32_t>(kThumbSource) || ph > static_cast<uint32_t>(kThumbSource)) return false;
         PngSource src{d, n, 0};
         raw = cairo_image_surface_create_from_png_stream(PngRead, &src);
     } else if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8) {
-        raw = DecodeJpeg(d, n);
+        raw = DecodeJpeg(d, n, false, side);
     }
     if (!raw) return false;
     const int w = cairo_image_surface_get_width(raw), h = cairo_image_surface_get_height(raw);
-    if (cairo_surface_status(raw) != CAIRO_STATUS_SUCCESS || w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+    if (cairo_surface_status(raw) != CAIRO_STATUS_SUCCESS || w <= 0 || h <= 0 || w > kThumbSource || h > kThumbSource) {
         cairo_surface_destroy(raw);
         return false;
     }
