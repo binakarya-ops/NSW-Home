@@ -84,6 +84,10 @@ struct Friend {
     bool known = false;   // a status has been read
     int64_t seen = 0;     // when the friend was last known to be there (Unix seconds, our clock)
     int64_t since = 0;    // when the friendship began (our clock)
+    // Filled in by the module: the picture to show for this friend, as the
+    // name PictureOf takes (its hash, 32 hex digits), or empty for the disc.
+    // Only ever a picture the module holds whole and has checked.
+    std::string pic;
 };
 
 struct Request {
@@ -274,6 +278,29 @@ bool PictureWanted(const std::string& owner);
 //     that friends keep it while the user is away.
 bool SetPicture(const std::string& owner, const std::string& jpeg);
 
+// A friend's picture, by the name Friend::pic gives: a copy of its bytes, a
+// JPEG that has passed PictureCheck (square, kPicMaxSide pixels at most,
+// baseline, kPicMaxBytes at most). False when the module holds none by that
+// name. From memory: this never reads the disk.
+//
+// How a friend's picture gets here (the module's thread does all of it; a
+// user needs to have agreed to nothing to be shown their friends' pictures):
+//   - A friend's status names a picture the module does not hold: its pieces
+//     are read one at a time, and the picture is taken only if every piece
+//     opens with that friend's status key as that piece of that picture, the
+//     whole has the length and the hash the status gave, and PictureCheck
+//     passes. Until then the friend is shown as before (the picture of
+//     before, or the disc).
+//   - A piece that is not there is asked for again after
+//     Tuning::pictureRetrySeconds, then twice that, and so on (ninety times
+//     that at most). A picture that arrived whole and was refused is not
+//     fetched again.
+//   - A friend's status names no picture: the disc at once.
+//   - Pictures are kept in <data>/friendpics (one small file each) and read
+//     from there at the next start. One that no friend is shown with any more
+//     (the friend was removed, changed it or took it back) is deleted.
+bool PictureOf(const std::string& name, std::string& bytes);
+
 // The status of a user; published (while the user shares and has friends)
 // whenever it changes and every ten minutes. `time` is filled in here.
 void SetSelf(const std::string& owner, const Status& st);
@@ -339,6 +366,10 @@ void TestAddFriend(const std::string& owner, const Friend& f);
 void TestAddReceived(const std::string& owner, const Request& r);
 void TestAddSent(const std::string& owner, const Request& r);
 void TestSetTrouble(const std::string& owner, const Trouble& t);
+// Offline mode: the bytes PictureOf answers for a name (32 hex digits), as
+// they are, checked by nothing; empty takes them away. A made-up friend is
+// shown with them when its Friend::pic is that name.
+void TestSetPicture(const std::string& name, const std::string& bytes);
 
 struct Tuning {
     double pollSeconds = 60, watchSeconds = 30, republishSeconds = 600;
@@ -352,6 +383,8 @@ struct Tuning {
     double messageSeconds = 4;     // a friend's message place read this often while an answer is awaited
     double wakeSeconds = 900;      // how long the status carries the mark of a message written
     double pictureSeconds = 1800;  // each piece of the own picture written again
+    double pictureRetrySeconds = 20;   // a piece of a friend's picture that was not there: asked for again (then twice as long, and so on)
+    double pictureChangeSeconds = 600; // after a friend's picture was begun to be fetched, another one of theirs is not begun for this long
 };
 void SetTuning(const Tuning& t);
 // One line per network operation, from the module's thread.
