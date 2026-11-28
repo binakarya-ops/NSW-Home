@@ -21,6 +21,13 @@ Scenarios (every code is made by its peer and thrown away with its folder):
              A's inbox places; B must keep seeing A, A must notice and put its
              card back, and Z, who looks A up afterwards, must never be shown
              the impostor.
+  picture    A has agreed to the terms that name the profile picture and has
+             one (--picture, default tools/friends_pic4.jpg, four pieces); B
+             asks A, A accepts. Measured: how long A takes to store the
+             pieces and name the picture in its status, how long B takes to
+             fetch it once its copy of the status names it, and the queries
+             both cost. B must end up with the very same bytes. One run of
+             --duration seconds (default 420); nothing is repeated.
 
 --poll / --inbox / --answer are the module's intervals (60 / 120 / 60 are
 the menu's own). Everything the peers print goes to <work>/<tag>_<peer>.log;
@@ -279,10 +286,69 @@ def stranger(r, a, say):
     traffic(r, say, ["A", "B", "Z"])
 
 
+def picture(r, a, say):
+    dur = a.duration
+    pic = os.path.abspath(a.picture)
+    ca = r.start("A", ["--accept", "--terms", "2", "--picture", pic], dur)
+    time.sleep(20)
+    r.start("B", ["--request", ca, "--expect", pic], dur - 20)
+    r.wait()
+    rows_a, rows_b = r.lines("A"), r.lines("B")
+    own = next((x for t, k, x in rows_a if k == "OWNPIC"), None)
+    say(f"A's picture: {own}" if own else "A's picture: NOT HANDED OVER")
+    fr = r.first("A", "FRIEND")
+    say(f"A and B friends {fr - r.t0:.0f} s after A started" if fr else "A and B did NOT become friends in time")
+    # A: the pieces, then the first status that names the picture.
+    pieces = [(t, x) for t, k, x in rows_a if k == "NET" and x.startswith("put picture piece=")]
+    namedAt = next((t for t, k, x in rows_a if k == "NET" and x.startswith("put status ") and " pic=" in x), None)
+    early = [x for t, k, x in rows_a if k == "NET" and x.startswith("put status ") and " pic=" in x and pieces and t < pieces[0][0]]
+    if pieces:
+        first = pieces[0][0] - (field(pieces[0][1], "seconds") or 0)
+        q = [field(x, "lookup_queries", int) or 0 for t, x in pieces]
+        secs = [field(x, "seconds") or 0 for t, x in pieces]
+        stored = [x.split("stored=")[1].split()[0] for t, x in pieces]
+        upto = [t for t, x in pieces if namedAt is None or t <= namedAt]
+        say(f"upload: {len(upto)} piece writes before the status named the picture, {upto[-1] - first:.1f} s from the first to the last stored"
+            + (f", status naming it written {namedAt - first:.1f} s after the first began" if namedAt else ", status NEVER named it"))
+        say(f"upload: per piece {' '.join(f'{x:.1f}' for x in secs[:len(upto)])} s; lookup queries {' '.join(str(x) for x in q[:len(upto)])} "
+            f"(sum {sum(q[:len(upto)])}); stored on {' '.join(stored[:len(upto)])} nodes")
+        say(f"upload: a status named a picture before any piece was written: {len(early)}")
+    else:
+        say("upload: NO PIECE WRITTEN")
+    # B: its copy of the status names the picture; the pieces are read; the picture is shown.
+    code = r.codes["A"]
+    seenNamed = next((t for t, k, x in rows_b if k == "SEEN" and x.startswith(code) and "named=-" not in x and "named=" in x), None)
+    gets = [(t, x) for t, k, x in rows_b if k == "NET" and x.startswith("get picture ")]
+    taken = next((t for t, k, x in rows_b if k == "NET" and x.startswith("picture from=") and x.endswith(" taken")), None)
+    refused = [x for t, k, x in rows_b if k == "NET" and x.startswith("picture from=") and x.endswith(" refused")]
+    shown = next(((t, x) for t, k, x in rows_b if k == "PICTURE" and "pic=" in x), None)
+    if gets:
+        first = gets[0][0] - (field(gets[0][1], "seconds") or 0)
+        q = [field(x, "queries", int) or 0 for t, x in gets]
+        secs = [field(x, "seconds") or 0 for t, x in gets]
+        miss = len([1 for t, x in gets if "found=0" in x])
+        say(f"fetch: {len(gets)} piece reads ({miss} found nothing), per read {' '.join(f'{x:.1f}' for x in secs)} s; queries {' '.join(str(x) for x in q)} (sum {sum(q)})")
+        if taken:
+            say(f"fetch: whole and checked {taken - first:.1f} s after the first read began"
+                + (f"; {taken - seenNamed:.1f} s after B's copy of the status named it" if seenNamed else "")
+                + (f"; {taken - namedAt:.1f} s after A wrote that status" if namedAt else ""))
+        else:
+            say("fetch: the picture did NOT arrive whole" + (f" (refused: {len(refused)})" if refused else ""))
+    else:
+        say("fetch: B read NO PIECE" + ("" if seenNamed else " (its copy of A's status never named a picture)"))
+    say(f"B shows A with: {r.anon(shown[1])}" if shown else "B shows A with: the disc (NO PICTURE)")
+    # What went out for B, who never agreed to the terms that name the picture: nothing of a picture.
+    leaked = [x for t, k, x in rows_b if k == "NET" and (x.startswith("put picture") or (x.startswith("put status ") and " pic=" in x))]
+    say(f"B (terms 1) wrote anything of a picture: {len(leaked)}")
+    traffic(r, say, ["A", "B"])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("work")
-    ap.add_argument("scenario", choices=["flow", "more", "stranger", "play"])
+    ap.add_argument("scenario", choices=["flow", "more", "stranger", "play", "picture"])
+    ap.add_argument("--picture", default=os.path.join(HERE, "friends_pic4.jpg"))
+    ap.add_argument("--duration", type=float, default=420)
     ap.add_argument("--invites", type=int, default=3)
     ap.add_argument("--message", type=float, default=4)
     ap.add_argument("--poll", type=float, default=60)
@@ -299,7 +365,7 @@ def main():
         print(s, flush=True)
 
     say(f"scenario={a.scenario} poll={a.poll}s inbox={a.inbox}s answer={a.answer}s")
-    {"flow": flow, "more": more, "stranger": stranger, "play": play}[a.scenario](r, a, say)
+    {"flow": flow, "more": more, "stranger": stranger, "play": play, "picture": picture}[a.scenario](r, a, say)
     with open(os.path.join(a.work, f"{a.tag}_summary.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
 
