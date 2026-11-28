@@ -1402,6 +1402,9 @@ static void Usage() {
          "                             run the real window loop for n frames, never starting an\n"
          "                             emulator, then save the window's picture and exit; the\n"
          "                             script (RIGHT@30,DOWN@60) is sent as key presses\n"
+         "  --size <w>x<h>             the window's size when it is not full screen (1280x720)\n"
+         "  --step                     with --frames: every frame is exactly 1/60 s after the one\n"
+         "                             before and nothing waits, so two runs give the same pictures\n"
          "Environment: NSWHOME_DATA (data folder), NSWHOME_EMUDATA (stand-in for the folder\n"
          "the emulators keep their data in), NSWHOME_DRIVE_ROOT (where X:\\ paths are\n"
          "mounted, default /mnt), NSWHOME_RENDER_HEIGHT (draw no taller than this many pixels).");
@@ -1410,7 +1413,8 @@ static void Usage() {
 int main(int argc, char** argv) {
     bool windowed = false, background = false, noSetup = false;
     std::wstring shotScreen, shotFile, seqScreen, seqDir, seqScript, framesFile, framesScript;
-    int seqFrames = 0, runFrames = 0;
+    int seqFrames = 0, runFrames = 0, winW = 1280, winH = 720;
+    bool fixedStep = false;
     std::vector<std::wstring> args;
     for (int i = 0; i < argc; i++) args.push_back(port::Wide(argv[i]));
     for (int i = 1; i < argc; i++) {
@@ -1420,7 +1424,13 @@ int main(int argc, char** argv) {
         else if (a == L"--background") background = true;
         else if (a == L"--log") logging = true;
         else if (a == L"--no-setup") noSetup = true; // automated runs: straight to the menu
-        else if (a == L"--help" || a == L"-h") {
+        else if (a == L"--step") fixedStep = true;
+        else if (a == L"--size" && i + 1 < argc) {
+            int w = 0, h = 0;
+            if (swscanf_s(next(1).c_str(), L"%dx%d", &w, &h) == 2 && w >= 320 && h >= 180 && w <= 16384 && h <= 16384)
+                winW = w, winH = h;
+            i += 1;
+        } else if (a == L"--help" || a == L"-h") {
             Usage();
             return 0;
         } else if (a == L"--shotseq" && i + 3 < argc) {
@@ -1510,7 +1520,7 @@ int main(int argc, char** argv) {
 
     Display home = TargetDisplay();
     window = SDL_CreateWindow("NSW-Home", SDL_WINDOWPOS_CENTERED_DISPLAY(home.index),
-                              SDL_WINDOWPOS_CENTERED_DISPLAY(home.index), 1280, 720,
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(home.index), winW, winH,
                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_HIDDEN);
     ApplyTitle(); // the name chosen in Settings, when there is one
     if (window) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_PRESENTVSYNC);
@@ -1575,6 +1585,7 @@ int main(int argc, char** argv) {
         }
 
         Clock::time_point now = Clock::now();
+        if (fixedStep && runFrames > 0) now = start + std::chrono::microseconds(frames * 1000000LL / 60);
         if (render) {
             redrawOnce = false;
             for (const auto& st : script)
@@ -1594,7 +1605,9 @@ int main(int argc, char** argv) {
             // vsync, or a driver that ignores it) the frame comes back at once:
             // hold the loop to 60 frames a second instead of spinning.
             double spent = std::chrono::duration<double, std::milli>(Clock::now() - now).count();
-            if (!vsync || spent < 5.0) {
+            if (fixedStep && runFrames > 0) {
+                // repeatable test run: no waiting
+            } else if (!vsync || spent < 5.0) {
                 if (spent < 16.0) SDL_Delay(static_cast<Uint32>(16.0 - spent));
             }
         } else {
