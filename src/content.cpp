@@ -15,7 +15,7 @@
 #include <system_error>
 
 // Defined in nsw.cpp beside the rest of the dump reader (not in nsw_core.h,
-// which its other users share): the NCAs a .nsp/.xci holds.
+// which its other users share): the NCAs a .nsp/.xci (or .nsz/.xcz) holds.
 namespace nsw {
 namespace core {
 std::vector<Entry> openContainer(const View& file);
@@ -935,7 +935,7 @@ std::vector<Dump> Collect(const std::vector<std::wstring>& dirs, int depth, cons
             const std::wstring full = Join(dir, e.name);
             if (e.dir) {
                 if (left > 0) walk(full, left - 1);
-            } else if ((EndsWithI(e.name, L".nsp") || EndsWithI(e.name, L".xci")) && seen.insert(SameKey(full)).second) {
+            } else if (nsw::IsDumpName(e.name) && seen.insert(SameKey(full)).second) {
                 Dump d;
                 Probe(full, keysDir, d);
                 out.push_back(d);

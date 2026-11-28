@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cwchar>
 #include <functional>
 #include <map>
 #include <memory>
@@ -707,6 +708,50 @@ void readControl(Context& ctx, const Nca& nca, const std::vector<int>& preferred
     }
 }
 
+// ---------------------------------------------------------------- NCZ (a compressed NCA)
+
+// An .ncz is the first 0x4000 bytes of its NCA as they were, then "NCZSECTN", a count (u64) and
+// that many 0x40-byte section records, then either "NCZBLOCK" and a table of blocks, each a zstd
+// frame of its own, or one zstd stream to the end of the entry (nsz: docs/formats.md,
+// nsz/SolidCompressor.py, nsz/BlockCompressor.py). The section records hold the sections' keys
+// in clear: they are stepped over here, never read. Returns 1 for blocks and for anything that
+// cannot be told, 2 for one stream.
+int nczKind(const View& file, const Entry& e) {
+    const uint64_t kTable = 0x4000, kRecord = 0x40;
+    if (e.offset > file.size || e.size > file.size - e.offset || e.size < kTable + 0x10) return 1;
+    const View v = file.sub(e.offset, e.size);
+    uint8_t head[0x10];
+    v.read(kTable, head, sizeof(head));
+    if (std::memcmp(head, "NCZSECTN", 8) != 0) return 1;
+    const uint64_t count = rd64(head + 8);
+    if (count == 0 || count > 0x1000) return 1;  // (an NCA has at most four sections)
+    const uint64_t after = kTable + 0x10 + count * kRecord;
+    if (after > e.size || e.size - after < 8) return 1;
+    uint8_t next[8];
+    v.read(after, next, sizeof(next));
+    if (std::memcmp(next, "NCZBLOCK", 8) == 0) return 1;
+    static const uint8_t kZstd[4] = {0x28, 0xb5, 0x2f, 0xfd};
+    return std::memcmp(next, kZstd, 4) == 0 ? 2 : 1;
+}
+
+int packedKind(const View& file, const std::vector<Entry>& entries) {
+    int kind = 0;
+    for (const Entry& e : entries)
+        if (endsWith(lowerAscii(e.name), ".ncz")) kind = std::max(kind, nczKind(file, e));
+    return kind;
+}
+
+bool endsWithNoCase(const std::wstring& s, const wchar_t* suffix) {
+    const size_t n = std::wcslen(suffix);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        wchar_t c = s[s.size() - n + i];
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+        if (c != suffix[i]) return false;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------- top level
 
 bool isKeyError(const Fail& f) { return !std::strcmp(f.code, "MISSING_KEY") || !std::strcmp(f.code, "NO_KEYS"); }
@@ -721,6 +766,8 @@ void readTitleImpl(const std::wstring& path, const std::wstring& keysDir, const 
     ctx.entries = openContainer(ctx.file);
     for (const Entry& e : ctx.entries)
         if (e.offset > ctx.file.size || e.size > ctx.file.size - e.offset) fail("BAD_FORMAT");
+
+    out.packed = packedKind(ctx.file, ctx.entries);
 
     std::vector<const Entry*> ncas, metaNcas;
     for (const Entry& e : ctx.entries) {
@@ -752,11 +799,16 @@ void readTitleImpl(const std::wstring& path, const std::wstring& keysDir, const 
         if (m.controlId.empty() || found) continue;
         for (const Entry* e : ncas) {
             if (!startsWith(lowerAscii(e->name), m.controlId)) continue;
-            Nca nca = openNca(ctx, *e);
-            if (nca.contentType == kContentControl) {
-                control = std::move(nca);
-                titleId = m.titleId;
-                found = true;
+            try {
+                Nca nca = openNca(ctx, *e);
+                if (nca.contentType == kContentControl) {
+                    control = std::move(nca);
+                    titleId = m.titleId;
+                    found = true;
+                }
+            } catch (const Fail& f) {
+                // (in a compressed dump: taken for control data that is compressed too, below)
+                if (isKeyError(f) || !out.packed) throw;
             }
             break;
         }
@@ -787,13 +839,41 @@ void readTitleImpl(const std::wstring& path, const std::wstring& keysDir, const 
             }
         }
     }
-    if (!found) fail("NO_CONTROL_NCA");
+    if (!found) {
+        // A compressed dump whose control data is not there as a plain NCA (the tools that
+        // write these files leave it plain; in one that did not it would be inside a zstd
+        // stream): the game is still known by the id its metadata gives, and goes by its
+        // file's name.
+        if (out.packed && !metas.empty()) {
+            out.titleId = hex64(metas[0].titleId);
+            return;
+        }
+        fail("NO_CONTROL_NCA");
+    }
 
     readControl(ctx, control, languages, out);
     out.titleId = hex64(titleId);
 }
 
 }  // namespace
+
+bool IsPackedName(const std::wstring& name) {
+    return endsWithNoCase(name, L".nsz") || endsWithNoCase(name, L".xcz");
+}
+
+bool IsDumpName(const std::wstring& name) {
+    return endsWithNoCase(name, L".nsp") || endsWithNoCase(name, L".xci") || IsPackedName(name);
+}
+
+int PackedKind(const std::wstring& file) {
+    try {
+        View view;
+        if (!openFileView(file, view)) return 0;
+        return packedKind(view, openContainer(view));
+    } catch (...) {
+        return 0;
+    }
+}
 
 int LanguageIndex(const char* name) {
     for (int i = 0; i < 16; ++i)
