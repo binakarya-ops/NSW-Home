@@ -979,9 +979,21 @@ std::wstring SizeOf(uint64_t bytes) {
     return lang::Number(bytes / 1048576.0, 0) + L" MB";
 }
 
+// What an install is called (see "installs" in data.cpp): the emulator's own
+// name, or the one the install was given.
 std::wstring EmuLabel(const std::string& id) {
     const EmuDef* e = FindEmu(id);
-    return e ? e->label : L"Ninguno";
+    if (!e) return L"Ninguno";
+    const std::wstring name = EmuName(id);
+    if (EmuKind(id) != id || name != e->label) lang::Ignore(name); // a name somebody typed is not the menu's wording
+    return name;
+}
+
+// The emulator a game with none of its own starts with: the default, or, when
+// that one is not configured any more, the one a start falls back to
+// (GameCommand in main.cpp).
+std::string DefaultEmuShown() {
+    return cfg.emulators.empty() || cfg.emulators.count(cfg.defaultEmu) ? cfg.defaultEmu : cfg.emulators.begin()->first;
 }
 
 // ---- shared pieces --------------------------------------------------------
@@ -5418,7 +5430,8 @@ std::wstring ScGameName(const std::string& titleId) {
 std::vector<emudata::Root> ScRoots(bool mainOnly) {
     std::vector<emudata::Root> out;
     const bool safe = ScSafe();
-    for (const EmuDef& e : kEmus) {
+    for (const EmuDef* def : EmuDefs()) {
+        const EmuDef& e = *def;
         const std::string id = e.id;
         if (mainOnly && id != cfg.defaultEmu) continue;
         std::wstring dir;
@@ -6951,7 +6964,7 @@ void A11yRead() {
     } else if (entry.open) {
         overlay = entry.title;
         item = entry.text;
-    } else if (picker.open && (top == Scr::Settings || top == Scr::Options)) {
+    } else if (picker.open && (top == Scr::Settings || top == Scr::Options || top == Scr::Setup)) {
         overlay = picker.title;
         if (picker.sel >= 0 && picker.sel < static_cast<int>(picker.items.size()))
             item = A11yJoin(picker.items[picker.sel], picker.sel == picker.cur ? L"seleccionado" : L"", L", ");
@@ -7718,6 +7731,7 @@ std::vector<Row> PcErrorRows() {
         Row r;
         r.label = lang::DayFirst(e.when, cfg.clock24) + L"   " + e.game; // the date in the language's order
         lang::Ignore(r.label);
+        lang::Ignore(e.emu); // the emulator as it was called then: a name, maybe one the user gave
         r.note = e.emu + L": " + PcErrorText(e.code);
         rows.push_back(r);
     }
@@ -10452,7 +10466,7 @@ void AmUse(const std::wstring& file) {
     }
     const std::string emu = AmRunningEmu();
     const EmuDef* def = FindEmu(emu);
-    if (emu == "ryujinx") {
+    if (EmuKind(emu) == "ryujinx" && !EmuIsCustom(emu)) { // (the original itself, not a program said to be based on it)
         Info(L"Ryujinx 1.1 no puede cargar archivos de amiibo.\n\nPueden hacerlo las versiones recientes de Ryubing y Kenji-NX y los "
              L"emuladores de la familia de yuzu, como Eden.");
         return;
@@ -11007,10 +11021,17 @@ std::wstring EmuTitle(const std::string& id) {
     return EmuLabel(id);
 }
 
+std::wstring SetupFit(const std::wstring& path, float size, float maxW);
+
 std::wstring EmuDataNote(const EmuStatus& st) {
     if (!st.found) return L"Ya no está en su carpeta";
     if (st.ownFolder) return L"Datos propios, junto al programa";
     if (!st.sharedWith.empty()) return L"Comparte datos y partidas con " + EmuLabel(st.sharedWith);
+    if (st.chosenFolder) { // a folder the user pointed at: where it is says it all
+        const std::wstring where = SetupFit(st.dataDir, 21, 420);
+        lang::Ignore(where);
+        return where;
+    }
     return L"Datos en la carpeta del usuario";
 }
 
@@ -11021,7 +11042,6 @@ void EmuReport(const std::string& err) {
 // -- PC games, and the console's firmware and keys kept outside any emulator --
 // Shared by Settings, the first-start assistant and a PC game's options.
 
-std::wstring SetupFit(const std::wstring& path, float size, float maxW);
 std::wstring UserPickImage();
 
 // Makes the program a picker returned a PC game: its name and picture are
@@ -11034,7 +11054,7 @@ bool PcAdd(const std::wstring& exe) {
             Info(L"Ese programa ya está en NSW-Home.");
             return false;
         }
-    if (!IdentifyEmulator(exe).empty()) {
+    if (!IdentifyEmulator(exe).empty() || !EmulatorWithExe(exe).empty()) {
         Info(L"Ese programa es un emulador.\nLos emuladores se añaden en su propio apartado.");
         return false;
     }
@@ -11143,6 +11163,117 @@ void PcOptions() {
     options.cats.push_back({L"Gestión del programa", manage});
 }
 
+// -- adding an emulator --
+// Shared by Settings ("Añadir emulador…") and the first-start assistant
+// ("Elegir el programa del emulador…"). A program that is a known emulator is
+// added as it always was; when that emulator is already configured from
+// another folder, it becomes a further install of it and is given a name to
+// tell the two apart. A program NSW-Home does not know can be added by saying
+// what it is based on, yuzu or Ryujinx: the two families differ in command
+// line and in how they keep their data, and within a family the forks agree.
+
+std::wstring SetupPick(int kind);
+void SetupAskName(const std::wstring& title, const std::wstring& text, std::function<void(const std::wstring&)> done);
+
+constexpr size_t kEmuNameMax = 24;
+
+std::wstring EmuTrimName(std::wstring s) {
+    while (!s.empty() && s.back() == L' ') s.pop_back();
+    while (!s.empty() && s.front() == L' ') s.erase(s.begin());
+    return s.substr(0, kEmuNameMax);
+}
+
+// The text entry for an install's name, with `text` in it. `done` gets what
+// was typed (trimmed; empty when nothing was), `cancelled` runs instead when
+// the entry is backed out of.
+void EmuAskName(const std::wstring& text, std::function<void(const std::wstring&)> done, std::function<void()> cancelled = nullptr) {
+    entry.Plain();
+    entry.max = kEmuNameMax;
+    lang::Ignore(text);
+    SetupAskName(L"Nombre del emulador", text.substr(0, kEmuNameMax), [done](const std::wstring& typed) { done(EmuTrimName(typed)); });
+    if (entry.open) entry.cancel = std::move(cancelled);
+}
+
+// Two installs that keep their data in one folder are, to the games, one
+// emulator: said once, when the second is added.
+void EmuShareNote(const std::string& id) {
+    const EmuStatus st = EmuInfo(id);
+    if (st.sharedWith.empty()) return;
+    Info(EmuLabel(id) + L" usa la misma carpeta de datos que " + EmuLabel(st.sharedWith) + L": comparten partidas, usuarios y ajustes.");
+}
+
+void EmuAddCustom(const std::wstring& exe, std::function<void(const std::string&)> then) {
+    Pick(L"¿En qué está basado este programa?", {L"yuzu (como Eden, Citron o Suyu)", L"Ryujinx (como Ryubing o Kenji-NX)"}, -1,
+         [exe, then](int based) {
+             if (based != 0 && based != 1) return;
+             const char family = based == 0 ? 'y' : 'r';
+             // Its name: what the program says it is called, else its file's.
+             std::wstring suggested;
+             ProgramInfo(exe, suggested, L"");
+             if (suggested.empty()) {
+                 suggested = exe.substr(exe.find_last_of(L"\\/") + 1);
+                 const size_t dot = suggested.rfind(L'.');
+                 if (dot != std::wstring::npos && dot > 0) suggested.resize(dot);
+             }
+             suggested = EmuTrimName(suggested);
+             EmuAskName(suggested, [exe, then, family, suggested](const std::wstring& typed) {
+                 const std::wstring name = typed.empty() ? suggested : typed;
+                 auto add = [exe, then, family, name](const std::wstring& data) {
+                     std::string id;
+                     const std::string err = AddCustomEmulator(exe, family, name, data, id);
+                     if (err == "NOT_DATA") Info(L"Esa carpeta no es la carpeta de datos de un emulador.");
+                     else if (err == "EMU_EXISTS") Info(L"Ese emulador ya está en NSW-Home.");
+                     else if (!err.empty()) Info(L"No se encuentra ese programa.");
+                     if (!err.empty()) return;
+                     EmuShareNote(id);
+                     if (then) then(id);
+                 };
+                 // Where it keeps its data is only asked when it is in none of the usual places.
+                 std::wstring dir;
+                 if (CustomDataGuess(exe, family, dir)) {
+                     add({});
+                     return;
+                 }
+                 lang::Ignore(name);
+                 Pick(L"Carpeta de datos de " + name, {L"Elegir carpeta…", L"Todavía no lo he abierto"}, -1, [add](int choice) {
+                     if (choice == 1) add({}); // it will make its folder in the usual place
+                     else if (choice == 0) {
+                         const std::wstring folder = SetupPick(0);
+                         if (!folder.empty()) add(folder);
+                     }
+                 });
+             });
+         });
+}
+
+// `then`: told the id once the program is configured (not when it already was,
+// nor when the user backs out of the questions about an unknown one).
+void EmuAddFlow(const std::wstring& exe, std::function<void(const std::string&)> then = nullptr) {
+    if (exe.empty()) return;
+    if (!EmulatorWithExe(exe).empty()) {
+        Info(L"Ese emulador ya está en NSW-Home.");
+        return;
+    }
+    const std::string kind = IdentifyEmulator(exe);
+    if (kind.empty()) {
+        EmuAddCustom(exe, std::move(then));
+        return;
+    }
+    const std::string id = AddEmulator(exe);
+    if (id == kind) { // the first of its kind (or the same one, found again where it was moved to)
+        if (then) then(id);
+        return;
+    }
+    auto named = [id, then] {
+        EmuShareNote(id);
+        if (then) then(id);
+    };
+    EmuAskName(EmuName(id), [id, named](const std::wstring& typed) {
+        RenameEmulator(id, typed);
+        named();
+    }, named);
+}
+
 // What can be done with one configured emulator.
 void EmuManage(const std::string& id) {
     const EmuStatus st = EmuInfo(id);
@@ -11162,12 +11293,20 @@ void EmuManage(const std::string& id) {
     if (!st.firmware && !st.firmwareFrom.empty())
         add(L"Copiar el firmware de " + EmuLabel(st.firmwareFrom), [id] { EmuReport(GiveFirmware(id)); });
     add(L"Mostrar su carpeta de datos", [st] { RevealFile(st.dataDir); });
+    add(L"Cambiar nombre", [id] { EmuAskName(EmuName(id), [id](const std::wstring& typed) { RenameEmulator(id, typed); }); });
+    if (EmuIsCustom(id))
+        add(L"Cambiar la carpeta de datos…", [id] {
+            const std::wstring folder = SetupPick(0);
+            if (!folder.empty() && SetEmulatorData(id, folder) == "NOT_DATA")
+                Info(L"Esa carpeta no es la carpeta de datos de un emulador.");
+        });
     add(L"Quitar de NSW-Home", [id] {
-        cfg.emulators.erase(id);
-        if (cfg.defaultEmu == id) cfg.defaultEmu = cfg.emulators.empty() ? std::string() : cfg.emulators.begin()->first;
-        for (auto it = cfg.perGame.begin(); it != cfg.perGame.end();)
-            it = it->second == id ? cfg.perGame.erase(it) : std::next(it);
-        SaveConfig();
+        const Game* running = FindGame(runningId);
+        if (running && !running->pc && AmRunningEmu() == id) {
+            Info(L"Cierra el juego antes de quitar su emulador.");
+            return;
+        }
+        RemoveEmulator(id);
     });
     Pick(EmuTitle(id) + L" · Claves: " + (st.keys ? L"sí" : L"no") + L" · Firmware: " + (st.firmware ? L"sí" : L"no"), items,
          -1, [acts](int i) {
@@ -11255,10 +11394,10 @@ std::vector<Row> NSWHomeRows() {
         std::vector<std::wstring> names;
         std::vector<std::string> ids;
         int cur = -1;
-        for (const auto& kv : cfg.emulators) {
-            if (kv.first == cfg.defaultEmu) cur = static_cast<int>(ids.size());
-            ids.push_back(kv.first);
-            names.push_back(EmuLabel(kv.first));
+        for (const std::string& id : ConfiguredEmus()) {
+            if (id == DefaultEmuShown()) cur = static_cast<int>(ids.size());
+            ids.push_back(id);
+            names.push_back(EmuLabel(id));
         }
         Pick(L"Emulador predeterminado", names, cur, [ids](int i) {
             if (i < 0 || i >= static_cast<int>(ids.size())) return;
@@ -11266,21 +11405,18 @@ std::vector<Row> NSWHomeRows() {
             SaveConfig();
         });
     };
-    rows.push_back(ValRow(L"Emulador predeterminado", EmuLabel(cfg.defaultEmu), cfg.emulators.empty() ? nullptr : chooseEmu));
-    for (const auto& e : kEmus) {
-        std::string id = e.id;
+    rows.push_back(ValRow(L"Emulador predeterminado", EmuLabel(DefaultEmuShown()), cfg.emulators.empty() ? nullptr : chooseEmu));
+    for (const EmuDef* def : EmuDefs()) {
+        std::string id = def->id;
         if (!cfg.emulators.count(id)) continue;
         if (OnAndroid()) { // [android] the installed emulators are listed; there is no program to choose
-            rows.push_back(ValRow(e.label, L"Instalado"));
+            rows.push_back(ValRow(EmuTitle(id), L"Instalado"));
             continue;
         }
         rows.push_back(ValRow(EmuTitle(id), EmuDataNote(EmuInfo(id)), [id] { EmuManage(id); }));
     }
     if (!OnAndroid()) // [android] emulators are installed apps there, found by themselves
-    rows.push_back(ActRow(L"Añadir emulador…", [] {
-        std::wstring exe = PickExe();
-        if (!exe.empty() && AddEmulator(exe).empty()) Info(L"Ese programa no es un emulador conocido.");
-    }));
+    rows.push_back(ActRow(L"Añadir emulador…", [] { EmuAddFlow(SetupPick(1)); }));
 
     rows.push_back(HeadRow(L"Carpetas de juegos"));
     for (size_t i = 0; i < cfg.gameDirs.size(); i++) {
@@ -11519,7 +11655,10 @@ const EmuDef* CtEmu(const std::string& gameId) {
 }
 
 bool CtExtDirs(const std::string& emu) {
-    return emu == "eden" || emu == "suyu"; // the two whose source has external_content_dirs
+    // The ones whose source has external_content_dirs (Lichii is Eden's tree);
+    // any install of them, but not a program only said to be based on yuzu.
+    const std::string kind = EmuKind(emu);
+    return kind == "eden" || kind == "suyu" || kind == "lichii";
 }
 
 std::wstring CtIni(const EmuDef& e) {
@@ -12187,13 +12326,13 @@ void OpenOptions(const std::string& id) {
     auto emulator = [] {
         std::vector<Row> rows;
         auto cur = cfg.perGame.find(optionsGame);
-        bool isDefault = cur == cfg.perGame.end();
-        rows.push_back({L"Predeterminado (" + EmuLabel(cfg.defaultEmu) + L")", Check(isDefault), [] {
+        // (An emulator that is not configured any more is no choice: the game starts with the default.)
+        bool isDefault = cur == cfg.perGame.end() || !cfg.emulators.count(cur->second);
+        rows.push_back({L"Predeterminado (" + EmuLabel(DefaultEmuShown()) + L")", Check(isDefault), [] {
             cfg.perGame.erase(optionsGame);
             SaveConfig();
         }});
-        for (const auto& kv : cfg.emulators) {
-            std::string emu = kv.first;
+        for (const std::string& emu : ConfiguredEmus()) {
             rows.push_back({EmuLabel(emu), Check(!isDefault && cur->second == emu), [emu] {
                 cfg.perGame[optionsGame] = emu;
                 SaveConfig();
@@ -16012,13 +16151,100 @@ struct SetupDebug {
     std::vector<std::wstring> picks, names; // used up in order
 } sudbg;
 
+// "feed+pick=<path>+name=<text>...::<state>": any other test state, with what
+// the native pickers and the text entries for an emulator's name return from
+// then on (as the assistant's own +pick= and +name= options, in order).
+bool DebugFeed(const std::wstring& full) {
+    const size_t sep = full.find(L"::");
+    if (full.rfind(L"feed+", 0) != 0 || sep == std::wstring::npos) return false;
+    sudbg = SetupDebug();
+    sudbg.on = true;
+    for (size_t plus = 4; plus < sep;) {
+        size_t end = full.find(L'+', plus + 1);
+        if (end == std::wstring::npos || end > sep) end = sep;
+        const std::wstring opt = full.substr(plus + 1, end - plus - 1);
+        if (opt.rfind(L"pick=", 0) == 0) sudbg.picks.push_back(opt.substr(5));
+        else if (opt.rfind(L"name=", 0) == 0) sudbg.names.push_back(opt.substr(5));
+        plus = end;
+    }
+    DebugGoto(full.substr(sep + 2));
+    return true;
+}
+
+// Test states for the list of emulators in Settings > NSW-Home:
+//   emus                  the section, with the focus on "Añadir emulador…" (the list above it)
+//   emus-default          the same on "Emulador predeterminado" (A opens its list)
+//   emus-add              "Añadir emulador…" pressed (what its picker returns: see DebugFeed)
+//   emus-manage-<id>      that install's row pressed: the list of what can be done with it
+//   emus-manage-<id>:<what>  and then one of those chosen: default, rename, folder (its
+//                         data folder) or remove
+//   emus-options          the first game's options, on the rows that choose its emulator
+bool DebugEmus(const std::wstring& full) {
+    if (full != L"emus" && full.rfind(L"emus-", 0) != 0) return false;
+    const size_t n = full.size();
+    for (const wchar_t* style : {L"-1", L"-1l", L"-2", L"-2l"})
+        if (n > wcslen(style) && full.compare(n - wcslen(style), wcslen(style), style) == 0) return false; // DebugGoto sets the style and comes back
+    if (full == L"emus-options") {
+        if (games.empty()) return true;
+        OpenOptions(games[0].id);
+        optOpenAt = -10;
+        // A section of its own, or a heading in NSW-Home's section (identical mode).
+        for (size_t c = 0; c < options.cats.size(); c++) {
+            const std::vector<Row> rows = options.cats[c].rows();
+            for (size_t r = 0; r < rows.size(); r++)
+                if (options.cats[c].name == L"Emulador" || (rows[r].heading && rows[r].label == L"Emulador")) {
+                    options.cat = static_cast<int>(c);
+                    options.row = static_cast<int>(rows[r].heading ? r + 1 : 0);
+                    options.inRows = true;
+                    return true;
+                }
+        }
+        return true;
+    }
+    BuildSettings();
+    OpenSettings(kNSWHomeCat);
+    settings.inRows = true;
+    const std::vector<Row> rows = settings.cats[settings.cat].rows();
+    auto focus = [&rows](const std::wstring& label) {
+        for (size_t i = 0; i < rows.size(); i++)
+            if (rows[i].label == label) {
+                settings.row = static_cast<int>(i);
+                return true;
+            }
+        return false;
+    };
+    focus(full == L"emus-default" ? L"Emulador predeterminado" : L"Añadir emulador…");
+    if (full == L"emus-add") {
+        if (focus(L"Añadir emulador…")) rows[settings.row].act();
+    } else if (full.rfind(L"emus-manage-", 0) == 0) {
+        const size_t colon = full.find(L':');
+        const std::string id = Narrow(full.substr(12, colon == std::wstring::npos ? colon : colon - 12));
+        if (!cfg.emulators.count(id) || !focus(EmuTitle(id))) return true;
+        rows[settings.row].act();
+        if (colon != std::wstring::npos && picker.open) {
+            const std::wstring which = full.substr(colon + 1);
+            const std::wstring label = which == L"default" ? L"Usar como predeterminado" : which == L"rename" ? L"Cambiar nombre"
+                                     : which == L"folder" ? L"Cambiar la carpeta de datos…" : which == L"remove" ? L"Quitar de NSW-Home" : L"";
+            for (size_t i = 0; i < picker.items.size(); i++)
+                if (picker.items[i] == label) {
+                    PickerChoose(static_cast<int>(i));
+                    break;
+                }
+        }
+    }
+    return true;
+}
+
 void SetupRefresh() {
     su.emus.clear();
-    for (const auto& e : kEmus) {
+    for (const EmuDef* def : EmuDefs()) {
+        const EmuDef& e = *def;
         auto it = cfg.emulators.find(e.id);
         if (it == cfg.emulators.end()) continue;
         std::wstring exe;
-        su.emus.push_back({e.id, it->second, FindEmulatorIn(it->second, exe) == e.id});
+        // (A further install, or a program added by hand, is not told by its file's name.)
+        const bool ok = EmuKind(e.id) == e.id ? FindEmulatorIn(it->second, exe) == e.id : EmuInfo(e.id).found;
+        su.emus.push_back({e.id, it->second, ok});
     }
     // What the chosen emulator itself has; with none chosen yet, what there is.
     su.status = EmuInfo(cfg.defaultEmu);
@@ -16152,18 +16378,29 @@ void SetupReport(const std::string& err) {
 void SetupTakeEmulator(const std::wstring& where) {
     if (where.empty()) return;
     std::wstring exe;
-    std::string id = FindEmulatorIn(where, exe);
-    if (id.empty()) {
+    const std::string kind = FindEmulatorIn(where, exe);
+    auto taken = [](const std::string& id) {
+        su.pc = false;
+        su.unsaved = false;
+        SetupRefresh();
+        for (int i = 0; i < static_cast<int>(su.emus.size()); i++)
+            if (su.emus[i].id == id) su.sel = i;
+        SetupRescan();
+    };
+    if (kind.empty()) {
+        // A program NSW-Home does not know may still be an emulator: the user says what it is.
+        const DWORD attrs = GetFileAttributesW(where.c_str());
+        if (!OnAndroid() && attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (!EmulatorWithExe(where).empty()) taken(AdoptEmulator(EmulatorWithExe(where), where));
+            else EmuAddCustom(where, [taken](const std::string& id) { taken(AdoptEmulator(id, cfg.emulators[id])); });
+            return;
+        }
         Info(L"Ahí no se ha encontrado ningún emulador.\n\nElige la carpeta o el programa de Ryujinx, Ryubing, Kenji-NX, Eden, Suyu o Citron.");
         return;
     }
-    AdoptEmulator(id, exe);
-    su.pc = false;
-    su.unsaved = false;
-    SetupRefresh();
-    for (int i = 0; i < static_cast<int>(su.emus.size()); i++)
-        if (su.emus[i].id == id) su.sel = i;
-    SetupRescan();
+    // (When that emulator is already configured from another folder and still
+    // there, this one is added beside it rather than in its place.)
+    taken(AdoptEmulator(kind, exe));
 }
 
 void SetupTakeKeys(const std::wstring& file) {
@@ -16638,7 +16875,7 @@ void DrawSetup(float dt) {
         const SetupRow& r = rows[i];
         const float ry = top + ys[i] - su.scroll;
         if (ry > 650 || ry + L.rowH < top - 10) continue;
-        const bool focused = i == su.sel && !leaving;
+        const bool focused = i == su.sel && !leaving && !picker.open; // (a list of choices over the page has the cursor)
         Line(L.x, ry + 0.5f, L.x + L.w, ry + 0.5f, T.sep, 1);
         Line(L.x, ry + L.rowH + 0.5f, L.x + L.w, ry + L.rowH + 0.5f, T.sep, 1);
         if (focused && s2) RRect(L.x - 7, ry - 2, L.w + 13.67f, L.rowH + 5, L.radius, T.focusBg);
@@ -16693,9 +16930,18 @@ void DrawSetup(float dt) {
     if (su.step > kSuLang || !su.first) hints.push_back({L"B", L"Atrás", Btn::B});
     hints.push_back({L"A", s2 ? L"Confirmar" : L"Aceptar", Btn::A});
     Footer(hints);
+    // (The questions about a program NSW-Home does not know are lists of choices.)
+    if (picker.open) {
+        hits.clear();
+        DrawPicker();
+    }
 }
 
 void SetupButton(Btn b) {
+    if (picker.open) {
+        PickerButton(b);
+        return;
+    }
     const bool s2 = S2();
     std::vector<SetupRow> rows = SetupRows();
     const int n = static_cast<int>(rows.size());
@@ -16918,11 +17164,17 @@ Game* NetplayGameByTitle(const std::string& titleId) {
 }
 
 // Whether the emulator this game starts with can play online, and why not.
+// What the netplay code knows an emulator as: the kind an install is of. A
+// program added by hand is none of the ones known to have online play.
+std::string NetplayKind(const std::string& emu) {
+    return EmuIsCustom(emu) ? std::string("custom") : EmuKind(emu);
+}
+
 const netplay::Support& NetplaySupportFor(const Game& g) {
     const std::string emu = GameEmulator(g.id);
     auto it = npSupport.find(emu);
     if (it == npSupport.end()) {
-        it = npSupport.emplace(emu, netplay::CanPlay(emu, EmuLabel(emu), EmuConfigPathOf(emu))).first;
+        it = npSupport.emplace(emu, netplay::CanPlay(NetplayKind(emu), EmuLabel(emu), EmuConfigPathOf(emu))).first;
         emuTried = false; // (ryucfg's one open file was this one: Settings reads its own again)
     }
     return it->second;
@@ -17034,7 +17286,7 @@ void NetplayInvite(const std::string& code, const std::string& gameId) {
             m.game = Narrow(gg->name);
             m.gameVersion = Narrow(gg->version);
             m.family = netplay::kFamilyRyuLdn;
-            m.emulator = emu;
+            m.emulator = NetplayKind(emu);
             m.emuVersion = Narrow(EmuInfo(emu).version);
             if (!netplay::Invite(NetplayOwner(), code, m)) {
                 Info(L"No se ha podido enviar la invitación.");
@@ -17081,7 +17333,7 @@ void NetplayAnswerBox(const netplay::Incoming& in) {
         Game* g = FindGame(gameId);
         netplay::Msg m;
         const std::string emu = GameEmulator(gameId);
-        m.emulator = emu;
+        m.emulator = NetplayKind(emu);
         m.emuVersion = Narrow(EmuInfo(emu).version);
         m.gameVersion = g ? Narrow(g->version) : std::string();
         if (!netplay::Answer(NetplayOwner(), code, true, m)) {
@@ -17320,7 +17572,7 @@ bool NetplayBeforeLaunch(const std::string& id) {
     }
     const std::string emu = GameEmulator(id);
     std::string err;
-    const bool ok = netplay::Apply(EmuConfigPathOf(emu), emu, s.inv.passphrase, err);
+    const bool ok = netplay::Apply(EmuConfigPathOf(emu), NetplayKind(emu), s.inv.passphrase, err);
     emuTried = false;
     if (!ok) {
         netplay::Cancel();
@@ -18089,6 +18341,11 @@ bool DebugLangRows(const std::wstring& full) {
 
 void DebugGoto(const std::wstring& name) {
     PcTestBegin();
+    if (DebugFeed(name)) return;
+    if (DebugEmus(name)) {
+        fade = 0;
+        return;
+    }
     if (DebugLang(name) || DebugMouse(name) || DebugSc(name) || DebugUser(name) || DebugFriends(name) || DebugBar(name) || DebugGame(name) || DebugLists(name) || DebugOverlays(name) ||
         DebugSetup(name) || DebugCapture(name) || DebugPads(name) || DebugA11y(name) || DebugPc(name) || DebugPadRows(name) || DebugUpd(name) || DebugAvatarFrame(name) || DebugWeb(name) || DebugCard(name) || DebugIngame(name) || DebugAmiibo(name) || DebugContent(name) || DebugNetplay(name)) {
         fade = 0;
