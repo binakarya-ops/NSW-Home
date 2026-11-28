@@ -73,6 +73,24 @@ void Log(const char* fmt, ...) {
 SDL_Window* window = nullptr;
 SDL_Renderer* renderer = nullptr;
 SDL_Texture* frameTex = nullptr;
+bool texFresh = true; // the texture holds no picture yet: the whole of the next one is sent
+bool vsyncOn = false;
+bool displayClock = false; // showing a frame waits for the display's refresh (see main)
+bool refreshStale = true;  // the window may be on another display: ReadRefresh
+int refreshDivider = 1;    // display refreshes per frame (see ReadRefresh)
+double refreshPeriod = 0;  // seconds, when the display's rate is known
+// A frame lasts 1/60 s, the console's rate, or the whole number of the
+// display's refreshes nearest to that when it is not one already.
+const std::chrono::steady_clock::duration kConsoleFrame =
+    std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / 60.0));
+std::chrono::steady_clock::duration frameTime = kConsoleFrame;
+std::chrono::steady_clock::time_point nextFrame; // WaitForFrame
+std::chrono::steady_clock::time_point shownAt;   // when the last frame shown came back from SDL_RenderPresent
+std::chrono::steady_clock::time_point wholeAt;   // when the whole picture was last sent
+bool shownOnce = false;
+bool redrawOnce = false; // the window was resized or uncovered: draw even if nothing is moving
+int sentFrames = 0, sentWhole = 0; // frames of which something was sent to the graphics card; all of it
+double sentShare = 0;              // the sum of the fractions sent
 int texW = 0, texH = 0;
 bool quit = false;
 bool fullscreen = false;
@@ -420,19 +438,111 @@ void FitToWindow() {
     if (w == texW && h == texH && frameTex) return;
     if (frameTex) SDL_DestroyTexture(frameTex);
     frameTex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_STREAMING, w, h);
+    texFresh = true;
     texW = w;
     texH = h;
     gfx::Resize(static_cast<UINT>(w), static_cast<UINT>(h));
 }
 
-void Present() {
+// How the display the window is on divides into frames: 60 Hz one refresh per
+// frame, 120 Hz two, 240 Hz four, all at the console's 60 frames a second. A
+// rate 60 does not divide (75, 144, 165 Hz) gets the whole number of refreshes
+// nearest to 1/60 s (75, 72 and 55 frames a second): at 60 on such a display
+// frames would stay up two refreshes, then three, and movement would judder.
+// Animations run on real time, so they last the same in every case.
+void ReadRefresh() {
+    refreshStale = false;
+    refreshDivider = 1;
+    refreshPeriod = 0;
+    frameTime = kConsoleFrame;
+    SDL_DisplayMode mode;
+    const int index = window ? SDL_GetWindowDisplayIndex(window) : -1;
+    if (!vsyncOn || index < 0 || SDL_GetCurrentDisplayMode(index, &mode) != 0 || mode.refresh_rate < 45) return;
+    const int n = (std::max)(1, (mode.refresh_rate + 20) / 60);
+    refreshDivider = n;
+    refreshPeriod = 1.0 / mode.refresh_rate;
+    if (abs(mode.refresh_rate - n * 60) > 2 * n)
+        frameTime = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(n * refreshPeriod));
+}
+
+// Sleeps until the next frame is due, one frame time after the last, on a
+// clock that does not drift. A caller that is on time already (within a
+// millisecond: the display's clock is not this one) or late is not held, and
+// the count starts again from there.
+void WaitForFrame() {
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point t = Clock::now();
+    if (t + std::chrono::milliseconds(1) < nextFrame) {
+        std::this_thread::sleep_until(nextFrame);
+        nextFrame += frameTime;
+    } else {
+        nextFrame = t + frameTime;
+    }
+}
+
+// Puts the frame gfx::End just finished on screen. Only the part of it that
+// differs from the frame before is sent to the graphics card, and when
+// nothing differs nothing is done at all, unless the window has to be shown
+// `again` (it was uncovered, resized...). `pace`: the frame is held to its
+// time (not in a stepped test run). Returns whether it was shown.
+bool Present(bool again, bool pace) {
+    using Clock = std::chrono::steady_clock;
     int w = 0, h = 0, stride = 0;
     const uint8_t* pixels = gfx::FramePixels(w, h, stride);
-    if (!pixels || !frameTex || w != texW || h != texH) return;
-    SDL_UpdateTexture(frameTex, nullptr, pixels, stride);
-    SDL_RenderClear(renderer);
-    SDL_RenderCopy(renderer, frameTex, nullptr, nullptr);
+    bool show = false;
+    if (pixels && frameTex && w == texW && h == texH) {
+        // Once a second the whole picture is sent whatever changed, as every
+        // frame used to be: a part that was lost on the way, or a texture the
+        // graphics card dropped without saying so, does not stay wrong.
+        if (Clock::now() - wholeAt > std::chrono::seconds(1)) texFresh = true;
+        SDL_Rect part = {0, 0, w, h};
+        const bool changed = gfx::FrameDamage(part.x, part.y, part.w, part.h);
+        if (texFresh) part = {0, 0, w, h};
+        show = changed || texFresh || again;
+        if (changed || texFresh) {
+            const bool whole = part.w == w && part.h == h;
+            if (SDL_UpdateTexture(frameTex, &part,
+                                  pixels + static_cast<size_t>(part.y) * stride + static_cast<size_t>(part.x) * 4,
+                                  stride) != 0) {
+                texFresh = true; // not sent: the whole picture goes with the next frame
+                redrawOnce = true;
+            } else {
+                texFresh = false;
+                if (whole) wholeAt = Clock::now();
+            }
+            sentFrames++;
+            if (whole) sentWhole++;
+            sentShare += static_cast<double>(part.w) * part.h / (static_cast<double>(w) * h);
+        }
+        if (show) {
+            SDL_RenderClear(renderer);
+            SDL_RenderCopy(renderer, frameTex, nullptr, nullptr);
+        }
+    }
+    if (pace && !displayClock) {
+        // Nothing here waits for the display, so the frame is handed over on
+        // the frame timer: at even intervals however long it took to draw
+        // (2 ms for a cursor, most of the frame for a whole page). Gated at
+        // its start instead, a slow frame after quick ones would reach the
+        // display a refresh late.
+        WaitForFrame();
+    } else if (pace && show && refreshDivider >= 2 && shownOnce) {
+        // The display is the clock (main's loop) and refreshes more than once
+        // per frame: SDL_RenderPresent would show this frame on the very next
+        // refresh, one after the last frame or three, depending on how long
+        // each took to draw. Held back until the refresh before the one it is
+        // due on has passed, every frame stays up the same number of them.
+        const Clock::time_point due =
+            shownAt + std::chrono::duration_cast<Clock::duration>(
+                          std::chrono::duration<double>((refreshDivider - 1 + 0.35) * refreshPeriod));
+        if (Clock::now() < due) std::this_thread::sleep_until(due);
+    }
+    if (!show) return false;
     SDL_RenderPresent(renderer);
+    shownAt = Clock::now();
+    shownOnce = true;
+    return true;
 }
 
 void MouseToDesign(int mx, int my, float& x, float& y) {
@@ -789,8 +899,6 @@ void OnText(const char* utf8) {
         if (c >= 32) ui::OnChar(c);
 }
 
-bool redrawOnce = false; // the window was resized or uncovered: draw even if nothing is moving
-
 void HandleEvent(const SDL_Event& e) {
     if (e.type == scanDoneEvent && scanDoneEvent) {
         auto* result = static_cast<std::vector<Game>*>(e.user.data1);
@@ -805,13 +913,25 @@ void HandleEvent(const SDL_Event& e) {
     case SDL_QUIT:
         quit = true;
         break;
+    case SDL_RENDER_TARGETS_RESET: // what the textures held is gone
+        texFresh = true;
+        redrawOnce = true;
+        break;
+    case SDL_RENDER_DEVICE_RESET: // and so are the textures
+        if (frameTex) SDL_DestroyTexture(frameTex);
+        frameTex = nullptr;
+        FitToWindow();
+        redrawOnce = true;
+        break;
     case SDL_WINDOWEVENT:
         switch (e.window.event) {
+        case SDL_WINDOWEVENT_DISPLAY_CHANGED:
         case SDL_WINDOWEVENT_SIZE_CHANGED:
         case SDL_WINDOWEVENT_EXPOSED:
         case SDL_WINDOWEVENT_RESTORED:
         case SDL_WINDOWEVENT_SHOWN:
             FitToWindow();
+            refreshStale = true;
             redrawOnce = true;
             break;
         case SDL_WINDOWEVENT_FOCUS_GAINED:
@@ -1409,15 +1529,22 @@ static void Usage() {
          "                             run the real window loop for n frames, never starting an\n"
          "                             emulator, then save the window's picture and exit; the\n"
          "                             script (RIGHT@30,DOWN@60) is sent as key presses\n"
+         "  --size <w>x<h>             the window's size when it is not full screen (1280x720)\n"
+         "  --step                     with --frames: every frame is exactly 1/60 s after the one\n"
+         "                             before and nothing waits, so two runs give the same pictures\n"
          "Environment: NSWHOME_DATA (data folder), NSWHOME_EMUDATA (stand-in for the folder\n"
          "the emulators keep their data in), NSWHOME_DRIVE_ROOT (where X:\\ paths are\n"
-         "mounted, default /mnt), NSWHOME_RENDER_HEIGHT (draw no taller than this many pixels).");
+         "mounted, default /mnt), NSWHOME_RENDER_HEIGHT (draw no taller than this many pixels),\n"
+         "NSWHOME_REDRAW_ALL=1 (draw every frame whole instead of only what changed),\n"
+         "NSWHOME_VERIFY_REDRAW=1 (check every frame against a whole drawing of it; slow), "
+         "NSWHOME_DISPLAY_CLOCK=1 or 0 (frames timed by the display's refresh, or by the program's own timer).");
 }
 
 int main(int argc, char** argv) {
     bool windowed = false, background = false, noSetup = false;
     std::wstring shotScreen, shotFile, seqScreen, seqDir, seqScript, framesFile, framesScript;
-    int seqFrames = 0, runFrames = 0;
+    int seqFrames = 0, runFrames = 0, winW = 1280, winH = 720;
+    bool fixedStep = false;
     std::vector<std::wstring> args;
     for (int i = 0; i < argc; i++) args.push_back(port::Wide(argv[i]));
     for (int i = 1; i < argc; i++) {
@@ -1427,7 +1554,13 @@ int main(int argc, char** argv) {
         else if (a == L"--background") background = true;
         else if (a == L"--log") logging = true;
         else if (a == L"--no-setup") noSetup = true; // automated runs: straight to the menu
-        else if (a == L"--help" || a == L"-h") {
+        else if (a == L"--step") fixedStep = true;
+        else if (a == L"--size" && i + 1 < argc) {
+            int w = 0, h = 0;
+            if (swscanf_s(next(1).c_str(), L"%dx%d", &w, &h) == 2 && w >= 320 && h >= 180 && w <= 16384 && h <= 16384)
+                winW = w, winH = h;
+            i += 1;
+        } else if (a == L"--help" || a == L"-h") {
             Usage();
             return 0;
         } else if (a == L"--shotseq" && i + 3 < argc) {
@@ -1517,7 +1650,7 @@ int main(int argc, char** argv) {
 
     Display home = TargetDisplay();
     window = SDL_CreateWindow("NSW-Home", SDL_WINDOWPOS_CENTERED_DISPLAY(home.index),
-                              SDL_WINDOWPOS_CENTERED_DISPLAY(home.index), 1280, 720,
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(home.index), winW, winH,
                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_HIDDEN);
     ApplyTitle(); // the name chosen in Settings, when there is one
     if (window) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_PRESENTVSYNC);
@@ -1532,6 +1665,22 @@ int main(int argc, char** argv) {
     SDL_zero(info);
     SDL_GetRendererInfo(renderer, &info);
     const bool vsync = (info.flags & SDL_RENDERER_PRESENTVSYNC) != 0;
+    vsyncOn = vsync;
+    // What keeps time. Where SDL_RenderPresent waits for the display's refresh
+    // (OpenGL with vsync) the display does, as it always did. SDL's Metal
+    // renderer hands the frame over and comes back at once (it only waits
+    // when all the window's buffers are queued), and without vsync nothing
+    // waits: there the frame timer does. NSWHOME_DISPLAY_CLOCK=1 or 0 says
+    // which, should a system need the other.
+    displayClock = vsync && !(info.name && strcmp(info.name, "metal") == 0);
+    if (const char* v = getenv("NSWHOME_DISPLAY_CLOCK"))
+        if (*v) displayClock = *v != '0';
+    // The picture is kept from frame to frame and only what changes in it is
+    // drawn and sent again. NSWHOME_REDRAW_ALL=1: every frame whole, as before.
+    {
+        const char* v = getenv("NSWHOME_REDRAW_ALL");
+        gfx::SetDeferred(!(v && *v && *v != '0'));
+    }
     Log("video %s, renderer %s%s, text in %s", driver ? driver : "?", info.name ? info.name : "?", vsync ? " (vsync)" : "",
         gfx::FontDescription().c_str());
 
@@ -1548,19 +1697,31 @@ int main(int argc, char** argv) {
     using Clock = std::chrono::steady_clock;
     Clock::time_point start = Clock::now(), last = start;
     int frames = 0;
-    double drawMs = 0, worstMs = 0;
+    double drawMs = 0, worstMs = 0, showMs = 0;
     bool cursorShown = true, handShown = false;
     SDL_Cursor* handCursor = nullptr; // made the first time it is wanted
+    nextFrame = start;
+    const bool stepping = fixedStep && runFrames > 0; // repeatable test run: no waiting
 
     while (!quit) {
         const Uint32 flags = SDL_GetWindowFlags(window);
         bool foreground = windowVisible && MenuFocused();
         bool render = windowVisible && (forceForeground || !(flags & SDL_WINDOW_MINIMIZED)) &&
                       (foreground || ui::Animating() || redrawOnce);
-        // An active menu is paced by the display. Hidden behind a game it
-        // wakes 10 times a second for the Guide button and the emulator;
-        // otherwise it idles until something happens.
-        if (!render) SDL_WaitEventTimeout(nullptr, gamePid ? 100 : 250);
+        // An active menu runs 60 times a second (below). Hidden behind a game
+        // it wakes 10 times a second for the Guide button and the emulator;
+        // otherwise it idles until something happens, and an event wakes it
+        // at once.
+        if (!render) {
+            SDL_WaitEventTimeout(nullptr, gamePid ? 100 : 250);
+        } else if (!stepping && displayClock) {
+            // A frame that came back from the display is on time already. One
+            // that was not shown (nothing changed), or came back from a
+            // display that did not wait after all, is early: the rest of its
+            // time is slept here. Without the display's clock the wait is in
+            // Present, just before the frame is handed over.
+            WaitForFrame();
+        }
 
         SDL_Event e;
         while (SDL_PollEvent(&e)) HandleEvent(e);
@@ -1590,28 +1751,30 @@ int main(int argc, char** argv) {
         }
 
         Clock::time_point now = Clock::now();
+        if (stepping) now = start + std::chrono::microseconds(frames * 1000000LL / 60);
         if (render) {
+            // Shown again even if nothing in it changed: when asked to, and
+            // once a second in any case, should the desktop have lost the
+            // window's picture without saying so.
+            const bool again = redrawOnce || !shownOnce || Clock::now() - shownAt > std::chrono::seconds(1);
             redrawOnce = false;
+            if (refreshStale) ReadRefresh();
             for (const auto& st : script)
                 if (st.frame == frames) PushScriptKey(st.what);
             float dt = std::chrono::duration<float>(now - last).count();
             last = now;
             FitToWindow();
+            const Clock::time_point began = Clock::now();
             ui::Draw(std::chrono::duration<double>(now - start).count(), (std::min)(dt, 0.1f));
             gfx::End();
-            double ms = std::chrono::duration<double, std::milli>(Clock::now() - now).count();
+            const Clock::time_point drawn = Clock::now();
+            double ms = std::chrono::duration<double, std::milli>(drawn - began).count();
             drawMs += ms;
             worstMs = (std::max)(worstMs, ms);
-            Present();
+            Present(again, !stepping);
+            showMs += std::chrono::duration<double, std::milli>(Clock::now() - drawn).count();
             frames++;
             if (runFrames > 0 && frames >= runFrames) quit = true;
-            // Presenting normally waits for the display. Where it does not (no
-            // vsync, or a driver that ignores it) the frame comes back at once:
-            // hold the loop to 60 frames a second instead of spinning.
-            double spent = std::chrono::duration<double, std::milli>(Clock::now() - now).count();
-            if (!vsync || spent < 5.0) {
-                if (spent < 16.0) SDL_Delay(static_cast<Uint32>(16.0 - spent));
-            }
         } else {
             last = now;
         }
@@ -1622,12 +1785,14 @@ int main(int argc, char** argv) {
         gfx::FramePixels(w, h, stride);
         bool saved = framesFile.empty() || gfx::SaveOffscreenPng(framesFile);
         printf("frames %d, picture %dx%d, draw %.2f ms average, %.2f ms worst, video %s, renderer %s%s, audio %s, "
-               "font %s%s, games %zu, pads %d%s\n",
+               "font %s%s, games %zu, pads %d%s, sent %d frames (%d whole, %.1f %% of the pixels on average), "
+               "sending and showing %.2f ms average, %.2f s\n",
                frames, w, h, frames ? drawMs / frames : 0.0, worstMs, driver ? driver : "?", info.name ? info.name : "?",
                vsync ? " (vsync)" : "", audioDev ? SDL_GetCurrentAudioDriver() : "none", gfx::FontDescription().c_str(),
                consoleFont ? " (console font)" : "", games.size(),
                static_cast<int>(padConnected[0] + padConnected[1] + padConnected[2] + padConnected[3]),
-               saved ? "" : ", PICTURE NOT SAVED");
+               saved ? "" : ", PICTURE NOT SAVED", sentFrames, sentWhole, sentFrames ? sentShare * 100.0 / sentFrames : 0.0,
+               frames ? showMs / frames : 0.0, std::chrono::duration<double>(Clock::now() - start).count());
     }
 
     // Turning the console off ends the game too.

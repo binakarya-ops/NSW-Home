@@ -81,6 +81,16 @@ namespace gfx {
 // The picture gfx::End() just finished: 32-bit BGRX rows (native-endian
 // 0xXXRRGGBB), `stride` bytes apart. Null when there is no target.
 const uint8_t* FramePixels(int& w, int& h, int& stride);
+// On: from the next Begin, a frame is drawn at End, and only where it differs
+// from the frame before (the picture is kept from one frame to the next).
+// For a window whose picture is otherwise drawn whole on every frame; off by
+// default. With NSWHOME_VERIFY_REDRAW=1 in the environment every frame is
+// also checked against a whole drawing of it, and the program stops at the
+// first pixel that differs.
+void SetDeferred(bool on);
+// After End: the part of the picture that End drew, in pixels. False when
+// the picture is the one it already was. Without SetDeferred: all of it.
+bool FrameDamage(int& x, int& y, int& w, int& h);
 // Name of the font file text is drawn with (the console font shows as
 // "(memory)"), for diagnostics.
 std::string FontDescription();
