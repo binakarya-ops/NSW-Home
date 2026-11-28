@@ -28,6 +28,13 @@ Scenarios (every code is made by its peer and thrown away with its folder):
              fetch it once its copy of the status names it, and the queries
              both cost. B must end up with the very same bytes. One run of
              --duration seconds (default 420); nothing is repeated.
+  icons      A has games with icons (--icons <folder>: files named
+             <title id>.jpg, 16 hex digits, six at most are used) and shares
+             under the terms of before; B asks A, A accepts, and B asks for
+             every icon A's status announces. Measured: how long A takes to
+             store the pieces and name the icons, how long B takes to fetch
+             them, and the queries both cost. One run of --duration seconds
+             (give it 900 or more: thirty pieces go one at a time).
 
 --poll / --inbox / --answer are the module's intervals (60 / 120 / 60 are
 the menu's own). Everything the peers print goes to <work>/<tag>_<peer>.log;
@@ -343,10 +350,72 @@ def picture(r, a, say):
     traffic(r, say, ["A", "B"])
 
 
+def icons(r, a, say):
+    dur = a.duration
+    if not a.icons or not os.path.isdir(a.icons):
+        say("icons: give --icons <folder> with files named <title id>.jpg")
+        return
+    folder = os.path.abspath(a.icons)
+    files = sorted(f for f in os.listdir(folder) if re.fullmatch(r"[0-9a-fA-F]{16}\.jpe?g", f))[:6]
+    args = []
+    for f in files:
+        args += ["--icon", f[:16], os.path.join(folder, f)]
+    ca = r.start("A", ["--accept"] + args, dur)
+    time.sleep(20)
+    r.start("B", ["--request", ca, "--want-icons"], dur - 20)
+    r.wait()
+    rows_a, rows_b = r.lines("A"), r.lines("B")
+    own = next((x for t, k, x in rows_a if k == "OWNICONS"), None)
+    say(f"A's icons ({len(files)} files): {own}" if own else "A's icons: NOT HANDED OVER")
+    fr = r.first("A", "FRIEND")
+    say(f"A and B friends {fr - r.t0:.0f} s after A started" if fr else "A and B did NOT become friends in time")
+    # A: the pieces, and the statuses that name icons.
+    pieces = [(t, x) for t, k, x in rows_a if k == "NET" and x.startswith("put icon ") and " bytes=" in x]
+    named = [(t, x) for t, k, x in rows_a if k == "NET" and x.startswith("put status ") and " icons=" in x]
+    if pieces:
+        first = pieces[0][0] - (field(pieces[0][1], "seconds") or 0)
+        q = [field(x, "lookup_queries", int) or 0 for t, x in pieces]
+        secs = [field(x, "seconds") or 0 for t, x in pieces]
+        failed = len([1 for t, x in pieces if " stored=0/" in x])
+        say(f"upload: {len(pieces)} piece writes ({failed} stored nowhere) over {pieces[-1][0] - first:.1f} s; "
+            f"per piece {statistics.median(secs):.1f} s median, {max(secs):.1f} s at most; lookup queries {sum(q)} in all")
+        if named:
+            most = max(field(x, "icons", int) or 0 for t, x in named)
+            full = next((t for t, x in named if (field(x, "icons", int) or 0) == most), None)
+            say(f"upload: first status naming an icon {named[0][0] - first:.1f} s after the first piece began; "
+                f"{most} icons named {full - first:.1f} s after it; {len(named)} statuses naming icons in all")
+        else:
+            say("upload: the status NEVER named an icon")
+    else:
+        say("upload: NO PIECE WRITTEN")
+    # B: the pieces read, the icons taken, what its entry for A says at the end.
+    gets = [(t, x) for t, k, x in rows_b if k == "NET" and x.startswith("get icon ")]
+    taken = [t for t, k, x in rows_b if k == "NET" and x.startswith("icon from=") and x.endswith(" taken")]
+    refused = [x for t, k, x in rows_b if k == "NET" and x.startswith("icon from=") and x.endswith(" refused")]
+    code = r.codes["A"]
+    seen = [x for t, k, x in rows_b if k == "SEEN" and x.startswith(code)]
+    if gets:
+        first = gets[0][0] - (field(gets[0][1], "seconds") or 0)
+        q = [field(x, "queries", int) or 0 for t, x in gets]
+        secs = [field(x, "seconds") or 0 for t, x in gets]
+        miss = len([1 for t, x in gets if "found=0" in x])
+        say(f"fetch: {len(gets)} piece reads ({miss} found nothing), {statistics.median(secs):.1f} s median, {max(secs):.1f} s at most; queries {sum(q)} in all")
+        say(f"fetch: {len(taken)} icons whole and checked" + (f", the last {taken[-1] - first:.1f} s after the first read began" if taken else "")
+            + (f"; refused: {len(refused)}" if refused else ""))
+    else:
+        say("fetch: B read NO PIECE")
+    say(f"B's entry for A at the end: {r.anon(seen[-1])}" if seen else "B never saw A")
+    # What went out for B, who has no icons: nothing of one.
+    leaked = [x for t, k, x in rows_b if k == "NET" and (x.startswith("put icon") or (x.startswith("put status ") and " icons=" in x))]
+    say(f"B (no icons handed over) wrote anything of an icon: {len(leaked)}")
+    traffic(r, say, ["A", "B"])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("work")
-    ap.add_argument("scenario", choices=["flow", "more", "stranger", "play", "picture"])
+    ap.add_argument("scenario", choices=["flow", "more", "stranger", "play", "picture", "icons"])
+    ap.add_argument("--icons", default=None)
     ap.add_argument("--picture", default=os.path.join(HERE, "friends_pic4.jpg"))
     ap.add_argument("--duration", type=float, default=420)
     ap.add_argument("--invites", type=int, default=3)
@@ -365,7 +434,7 @@ def main():
         print(s, flush=True)
 
     say(f"scenario={a.scenario} poll={a.poll}s inbox={a.inbox}s answer={a.answer}s")
-    {"flow": flow, "more": more, "stranger": stranger, "play": play, "picture": picture}[a.scenario](r, a, say)
+    {"flow": flow, "more": more, "stranger": stranger, "play": play, "picture": picture, "icons": icons}[a.scenario](r, a, say)
     with open(os.path.join(a.work, f"{a.tag}_summary.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
 

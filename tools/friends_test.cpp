@@ -21,7 +21,13 @@
 //   nothing about a picture goes out with the status;
 //   a friend's picture arriving: the same bytes, the one before kept until
 //   the new one is whole, pieces written over, a picture that is refused, the
-//   files in friendpics and their removal.
+//   files in friendpics and their removal;
+//   game icons: the status' key for them and its bytes at the largest list
+//   of games, what readers of before make of it, hostile values of it; the
+//   sender (which six, pieces before the status, keep-alive, sharing off,
+//   a friend removed, the next starts) and the receiver (nothing fetched
+//   unasked, the same icon from two friends, pieces that are not what they
+//   must be, a friend who lists many, the folder's size).
 //
 // Build and run: tools\build_friends.bat   (or, anywhere:
 //   g++ -std=c++17 -Wall -Wextra -O2 tools/friends_test.cpp src/fr_crypto.cpp src/fr_dht.cpp src/fr_net.cpp src/friends.cpp -lpthread)
@@ -2867,6 +2873,22 @@ int PicOffline() {
     Check(!PictureOf("xyz", got) && !PictureOf(x + "00", got) && PictureOf(y, got) && got == "not a picture", "offline: a name that is not 32 hex digits, or bytes too long, change nothing");
     TestSetPicture(x, "");
     Check(!PictureOf(x, got) && PictureOf(y, got), "offline: empty bytes take a picture away");
+    // A made-up friend whose status lists icons: the entry shows them, held or not.
+    Friend h;
+    h.code = "210987654321";
+    h.st.nick = "Jugadora";
+    h.known = true;
+    h.st.games = {{TitleOf(1), "Juego 1", 100}, {TitleOf(2), "Juego 2", 50}};
+    h.st.icons = {{TitleOf(1), PictureHash(small), static_cast<uint32_t>(small.size())}, {TitleOf(2), frc::Unhex(y), 3000}, {"", frc::Unhex(y), 3000}, {TitleOf(3), "short", 3000}};
+    TestAddFriend("U", h);
+    auto l = List("U");
+    Check(l.size() == 2 && l[1].icons.size() == 2 && l[1].icons[0].id == TitleOf(1) && l[1].icons[0].pic == x && !l[1].icons[0].ready && l[1].icons[1].pic == y &&
+              l[1].icons[1].ready && l[0].icons.empty(),
+          "offline: a made-up friend's icons are listed by game and name, and say whether their bytes are held");
+    TestSetPicture(x, small);
+    WantPictures("U", {{h.code, x}});
+    l = List("U");
+    Check(l.size() == 2 && l[1].icons[0].ready && PictureOf(l[1].icons[0].pic, got) && got == small, "offline: bytes given for an icon's name make it ready");
     Shutdown();
     Check(!Exists(PicPath(PictureHash(small))) && !Exists("friendpics/notes.txt") && !Exists("friends.dat"), "offline: nothing is written to disk");
     return failed;
@@ -3566,6 +3588,316 @@ int IconDat() {
     return failed;
 }
 
+// "--icon-get1": the receiver (nothing fetched that no page asked for, one
+// icon asked for, the same icon from two friends, a game that leaves a
+// status, pieces that are not what they must be, a friend who lists many,
+// the folder's size, a friend removed elsewhere); "--icon-get2": the next
+// start on what that run left.
+
+const char* const kIconFetchLine = "get icon from=";
+std::string HexOf(const std::string& hash) {
+    return frc::Hex(hash);
+}
+// A friend's icon as the pages see it: the entry of List for that game ("" when there is none).
+friends::FriendIcon IconOf(const std::string& owner, const std::string& code, int game) {
+    friends::Friend f;
+    if (FindFriend(owner, code, f))
+        for (const friends::FriendIcon& i : f.icons)
+            if (i.id == TitleOf(game)) return i;
+    return {};
+}
+void CleanIconPics() {
+    for (int k = 0; k < 100; k++)
+        for (size_t pad : {size_t{0}, size_t{700}, size_t{3012}}) {
+            const std::string path = PicPath(friends::PictureHash(IconPic(k, pad)));
+            remove(path.c_str());
+            remove((path + ".tmp").c_str());
+        }
+    CleanPics();
+}
+
+int IconGet1() {
+    using namespace friends;
+    const TestIcons ic;
+    const std::string real2 = Pic(kPicReal2), hReal2 = PictureHash(real2), xReal2 = frc::Hex(hReal2);
+    UseMemoryNetwork();
+    Tuning t = FastTuning();
+    t.iconSeconds = 1000;
+    SetTuning(t);
+    KeepLog();
+    Init(".", false);
+    for (const char* who : {"A", "B", "C", "G"}) StartUser(who);
+    const std::string a = OwnCode("A"), b = OwnCode("B"), c = OwnCode("C"), g = OwnCode("G");
+    Check(Befriend("B", "A") && Befriend("B", "C") && Befriend("B", "G") && Befriend("A", "C"), "icons: (B is friends with A, C and G; A with C)");
+    std::string aKey, aPlace, got;
+    TestOwnPlace("A", aKey, aPlace);
+    Status st;
+    Friend fa;
+    auto hx = [&](int k) { return HexOf(ic.hash(k)); };
+    auto fetched = [&](const std::string& from, const std::string& hash, size_t since = 0) { return LogCount(kIconFetchLine + from, " hash=" + frc::Hex(hash.substr(0, 4)), since); };
+    auto ready = [&](const std::string& code, int game, int icon) {
+        const FriendIcon i = IconOf("B", code, game);
+        std::string bytes;
+        return i.pic == hx(icon) && i.ready && PictureOf(i.pic, bytes) && bytes == ic.pic[static_cast<size_t>(icon)] && PictureCheck(bytes);
+    };
+    auto listed = [&](const std::string& code, int game, int icon) {
+        const FriendIcon i = IconOf("B", code, game);
+        return i.pic == hx(icon) && !i.ready;
+    };
+    auto held = [&](int icon) {
+        std::string bytes;
+        return PictureOf(hx(icon), bytes) && bytes == ic.pic[static_cast<size_t>(icon)];
+    };
+
+    // ---- A shows a profile picture and four icons; B asks for none
+    SetTerms("A", kTermsVersion);
+    SetPictureOn("A", true);
+    SelfWith("A", 0, 8);
+    Check(SetPicture("A", real2) && ic.give("A", {0, 1, 2, 3}) == 4 && WaitFor([&] { return FindFriend("B", a, fa) && IconGames(fa.st) == "0,1,2,3" && fa.pic == xReal2; }, 15),
+          "receiver: (A's status names four icons; B is shown A with its profile picture)");
+    Check(fa.icons.size() == 4 && listed(a, 0, 0) && listed(a, 1, 1) && listed(a, 2, 2) && listed(a, 3, 3) && IconOf("B", a, 4).pic.empty(),
+          "receiver: the friend's entry lists the four, each by its game and its name, none held");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    Check(LogCount(kIconFetchLine, "") == 0 && !held(0) && !held(1) && !Exists(PicPath(ic.hash(1))) && PictureOf(xReal2, got) && got == real2,
+          "receiver: an icon no page asked for is not fetched; the profile picture is, as before");
+    // What a page may hand over that is no wish at all.
+    WantPictures("B", {{"12345", hx(1)}, {a, "zz"}, {a, hx(1).substr(1)}, {a, hx(1) + "00"}, {"", ""}});
+    WantPictures("nobody at all", {{a, hx(1)}});
+    WantPictures("A", {{a, hx(1)}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    Check(LogCount(kIconFetchLine, "") == 0, "receiver: a wish that names no friend's icon fetches nothing (nor one of a user who is not that friend's friend)");
+
+    // ---- B asks for one
+    const unsigned version = Version();
+    WantPictures("B", {{a, hx(1)}});
+    Check(WaitFor([&] { return ready(a, 1, 1); }, 10) && FileIs(PicPath(ic.hash(1)), ic.pic[1]) && Version() != version,
+          "receiver: the icon asked for arrives: the entry says so, the bytes are identical, and it is kept as a file");
+    Check(fetched(a, ic.hash(1)) == 5 && LogCount(kIconFetchLine, "") == 5 && LogCount(kIconFetchLine, " found=1") == 5 && listed(a, 0, 0) && listed(a, 2, 2) && !held(0),
+          "receiver: read in five pieces, each once; the three not asked for are not fetched");
+    Check(FindFriend("B", a, fa) && fa.pic == xReal2 && PictureOf(xReal2, got) && got == real2, "receiver: the profile picture is shown beside it");
+
+    // ---- the same icon announced by two friends is fetched and kept once
+    SelfWith("C", 0, 3);
+    Check(SetIcons("C", {{TitleOf(0), ic.pic[0]}, {TitleOf(1), ic.pic[1]}, {TitleOf(2), ic.pic[9]}}) == 3 &&
+              WaitFor([&] { Friend f; return FindFriend("B", c, f) && f.icons.size() == 3; }, 15),
+          "two friends: (C's status names three icons, two of them the very icons A has)");
+    Check(ready(c, 1, 1) && fetched(c, ic.hash(1)) == 0 && listed(c, 0, 0) && listed(c, 2, 9), "two friends: the one B holds from A is there for C's entry at once, with nothing fetched");
+    Check(Terms("C") == 1 && !PictureOn("C") && !PictureWanted("C") && Sharing("C"),
+          "two friends: (C sends its icons under the terms of before, with the picture switch off: sharing is all it takes)");
+    size_t mark = LogSize();
+    WantPictures("B", {{c, hx(0)}, {a, hx(0)}, {a, hx(1)}, {c, hx(1)}});
+    Check(WaitFor([&] { return ready(c, 0, 0) && ready(a, 0, 0); }, 10) && LogCount(kIconFetchLine, " hash=" + hx(0).substr(0, 8)) == 1 && fetched(c, ic.hash(0)) == 1 &&
+              LogCount(kIconFetchLine, "", mark) == 1 && FileIs(PicPath(ic.hash(0)), ic.pic[0]),
+          "two friends: asked for from both, it is read once (from the one wanted more) and held once, for both entries");
+
+    // ---- a game leaves a status: its icon stays while another status lists it, and goes when none does
+    SelfWith("A", 0, 1);
+    Check(WaitFor([&] { return FindFriend("B", a, fa) && IconGames(fa.st) == "0"; }, 10) && fa.icons.size() == 1, "dropped: (A's status lists one game and its icon)");
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    Check(held(1) && Exists(PicPath(ic.hash(1))) && ready(c, 1, 1), "dropped: an icon one friend no longer lists stays while another's status lists it");
+    Check(SetIcons("C", {{TitleOf(0), ic.pic[0]}, {TitleOf(2), ic.pic[9]}}) == 2 && WaitFor([&] { return !held(1) && !Exists(PicPath(ic.hash(1))); }, 10) &&
+              IconOf("B", c, 1).pic.empty(),
+          "dropped: once no friend's status lists it, it is dropped and its file deleted (though a page still asks for it)");
+    Check(held(0) && ready(a, 0, 0) && ready(c, 0, 0) && FindFriend("B", a, fa) && fa.pic == xReal2, "dropped: the others stay");
+
+    // ---- pieces that are not what they must be
+    ben::Val users;
+    const std::string aSeed = ReadDat(users) && users.Get("A") ? users.Get("A")->Str_("gs") : std::string();
+    Check(aSeed.size() == 32 && frc::Ed25519Public(aSeed) == aPlace, "hostile pieces: (the test has the key of A's status place, as only A does)");
+    WantPictures("B", {});
+    SelfWith("A", 0, 8);
+    Check(WaitFor([&] { return FindFriend("B", a, fa) && IconGames(fa.st) == "0,1,2,3"; }, 10) && ready(a, 0, 0) && listed(a, 1, 1) && listed(a, 2, 2) && listed(a, 3, 3),
+          "hostile pieces: (A's status names the four again)");
+    // One piece written over with something that is no piece: asked for again, never shown; put back, the icon arrives.
+    Check(aSeed.size() == 32 && Plant(aSeed, IconSalt(aKey, ic.hash(2), 1), std::string(1, 2) + frc::RandomBytes(300)), "hostile pieces: (a piece of an icon of two is written over with random bytes)");
+    mark = LogSize();
+    WantPictures("B", {{a, hx(2)}});
+    {
+        const std::string miss = kIconFetchLine + a + " hash=" + hx(2).substr(0, 8) + " piece=1/2";
+        Check(WaitFor([&] { return LogCount(miss, " found=0", mark) >= 4; }, 10) && listed(a, 2, 2) && !held(2) && !Exists(PicPath(ic.hash(2))),
+              "hostile pieces: a piece that is not there is asked for again and again; the icon is not held");
+        Check(LogCount(kIconFetchLine + a + " hash=" + hx(2).substr(0, 8) + " piece=0/2", "", mark) == 1, "hostile pieces: the piece already read is not asked for again");
+        double at[4];
+        for (int k = 0; k < 4; k++) at[k] = LogTime(LogFind(miss, " found=0", mark, k + 1));
+        Check(at[1] - at[0] >= 0.19 && at[2] - at[1] >= 0.39 && at[3] - at[2] >= 0.79, "hostile pieces: each time after a wait twice as long as the one before");
+        Check(Plant(aSeed, IconSalt(aKey, ic.hash(2), 1), SealPicChunk(aKey, ic.hash(2), 1, ic.pic[2].substr(kPicChunk))), "hostile pieces: (the piece is put back)");
+        RefreshNow();
+        Check(WaitFor([&] { return ready(a, 2, 2); }, 10) && FileIs(PicPath(ic.hash(2)), ic.pic[2]), "hostile pieces: once the piece is there the icon arrives, identical");
+    }
+    // A piece of the profile picture, and a piece of another icon, offered at an icon's place: not taken.
+    Check(Plant(aSeed, IconSalt(aKey, ic.hash(3), 0), SealPicChunk(aKey, hReal2, 0, real2.substr(0, kPicChunk))), "hostile pieces: (a piece of the profile picture is put at an icon's place)");
+    mark = LogSize();
+    WantPictures("B", {{a, hx(3)}, {a, hx(2)}});
+    {
+        const std::string line = kIconFetchLine + a + " hash=" + hx(3).substr(0, 8) + " piece=0/1";
+        Check(WaitFor([&] { return LogCount(line, " found=0", mark) >= 2; }, 10) && LogCount(line, " found=1", mark) == 0 && listed(a, 3, 3),
+              "hostile pieces: a piece of the profile picture under an icon's name is not taken");
+        Check(Plant(aSeed, IconSalt(aKey, ic.hash(3), 0), SealPicChunk(aKey, ic.hash(0), 0, ic.pic[0])) && Plant(aSeed, IconSalt(aKey, ic.hash(3), 0), SealPicChunk(aKey, ic.hash(3), 0, ic.pic[3].substr(1))),
+              "hostile pieces: (then a piece of another icon, then one of this icon that is a byte short)");
+        RefreshNow();
+        const int before = LogCount(line, " found=0", mark);
+        Check(WaitFor([&] { return LogCount(line, " found=0", mark) >= before + 2; }, 10) && LogCount(line, " found=1", mark) == 0, "hostile pieces: nor is one of another icon, or of another length");
+        // Sealed by the friend as that piece of that icon, as long as it must be, and not the bytes the hash names: refused, for good.
+        std::string wrong = ic.pic[3];
+        wrong[400] ^= 1;
+        Check(Plant(aSeed, IconSalt(aKey, ic.hash(3), 0), SealPicChunk(aKey, ic.hash(3), 0, wrong)), "hostile pieces: (then the friend's own seal over other bytes of the right length)");
+        RefreshNow();
+        Check(WaitFor([&] { return LogFind("icon from=" + a + " hash=" + hx(3).substr(0, 8), " refused", mark) >= 0; }, 10) && listed(a, 3, 3) && !Exists(PicPath(ic.hash(3))) &&
+                  !Exists(PicPath(ic.hash(3)) + ".tmp") && !Exists(PicPath(PictureHash(wrong))),
+              "hostile pieces: an icon whose bytes do not make the hash named is refused: not held, nothing kept");
+        const int gets = LogCount(line, "", mark);
+        RefreshNow();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+        Check(LogCount(line, "", mark) == gets && listed(a, 3, 3) && ready(a, 2, 2), "hostile pieces: and it is not fetched from that friend again while the status goes on listing it");
+    }
+
+    // ---- a friend whose status lists more than a status may, a length no icon has, and other icons every time
+    {
+        std::string gKey, gPlace;
+        TestOwnPlace("G", gKey, gPlace);
+        SetSharing("G", false);
+        Friend fg;
+        Check(WaitFor([&] { return FindFriend("B", g, fg) && fg.st.state == SignedOff; }, 10), "many icons: (G has stopped sharing; the test writes at G's place from here on)");
+        const std::string gSeed = ReadDat(users) && users.Get("G") ? users.Get("G")->Str_("gs") : std::string();
+        auto status = [&](int64_t time, const std::string& y) {
+            ben::Val d = ben::Val::MakeDict();
+            d.Set("v", 2).Set("n", "Prueba G").Set("s", 0).Set("t", time).Set("p", 5).Set("c", 3);
+            ben::Val l = ben::Val::MakeList();
+            for (int k = 0; k < 8; k++) {
+                ben::Val game = ben::Val::MakeList();
+                game.list.push_back(frc::Unhex(TitleOf(k)));
+                game.list.push_back("Juego " + std::to_string(k));
+                game.list.push_back(int64_t{100});
+                l.list.push_back(game);
+            }
+            d.Set("l", l).Set("y", y);
+            return std::string(1, 2) + SealLike(gKey, "status", frc::RandomBytes(12), ben::Encode(d));
+        };
+        auto name = [](const std::string& what, int k) { return friends::PictureHash(what + std::to_string(k)); };
+        // Nine records: the first names a length no icon has, the ninth is one too many.
+        std::string y = IconRecord(IconKey(TitleOf(0)), name("z", 0), 65535);
+        std::vector<std::pair<std::string, std::string>> want = {{g, HexOf(name("z", 0))}};
+        for (int k = 0; k < 8; k++) {
+            y += IconRecord(IconKey(TitleOf(k)), name("x", k), 3000);
+            want.emplace_back(g, HexOf(name("x", k)));
+        }
+        const int64_t time = UnixNow() + 100000;
+        mark = LogSize();
+        Check(gSeed.size() == 32 && frc::Ed25519Public(gSeed) == gPlace && Plant(gSeed, kStatusSalt, status(time, y)) &&
+                  WaitFor([&] { return FindFriend("B", g, fg) && fg.icons.size() == 7; }, 10) && fg.icons[0].id == TitleOf(0) && fg.icons[0].pic == HexOf(name("x", 0)) &&
+                  fg.icons[6].pic == HexOf(name("x", 6)),
+              "many icons: of nine records, one with a length of 65535, the seven good ones among the first eight are listed");
+        WantPictures("B", want);
+        auto begun = [&](const std::string& what) {
+            int n = 0;
+            for (int k = 0; k < 8; k++) n += fetched(g, name(what, k), mark) > 0 ? 1 : 0;
+            return n;
+        };
+        Check(WaitFor([&] { return begun("x") == 7; }, 10) && fetched(g, name("z", 0), mark) == 0 && fetched(g, name("x", 7), mark) == 0,
+              "many icons: those seven are asked for; the one with the huge length and the ninth never are");
+        // Eight other icons at once: only one more is begun (eight in all), the rest wait their turn.
+        y.clear();
+        want.clear();
+        for (int k = 0; k < 8; k++) {
+            y += IconRecord(IconKey(TitleOf(k)), name("y", k), 3000);
+            want.emplace_back(g, HexOf(name("y", k)));
+        }
+        Check(Plant(gSeed, kStatusSalt, status(time + 1, y)) && WaitFor([&] { return FindFriend("B", g, fg) && fg.icons.size() == 8 && fg.icons[0].pic == HexOf(name("y", 0)); }, 10),
+              "many icons: (the status lists eight other icons)");
+        WantPictures("B", want);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+        Check(begun("y") == 1 && fetched(g, name("y", 0), mark) > 0, "many icons: of a friend's icons eight are begun at once and no more: the ninth is the one wanted most, the others wait");
+        t.iconStartSeconds = 0.4;
+        SetTuning(t);
+        Check(WaitFor([&] { return begun("y") >= 4; }, 10), "many icons: one more is begun every iconStartSeconds");
+        t.iconStartSeconds = 0;
+        SetTuning(t);
+        WantPictures("B", {});
+    }
+
+    // ---- the folder's size: icons nobody asks for go first, then the least wanted; a profile picture never
+    {
+        std::vector<IconOut> list;
+        for (int k = 0; k < 4; k++) list.push_back({TitleOf(k), ic.pic[static_cast<size_t>(20 + k)]});
+        Check(SetIcons("C", {}) == 0 && SetIcons("A", list) == 4 && WaitFor([&] { return listed(a, 0, 20) && listed(a, 3, 23) && !held(0) && !held(2); }, 15),
+              "size: (A's four games have other icons now; C names none; what B held of the ones before is dropped)");
+        WantPictures("B", {{a, hx(20)}, {a, hx(21)}, {a, hx(22)}, {a, hx(23)}});
+        Check(WaitFor([&] { return ready(a, 0, 20) && ready(a, 1, 21) && ready(a, 2, 22) && ready(a, 3, 23); }, 10), "size: (B holds the four, and A's profile picture)");
+        WantPictures("B", {{a, hx(20)}, {a, hx(21)}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        Check(ready(a, 2, 22) && ready(a, 3, 23), "size: an icon no page asks for any more stays while the status lists it and there is room");
+        const size_t one = ic.pic[20].size();
+        t.pictureCacheBytes = real2.size() + 3 * one + 10;
+        SetTuning(t);
+        Check(WaitFor([&] { return listed(a, 2, 22) && !Exists(PicPath(ic.hash(22))); }, 10) && ready(a, 3, 23) && ready(a, 0, 20) && ready(a, 1, 21),
+              "size: over the size, an icon nobody asks for goes first, the one that came first");
+        t.pictureCacheBytes = real2.size() + 2 * one + 10;
+        SetTuning(t);
+        Check(WaitFor([&] { return listed(a, 3, 23) && !Exists(PicPath(ic.hash(23))); }, 10) && ready(a, 0, 20) && ready(a, 1, 21), "size: then the other one nobody asks for");
+        mark = LogSize();
+        t.pictureCacheBytes = real2.size() + one + 10;
+        SetTuning(t);
+        Check(WaitFor([&] { return listed(a, 1, 21) && !Exists(PicPath(ic.hash(21))); }, 10) && ready(a, 0, 20), "size: then, of those asked for, the least wanted");
+        t.pictureCacheBytes = 10;
+        SetTuning(t);
+        Check(WaitFor([&] { return listed(a, 0, 20) && !Exists(PicPath(ic.hash(20))); }, 10) && FindFriend("B", a, fa) && fa.pic == xReal2 && PictureOf(xReal2, got) &&
+                  got == real2 && FileIs(PicPath(hReal2), real2),
+              "size: a profile picture a friend is shown with is never dropped for the size");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        Check(LogCount(kIconFetchLine, "", mark) == 0 && listed(a, 0, 20) && listed(a, 1, 21), "size: what was dropped for the size is not fetched again while nothing changes");
+        t.pictureCacheBytes = Tuning().pictureCacheBytes;
+        SetTuning(t);
+        WantPictures("B", {{a, hx(23)}, {a, hx(22)}, {a, hx(21)}, {a, hx(20)}});
+        Check(Tuning().pictureCacheBytes == (16u << 20) && WaitFor([&] { return ready(a, 0, 20) && ready(a, 1, 21) && ready(a, 2, 22) && ready(a, 3, 23); }, 10),
+              "size: with room again, and asked for again, they are fetched again (16 MB is the size a folder may have)");
+    }
+
+    // ---- A removes C: A's status moves; B follows it and fetches nothing again; C is left with nothing new
+    {
+        std::string oldKey = aKey, oldPlace = aPlace;
+        mark = LogSize();
+        Remove("A", c);
+        TestOwnPlace("A", aKey, aPlace);
+        bool lost = false;
+        Check(aPlace != oldPlace && WaitFor([&] {
+                  lost = lost || !ready(a, 0, 20) || !ready(a, 3, 23);
+                  std::string k, p;
+                  return TestPeek("B", a, k, p) && p == aPlace && StatusAt(aKey, aPlace, st) && st.icons.size() == 4 && FindFriend("B", a, fa) && fa.st.time >= st.time &&
+                         FetchIcon(aKey, aPlace, ic.hash(23), ic.pic[23].size(), got);
+              }, 15) && !lost && LogCount(kIconFetchLine, "", mark) == 0 && ready(a, 1, 21),
+              "friend removed elsewhere: B follows A's status to its new place with its icons held all along and nothing fetched again");
+        Check(WaitFor([&] { return !IsFriend("C", a); }, 10) && !FetchIcon(oldKey, aPlace, ic.hash(20), ic.pic[20].size(), got) && IconPiecesAt(oldKey, aPlace, ic.hash(20)) == 0,
+              "friend removed elsewhere: the one removed has no key that opens, or finds, the pieces at the new place");
+    }
+    Shutdown();
+    return failed;
+}
+
+// The next start: friends' icons are there from their files, with nothing read from the network.
+int IconGet2() {
+    using namespace friends;
+    const TestIcons ic;
+    const std::string real2 = Pic(kPicReal2), xReal2 = frc::Hex(PictureHash(real2));
+    // (Left in the folder: an icon no friend's status lists.)
+    WriteFile(PicPath(ic.hash(40)), ic.pic[40]);
+    UseMemoryNetwork();
+    SetTuning(FastTuning());
+    KeepLog();
+    Init(".", false);
+    const std::string a = OwnCode("A");
+    Friend fa;
+    std::string got;
+    Check(WaitFor([&] { return FindFriend("B", a, fa) && fa.pic == xReal2 && fa.icons.size() == 4 && fa.icons[0].ready && fa.icons[3].ready; }, 5) &&
+              fa.icons[0].pic == frc::Hex(ic.hash(20)) && PictureOf(fa.icons[0].pic, got) && got == ic.pic[20] && PictureOf(fa.icons[3].pic, got) && got == ic.pic[23] &&
+              PictureOf(xReal2, got) && got == real2,
+          "icons, next start: a friend's icons and profile picture are there from their files");
+    Check(WaitFor([&] { return !Exists(PicPath(ic.hash(40))); }, 5) && !PictureOf(frc::Hex(ic.hash(40)), got), "icons, next start: an icon in the folder that no friend's status lists is deleted");
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    Check(LogCount(kIconFetchLine, "") == 0 && LogCount(kFetchLine, "") == 0 && FileIs(PicPath(ic.hash(21)), ic.pic[21]), "icons, next start: with nothing read from the network");
+    Shutdown();
+    return failed;
+}
+
 // Runs this program again with one argument; what it prints goes where ours does.
 int RunSelf(const std::string& self, const char* arg) {
     fflush(stdout);
@@ -3598,6 +3930,11 @@ void Stored(const std::string& self) {
     remove("friends.dat");
     Check(RunSelf(self, "--icon-dat") == 0, "icons: a file with icon keys and errands that are not the module's (run --icon-dat)");
     remove("friends.dat");
+    CleanIconPics();
+    Check(RunSelf(self, "--icon-get1") == 0, "icons: the receiver (run --icon-get1)");
+    Check(RunSelf(self, "--icon-get2") == 0, "icons: the next start on what that run left (run --icon-get2)");
+    CleanIconPics();
+    remove("friends.dat");
     remove("friends.dat.tmp");
     CleanPics({"friendpics/notes.txt", PicPath(friends::PictureHash("not this")), PicPath(friends::PictureHash("too long")),
                PicPath(friends::PictureHash("half")) + ".tmp"});
@@ -3618,6 +3955,8 @@ int main(int argc, char** argv) {
                         : arg == "--icon-send2" ? IconSend2()
                         : arg == "--icon-send3" ? IconSend3()
                         : arg == "--icon-dat" ? IconDat()
+                        : arg == "--icon-get1" ? IconGet1()
+                        : arg == "--icon-get2" ? IconGet2()
                                               : -1;
         if (bad < 0) printf("usage: friends_test   (no arguments)\n");
         return bad ? 1 : 0;
