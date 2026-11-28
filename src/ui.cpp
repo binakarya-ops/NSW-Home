@@ -10,6 +10,7 @@
 #include "fwsound.h"
 #include "lang.h"
 #include "netplay.h"
+#include "nsw.h"
 #include "padcfg.h"
 #include "padsys.h"
 #include "padwish.h"
@@ -1799,6 +1800,58 @@ void BeginPress(const std::string& id) {
     Touch();
 }
 
+// Compressed dumps (.nsz, .xcz): not every emulator opens them (EmuOpensPacked
+// in data.cpp has the table; GameEmulator: the emulator a start chooses).
+void StartLaunch(const std::string& id);
+
+// Why that emulator does not open a compressed dump of that kind.
+std::wstring PackedWhy(const std::string& emu, int packed) {
+    // (One that opens those compressed by blocks, or may: it is the single stream it cannot read.)
+    if (packed == 2 && EmuOpensPacked(emu, 1) != 0)
+        return L"Este archivo está comprimido en un solo bloque y " + EmuLabel(emu) + L" solo abre los comprimidos por bloques.";
+    return EmuLabel(emu) + L" no abre archivos comprimidos (.nsz, .xcz).";
+}
+
+// The note under an emulator's row for this game; empty when it opens the game's file, or may.
+std::wstring PackedNote(const std::string& gameId, const std::string& emu) {
+    const Game* g = FindGame(gameId);
+    return g && !g->pc && g->packed && EmuOpensPacked(emu, g->packed) == 0 ? PackedWhy(emu, g->packed) : std::wstring();
+}
+
+// The game is a compressed dump and the emulator it would start with is known
+// not to open it: says so instead of starting it. When another configured
+// emulator opens such files (or may), offers to make that one the game's own.
+bool PackedHolds(const std::string& id) {
+    const Game* g = FindGame(id);
+    const std::string emu = GameEmulator(id);
+    if (!g || g->pc || !g->packed || EmuOpensPacked(emu, g->packed) != 0) return false;
+    // The first that is known to open it, else the first that may.
+    std::string other;
+    bool sure = false;
+    for (const std::string& e : ConfiguredEmus()) {
+        const int opens = EmuOpensPacked(e, g->packed);
+        if (opens == 0 || sure || (opens == -1 && !other.empty())) continue;
+        other = e;
+        sure = opens == 1;
+    }
+    PlaySfx(Sfx::Error);
+    const std::wstring why = PackedWhy(emu, g->packed);
+    if (other.empty()) {
+        const std::wstring names = PackedOpeners(g->packed);
+        Info(why + (names.empty() ? L"" : L"\nEmuladores que sí los abren: " + names + L".") +
+             L"\nTambién puedes descomprimir el archivo.");
+        return true;
+    }
+    Ask(why + L"\n¿Quieres iniciar este juego con " + EmuLabel(other) + L" a partir de ahora?", {L"Cancelar", L"Aceptar"},
+        [id, other](int i) {
+            if (i != 1) return;
+            cfg.perGame[id] = other;
+            SaveConfig();
+            StartLaunch(id);
+        });
+    return true;
+}
+
 void StartLaunch(const std::string& id) {
     if (!runningId.empty()) {
         if (runningId == id) {
@@ -1824,6 +1877,7 @@ void StartLaunch(const std::string& id) {
             });
         return;
     }
+    if (PackedHolds(id)) return; // a compressed dump its emulator does not open
     // With several users the console asks who is playing before it starts.
     if (cfg.users.size() > 1) {
         whoGame = id;
@@ -11635,6 +11689,8 @@ struct CtModel {
     std::vector<content::Mod> mods;
     std::vector<content::Cheat> cheats;
     std::vector<std::string> disabled;
+    // Updates / DLC left out because they are compressed dumps (.nsz, .xcz) this emulator does not open.
+    int updPacked = 0, dlcPacked = 0;
 };
 CtModel ct;
 std::vector<content::Dump> ctDumps; // what the folders hold
@@ -11743,10 +11799,17 @@ CtModel CtBuild(const std::string& gameId) {
     m.dir = EmuFilesFor(e->id);
     m.have = emudata::IsDir(m.dir);
     if (m.family != 'r') m.ini = CtIni(*e);
-    // What the folders hold for this game.
+    // What the folders hold for this game. Not the compressed dumps when the
+    // emulator opens none (neither kind): it would be handed a file it cannot read.
+    const bool noPacked = EmuOpensPacked(e->id, 1) == 0;
     for (const content::Dump& d : ctDumps)
         for (const content::Meta& x : d.metas) {
             if (x.app != m.tid) continue;
+            if (noPacked && nsw::IsPackedName(d.file)) {
+                if (x.type == content::kUpdate) m.updPacked++;
+                else if (x.type == content::kDlc) m.dlcPacked++;
+                continue;
+            }
             if (x.type == content::kUpdate) {
                 m.upd.push_back({d.file, content::VersionText(x), x.version});
             } else if (x.type == content::kDlc) {
@@ -12064,6 +12127,7 @@ std::vector<Row> CtUpdateRows() {
     if (ct.upd.empty())
         rows.push_back(PcText(ctBuilding ? L"Buscando…"
                                          : L"No hay datos de actualización de este programa en las carpetas de juegos."));
+    if (ct.updPacked) rows.push_back(PcText(PackedWhy(ct.emu, 1)));
     if (!OnAndroid())
         rows.push_back(ActRow(L"Añadir una carpeta de juegos…", [] {
             const std::wstring dir = PcPickFolder();
@@ -12103,10 +12167,13 @@ std::vector<Row> CtDlcRows() {
             const CtDlc c = ct.dlc[i];
             Row r = TogRow(c.name, c.on, [base, c] { CtChoose(base + content::Hex16(c.id), c.on ? "off" : "on"); });
             r.note = CtFileName(c.file);
-            // Ryujinx opens a DLC file by its extension, in small letters only (ContentManager.cs).
+            // Ryujinx opens a DLC file by its extension, in small letters only (ContentManager.cs),
+            // and no compressed one (such a file is here only if the emulator's own list has it).
             const size_t dot = c.file.find_last_of(L'.');
-            if (dot != std::wstring::npos && c.file.compare(dot, std::wstring::npos, L".nsp") != 0 &&
-                c.file.compare(dot, std::wstring::npos, L".xci") != 0)
+            if (nsw::IsPackedName(c.file))
+                r.note += L"\n" + PackedWhy(ct.emu, 1);
+            else if (dot != std::wstring::npos && c.file.compare(dot, std::wstring::npos, L".nsp") != 0 &&
+                     c.file.compare(dot, std::wstring::npos, L".xci") != 0)
                 r.note += L"\n" + CtEmuName() + L" no abre este archivo: la extensión tiene que estar en minúsculas.";
             if (i == 0) r.note += L"\n" + CtWhen();
             rows.push_back(r);
@@ -12115,6 +12182,7 @@ std::vector<Row> CtDlcRows() {
     if (ct.dlc.empty())
         rows.push_back(PcText(ctBuilding ? L"Buscando…"
                                          : L"No hay contenido descargable de este programa en las carpetas de juegos."));
+    if (ct.dlcPacked) rows.push_back(PcText(PackedWhy(ct.emu, 1)));
     return rows;
 }
 
@@ -12332,11 +12400,13 @@ void OpenOptions(const std::string& id) {
             cfg.perGame.erase(optionsGame);
             SaveConfig();
         }});
+        rows.back().note = PackedNote(optionsGame, DefaultEmuShown());
         for (const std::string& emu : ConfiguredEmus()) {
             rows.push_back({EmuLabel(emu), Check(!isDefault && cur->second == emu), [emu] {
                 cfg.perGame[optionsGame] = emu;
                 SaveConfig();
             }});
+            rows.back().note = PackedNote(optionsGame, emu); // a compressed dump this one does not open
         }
         return rows;
     };
@@ -17975,7 +18045,9 @@ void OnGameExit(const std::string& id, bool quick) {
         PlaySfx(Sfx::Error);
         PcLogError(id, "QUICK");
         Info(L"El programa se ha cerrado nada más empezar.\n" + (g ? g->name : L"") +
-             (g && g->pc ? L"" : L"\n\nComprueba el emulador en Configuración de la consola."));
+             (g && g->pc ? L"" : L"\n\nComprueba el emulador en Configuración de la consola.") +
+             // (an emulator the table does not say "no" for: it was let try)
+             (g && !g->pc && g->packed ? L"\nPuede que " + EmuLabel(GameEmulator(id)) + L" no abra archivos comprimidos (.nsz, .xcz)." : L""));
     }
     // Closed in order to change user: ask who plays and start it again.
     if (!quick && !relaunchId.empty() && relaunchId == id) {
