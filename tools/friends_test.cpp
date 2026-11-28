@@ -43,6 +43,7 @@
 #include <vector>
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
 #else
 #include <sys/stat.h>
 #include <unistd.h>
@@ -843,7 +844,16 @@ void Pictures() {
     Check(!PictureCheck(With(small, 6, 'X')) && !PictureCheck(With(small, 19, 1)) &&
               !PictureCheck(Insert(With(small, 5, 19), afterHeader, std::string(3, '\0'))),
           "picture: a header that is not plain JFIF, or carries a thumbnail, is refused");
-    Check(PictureCheck(Cut(small, 2, afterHeader - 2)), "picture: one without the JFIF header passes");
+    // (Without the header, decoders do not agree on what the three components
+    // are: some take those named R, G and B as red, green and blue.)
+    Refused(Cut(small, 2, afterHeader - 2), "one without the JFIF header");
+    {
+        std::string rgb = Cut(small, 2, afterHeader - 2);
+        const size_t f = Seg(rgb, 0xC0), s = Seg(rgb, 0xDA);
+        for (int c = 0; c < 3; c++) rgb[f + 10 + 3 * c] = rgb[s + 5 + 2 * c] = "RGB"[c];
+        Refused(rgb, "one without the JFIF header whose components are named R, G and B");
+        Check(PictureCheck(Insert(rgb, 2, small.substr(2, afterHeader - 2))), "picture: with the JFIF header the components' names do not matter");
+    }
     Refused(Insert(small, sos, Bytes({0xFF, 0xDC, 0, 4, 0, 32})), "a line count (DNL)");
     Refused(Insert(small, sos, Bytes({0xFF, 0xCC, 0, 4, 0, 0})), "arithmetic coding (DAC)");
     Refused(Insert(small, sos, Bytes({0xFF, 0xDD, 0, 6, 0, 0, 0, 4})), "a restart interval of four bytes");
@@ -936,10 +946,24 @@ void Pictures() {
         busy = Insert(busy, 2, exif);
         Check(!PictureCheck(busy) && PictureCanon(busy, out) && out == small,
               "canon: application segments and comments anywhere before the scan are taken out, the JFIF header goes first");
-        Check(PictureCanon(Cut(small, 2, afterHeader - 2), out) && PictureCheck(out) && out.size() == small.size() - 18,
-              "canon: a picture without a JFIF header stays without one");
-        Check(PictureCanon(Insert(With(small, 5, 19), afterHeader, std::string(3, '\0')), out) && out == Cut(small, 2, afterHeader - 2),
-              "canon: a JFIF header with a thumbnail is taken out whole");
+        out = "left over";
+        Check(!PictureCanon(Cut(small, 2, afterHeader - 2), out) && out.empty(), "canon: a picture without a JFIF header is not made into one with it");
+        Check(!PictureCanon(Insert(With(small, 5, 19), afterHeader, std::string(3, '\0')), out) && out.empty(),
+              "canon: a JFIF header with a thumbnail is taken out whole, and what is left has none");
+        // Adobe's segment: taken out when it says "brightness and colour"
+        // (above), but a picture it marks as red, green and blue is not made
+        // (without the mark every friend would see it in wrong colours).
+        for (int transform : {0, 2}) {
+            const std::string adobe = Bytes({0xFF, 0xEE, 0, 14}) + std::string("Adobe\0d\0\0\0\0", 11) + std::string(1, static_cast<char>(transform));
+            out = "left over";
+            Check(!PictureCheck(Insert(small, afterHeader, adobe)) && !PictureCanon(Insert(small, afterHeader, adobe), out) && out.empty() &&
+                      !PictureCanon(Insert(small, Seg(small, 0xDA), adobe), out),
+                  "canon: a picture Adobe's segment marks as not brightness and colour (transform " + std::to_string(transform) + ") is not made");
+        }
+        Check(!PictureCanon(Insert(small, afterHeader, Bytes({0xFF, 0xEE, 0, 7}) + "Adobe"), out) && out.empty(),
+              "canon: nor one whose Adobe segment is cut short of saying which");
+        Check(PictureCanon(Insert(small, afterHeader, Bytes({0xFF, 0xEE, 0, 7}) + "Ducky"), out) && out == small,
+              "canon: another program's segment under the same marker is taken out like any other");
         const std::string heavy = Insert(small, afterHeader, Bytes({0xFF, 0xE1, 0xFF, 0xFF}) + std::string(65533, 'e'));
         Check(heavy.size() > 65536 && !PictureCanon(heavy, out) && out.empty(), "canon: more than 64 KB is not looked at");
         const std::string fits = Insert(small, afterHeader, Bytes({0xFF, 0xE1, 0xF0, 0x00}) + std::string(0xF000 - 2, 'e'));
@@ -989,12 +1013,22 @@ void PutAs(const friends::Keys& k, const std::string& salt, const std::string& v
 // the tests that look at the order things were written in.
 std::mutex logM;
 std::vector<std::string> logLines;
+std::vector<double> logTimes; // when each line was logged (seconds, a steady clock)
 void KeepLog() {
     friends::SetLog([](const std::string& l) {
         if (getenv("FRIENDS_TEST_LOG")) printf("    | %s\n", l.c_str());
         std::lock_guard<std::mutex> lk(logM);
         logLines.push_back(l);
+        logTimes.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
     });
+}
+std::string LogLine(long i) {
+    std::lock_guard<std::mutex> lk(logM);
+    return i >= 0 && static_cast<size_t>(i) < logLines.size() ? logLines[static_cast<size_t>(i)] : std::string();
+}
+double LogTime(long i) {
+    std::lock_guard<std::mutex> lk(logM);
+    return i >= 0 && static_cast<size_t>(i) < logTimes.size() ? logTimes[static_cast<size_t>(i)] : 0;
 }
 size_t LogSize() {
     std::lock_guard<std::mutex> lk(logM);
@@ -1075,9 +1109,14 @@ bool FileBytes(const std::string& path, std::string& out) {
     fclose(f);
     return true;
 }
+// (Asked without opening the file: on Windows a file that is open cannot be
+// deleted, and the module's thread may be deleting this one right now.)
 bool Exists(const std::string& path) {
-    std::string bytes;
-    return FileBytes(path, bytes);
+#ifdef _WIN32
+    return _access(path.c_str(), 0) == 0;
+#else
+    return access(path.c_str(), F_OK) == 0;
+#endif
 }
 bool FileIs(const std::string& path, const std::string& bytes) {
     std::string got;
@@ -1441,6 +1480,130 @@ void Protocol() {
               "sender: with no picture handed over, the switch brings nothing back");
         Check(SetPicture("A", real2), "sender: (the picture is handed over again)");
         back("a picture again");
+
+        // Taken back, looked at closely: what is written first, what happens
+        // to a write that is on its way, and to a place that cannot be written.
+        {
+            Tuning quick = t;
+            quick.answerSeconds = 0.05;  // (an empty piece is written again after half a second, and again three seconds later)
+            quick.pictureSeconds = 1000; // (no piece is written again by itself)
+            SetTuning(quick);
+            // A piece of the six-piece picture at a place, as a friend reads it; the status naming it, all of it there.
+            auto realAt = [&](int i) {
+                std::string v, data;
+                int64_t seq = 0;
+                return MemGet(aPlace, PicSalt(i), v, seq) && OpenPicChunk(aKey, v, hReal, i, data) && !data.empty();
+            };
+            auto named6 = [&] { return WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.pic == hReal && FetchPicture(aKey, aPlace, hReal, real.size(), got); }, 10); };
+            // How many statuses naming a picture, logged from `from` on, were stored on a node.
+            auto namedStored = [&](size_t from) {
+                int n = 0;
+                for (int k = 1;; k++) {
+                    const long at = LogFind(kStatusLine, kNamedMark, from, k);
+                    if (at < 0) return n;
+                    n += LogLine(at).find(" stored=0/") == std::string::npos ? 1 : 0;
+                }
+            };
+            Check(SetPicture("A", real) && named6() && WaitFor([&] { return FindFriend("B", a, fa) && fa.st.pic == hReal; }, 10),
+                  "taken back: (the six-piece picture is out and named)");
+
+            // The status that stops naming the picture is written before any
+            // empty piece, also when the status changes again at that moment.
+            mark = LogSize();
+            SetPictureOn("A", false);
+            play("A", "Prueba A", "Ronda 2d");
+            Check(WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.game == "Ronda 2d" && st.pic.empty() && BlanksAt(aKey, aPlace, 0, 6); }, 10),
+                  "taken back: (the status names none and every place holds an empty piece)");
+            {
+                long bare = -1;
+                for (int k = 1; bare < 0; k++) {
+                    const long at = LogFind(kStatusLine, "", mark, k);
+                    if (at < 0) break;
+                    if (LogLine(at).find(kNamedMark) == std::string::npos) bare = at;
+                }
+                const long blank = LogFind("put picture blank", "", mark);
+                Check(bare >= 0 && blank > bare, "taken back: the status that no longer names the picture is written before the first empty piece");
+                Check(namedStored(mark) == 0 && LogCount(kPieceLine, "", mark) == 0, "taken back: no status naming it, and no piece, is stored after that moment");
+            }
+            // Each empty piece three times, the later ones as the same bytes under the same number.
+            {
+                std::string v0, v1;
+                int64_t seq0 = 0, seq1 = 0;
+                MemGet(aPlace, PicSalt(5), v0, seq0);
+                Check(WaitFor([&] { return LogCount("put picture blank", "", mark) >= 18; }, 10) && LogCount("put picture blank piece=5", " refresh", mark) == 2 &&
+                          MemGet(aPlace, PicSalt(5), v1, seq1) && v1 == v0 && seq1 == seq0,
+                      "taken back: each empty piece is written three times in all, the same bytes under the same number");
+                std::this_thread::sleep_for(std::chrono::milliseconds(800));
+                ben::Val users;
+                bool left = false;
+                if (ReadDat(users) && users.Get("A") && users.Get("A")->Get("e"))
+                    for (const auto& e : users.Get("A")->Get("e")->list) left = left || e.Int_("k") == 4;
+                Check(LogCount("put picture blank", "", mark) == 18 && !left, "taken back: and no more after that");
+            }
+
+            // A piece on its way (the nodes are being found) when the switch goes off: stopped, never stored.
+            MemTrouble(aPlace, PicSalt(3), 2.0, false);
+            mark = LogSize();
+            SetPictureOn("A", true);
+            Check(WaitFor([&] { return realAt(2); }, 5) && !realAt(3), "in flight: (pieces 0 to 2 are stored, piece 3 is on its way)");
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            SetPictureOn("A", false);
+            MemTrouble(aPlace, PicSalt(3), 0, false);
+            {
+                bool leaked = false;
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                while (std::chrono::steady_clock::now() < until) {
+                    leaked = leaked || realAt(3);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                const long line = LogFind(kPieceLine, "piece=3/6", mark);
+                Check(!leaked && line >= 0 && LogLine(line).find(" stored=0/0") != std::string::npos && LogCount(kPieceLine, "piece=3/6", mark) == 1,
+                      "in flight: a piece on its way when the switch goes off is stopped: it is stored nowhere, then or later");
+                Check(LogCount(kPieceLine, "piece=4/6", mark) == 0 && LogCount(kPieceLine, "piece=5/6", mark) == 0 && BlanksAt(aKey, aPlace, 0, 6) &&
+                          StatusAt(aKey, aPlace, st) && st.pic.empty(),
+                      "in flight: no further piece is written, and the places it did reach are written over");
+            }
+
+            // A status naming the picture on its way when the switch goes off: stopped as well.
+            SetPictureOn("A", true);
+            Check(named6(), "in flight: (the picture is out and named again)");
+            MemTrouble(aPlace, kStatusSalt, 4.0, false);
+            play("A", "Prueba A", "Ronda 2e");
+            std::this_thread::sleep_for(std::chrono::milliseconds(3000)); // (by now a status naming it is on its way, whichever was due first)
+            mark = LogSize();
+            SetPictureOn("A", false);
+            MemTrouble(aPlace, kStatusSalt, 0, false);
+            Check(WaitFor([&] { return LogFind(kStatusLine, kNamedMark, mark) >= 0; }, 6) && namedStored(mark) == 0,
+                  "in flight: a status naming the picture on its way when the switch goes off is stopped: stored nowhere");
+            Check(WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.game == "Ronda 2e" && st.pic.empty() && BlanksAt(aKey, aPlace, 0, 6); }, 10) && namedStored(mark) == 0,
+                  "in flight: the status written after it names none");
+
+            // A place that cannot be written does not hold up the others...
+            SetPictureOn("A", true);
+            Check(named6(), "failing place: (the picture is out and named again)");
+            MemTrouble(aPlace, PicSalt(5), 0, true);
+            SetPictureOn("A", false);
+            Check(WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.pic.empty() && BlanksAt(aKey, aPlace, 0, 5); }, 10) && realAt(5),
+                  "failing place: a place that cannot be written does not keep the others from being written over");
+            // ...and is not forgotten when the picture comes back and goes
+            // again before its new pieces have got that far.
+            MemTrouble(aPlace, PicSalt(1), 3.0, false);
+            SetPictureOn("A", true);
+            Check(WaitFor([&] { return realAt(0); }, 5) && !realAt(1) && realAt(5), "failing place: (shown again: piece 0 is stored, piece 1 on its way, place 5 as it was)");
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            MemTrouble(aPlace, PicSalt(5), 0, false);
+            SetPictureOn("A", false);
+            MemTrouble(aPlace, PicSalt(1), 0, false);
+            Check(WaitFor([&] { return BlanksAt(aKey, aPlace, 0, 6); }, 10) && StatusAt(aKey, aPlace, st) && st.pic.empty(),
+                  "failing place: taken back again at once, the place that still held a piece from before is written over too");
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            Check(BlanksAt(aKey, aPlace, 0, 6) && !FetchPicture(aKey, aPlace, hReal, real.size(), got), "failing place: and stays so");
+
+            SetTuning(t);
+            SetPictureOn("A", true);
+            Check(SetPicture("A", real2), "taken back: (the two-piece picture is handed over again)");
+            back("after all that");
+        }
         // Sharing off: the goodbye names no picture, and the places are written over although the user no longer shares.
         mark = LogSize();
         SetSharing("A", false);
@@ -1564,6 +1727,15 @@ void Protocol() {
               "receiver: a piece that is not there is asked for again and again; the disc stays");
         Check(LogCount(kFetchLine + a + " piece=0/2", "", mark) == 1 && LogCount(kFetchLine + a + " piece=0/2", " found=1", mark) == 1,
               "receiver: the piece already read is not asked for again");
+        {
+            // Each wait twice the one before: pictureRetrySeconds (0.2 here), then 0.4, then 0.8.
+            const std::string miss = kFetchLine + a + " piece=1/2";
+            Check(WaitFor([&] { return LogCount(miss, " found=0", mark) >= 4; }, 10), "receiver: (asked for a fourth time)");
+            double at[4];
+            for (int k = 0; k < 4; k++) at[k] = LogTime(LogFind(miss, " found=0", mark, k + 1));
+            Check(at[1] - at[0] >= 0.19 && at[2] - at[1] >= 0.39 && at[3] - at[2] >= 0.79 && at[1] - at[0] < 0.39,
+                  "receiver: each time after a wait twice as long as the one before");
+        }
         Check(aSeed.size() == 32 && Plant(aSeed, PicSalt(1), SealPicChunk(aKey, hReal2, 1, real2.substr(kPicChunk))), "receiver: (piece 1 put back)");
         RefreshNow();
         Check(WaitFor([&] { return shown() == xReal2; }, 10) && PictureOf(xReal2, got) && got == real2 && FileIs(PicPath(hReal2), real2),
@@ -1869,16 +2041,23 @@ void WriteDat(const ben::Val& users) {
     }
 }
 bool ReadDat(ben::Val& users) {
-    std::string text;
-    FILE* f = fopen("friends.dat", "rb");
-    if (!f) return false;
-    char buf[4096];
-    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
-    fclose(f);
-    ben::Val root;
-    if (!ben::Decode(text, root) || root.Int_("v") != 2 || !root.Get("users")) return false;
-    users = *root.Get("users");
-    return users.type == ben::Val::Dict;
+    // (Tried for a second: while the module saves, the file is away for a
+    // moment on Windows, where one file is not moved over another in one step.)
+    for (int tries = 0; tries < 50; tries++) {
+        std::string text;
+        if (FILE* f = fopen("friends.dat", "rb")) {
+            char buf[4096];
+            for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+            fclose(f);
+            ben::Val root;
+            if (ben::Decode(text, root) && root.Int_("v") == 2 && root.Get("users")) {
+                users = *root.Get("users");
+                return users.type == ben::Val::Dict;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
 }
 // A user as a version of before wrote one: every key it had, and no other.
 ben::Val OldUser(const std::string& name, bool sharing, bool withFriend) {
@@ -2120,6 +2299,7 @@ int DatPic2() {
 int DatPic3() {
     using namespace friends;
     const std::string real = Pic(kPicReal), hash = PictureHash(real);
+    // (An empty piece still to be written: at which place, how many more times, under which number.)
     auto errand = [](const std::string& name, int64_t from, int64_t left, int64_t seq) {
         ben::Val e = ben::Val::MakeDict();
         e.Set("c", "").Set("n", "").Set("o", -1).Set("i", "").Set("x", "");
@@ -2134,15 +2314,22 @@ int DatPic3() {
     };
     ben::Val users = ben::Val::MakeDict();
     // Empty pieces still to be written when the program was closed: for a user who shares, and for one who does not.
-    users.Set("due", with(OldUser("due", true, true).Set("tv", 2).Set("px", 1), {errand("due", 1, 3, 5000)}));
-    users.Set("quiet", with(OldUser("quiet", false, false).Set("tv", 2).Set("px", 1), {errand("quiet", 0, 2, 6000)}));
+    // (A second one for a place that has one already is passed over.)
+    users.Set("due", with(OldUser("due", true, true).Set("tv", 2).Set("px", 1),
+                          {errand("due", 1, 3, 5000), errand("due", 2, 1, 5000), errand("due", 3, 2, 5000), errand("due", 1, 3, 9000)}));
+    users.Set("quiet", with(OldUser("quiet", false, false).Set("tv", 2).Set("px", 1), {errand("quiet", 0, 3, 6000), errand("quiet", 1, 3, 6000)}));
     // Errands that are not what the module writes: none of them writes anything.
     ben::Val shortSeed = errand("odd", 0, 2, 7000), shortKey = errand("odd", 0, 2, 7000);
     shortSeed.Set("sd", "short");
     shortKey.Set("ky", std::string(31, 'k'));
     users.Set("odd", with(OldUser("odd", true, true).Set("tv", 2).Set("px", 1),
-                          {errand("odd", 0, 9, 7000), errand("odd", 7, 2, 7000), errand("odd", -1, 2, 7000), errand("odd", 0, 0, 7000),
-                           errand("odd", INT64_MAX, 1, 7000), errand("odd", 1, INT64_MAX, 7000), shortSeed, shortKey}));
+                          {errand("odd", 8, 1, 7000), errand("odd", 0, 4, 7000), errand("odd", -1, 2, 7000), errand("odd", 0, 0, 7000),
+                           errand("odd", INT64_MAX, 1, 7000), errand("odd", 1, INT64_MAX, 7000), errand("odd", 2, -1, 7000), shortSeed, shortKey}));
+    // A picture the status named when the program was closed, for a user who
+    // may show one, and nothing hands its bytes over in this run.
+    users.Set("unbacked", OldUser("unbacked", true, true).Set("tv", 2).Set("px", 1).Set("ph", PictureHash(Pic(kPicReal2)))
+                              .Set("pz", static_cast<int64_t>(sizeof kPicReal2)).Set("pq", 8000).Set("pd", frc::Sha256("status place of unbacked"))
+                              .Set("pu", PictureHash(Pic(kPicReal2))).Set("pn", 6));
     // A picture named in the file for users who may not show one: under the
     // terms of before, with the switch off, not sharing.
     for (const char* name : {"terms", "switch", "off"}) {
@@ -2171,18 +2358,42 @@ int DatPic3() {
     users.Set("file-good", shownWith(OldUser("file-good", true, true), small));
     users.Set("file-other", shownWith(OldUser("file-other", true, true), real));
     users.Set("file-kind", shownWith(OldUser("file-kind", true, true), prog));
+    // A friend's status as a version of before pictures kept it (read then,
+    // its picture keys passed over), and that very status still out there:
+    // it names a picture, and the picture's pieces are there.
+    const std::string upSeed = frc::Sha256("the place of an updated user's friend"), upKey = frc::Sha256("a friend's status key");
+    {
+        ben::Val u = OldUser("upgraded", true, true);
+        ben::Val f = *u.Get("f");
+        f.list[0].Set("p", frc::Ed25519Public(upSeed));
+        u.Set("f", f);
+        users.Set("upgraded", u);
+        Status theirs;
+        theirs.nick = "Amigo de antes";
+        theirs.time = 1790000000; // (the time of the copy in the file)
+        theirs.total = 77;
+        theirs.colour = 2;
+        theirs.pic = PictureHash(other);
+        theirs.picSize = static_cast<uint32_t>(other.size());
+        Check(Plant(upSeed, kStatusSalt, SealStatus(upKey, theirs, false, std::string(12, 'n'))) &&
+                  Plant(upSeed, PicSalt(0), SealPicChunk(upKey, theirs.pic, 0, other.substr(0, kPicChunk))) &&
+                  Plant(upSeed, PicSalt(1), SealPicChunk(upKey, theirs.pic, 1, other.substr(kPicChunk))),
+              "after an update: (the friend's status and picture are out there)");
+    }
     MakePicDir();
     WriteFile(PicPath(PictureHash(small)), small);
     WriteFile(PicPath(hash), other);
     WriteFile(PicPath(PictureHash(prog)), prog);
     WriteDat(users);
     UseMemoryNetwork();
-    SetTuning(FastTuning());
+    Tuning tuning = FastTuning();
+    tuning.pictureWaitSeconds = 5;
+    SetTuning(tuning);
     KeepLog();
     Init(".", false);
     std::string key, place;
     Status st;
-    for (const char* name : {"due", "odd", "terms", "switch", "off", "keys", "size"}) {
+    for (const char* name : {"due", "odd", "terms", "switch", "off", "keys", "size", "unbacked"}) {
         st = Status();
         st.nick = name;
         SetSelf(name, st);
@@ -2205,8 +2416,17 @@ int DatPic3() {
     Check(WaitFor([&] { return BlanksAt(key, place, 1, 4); }, 10) && PiecesAt(place) == 3, "errands: empty pieces left to write at the last exit are written at the next start");
     {
         std::string v;
-        int64_t seq = 0;
-        Check(MemGet(place, PicSalt(3), v, seq) && seq == 5000, "errands: under the number they were given");
+        int64_t seq = 0, seq1 = 0;
+        Check(MemGet(place, PicSalt(3), v, seq) && seq == 5000 && MemGet(place, PicSalt(1), v, seq1) && seq1 == 5000, "errands: under the number they were given");
+    }
+    {
+        // A friend's status kept by a version of before, read again by this one.
+        std::vector<Friend> l;
+        std::string bytes;
+        const std::string x = frc::Hex(PictureHash(other));
+        Check(WaitFor([&] { return (l = List("upgraded")).size() == 1 && l[0].st.pic == PictureHash(other) && l[0].pic == x; }, 10) &&
+                  PictureOf(x, bytes) && bytes == other && l[0].st.time == 1790000000 && LogFind("picture from=123456789012 hash=" + x.substr(0, 8), " taken") >= 0,
+              "after an update: a status held without its picture is taken once more when the same status names one, and the picture is fetched");
     }
     TestOwnPlace("quiet", key, place);
     Check(WaitFor([&] { return BlanksAt(key, place, 0, 2); }, 10) && PiecesAt(place) == 2 && !StatusAt(key, place, st),
@@ -2235,6 +2455,23 @@ int DatPic3() {
     TestOwnPlace("odd", key, place);
     Check(PiecesAt(place) == 0 && PiecesAt(place2) == 6 && LogCount(kStatusLine, kNamedMark) >= 1,
           "errands: those that are not what the module writes write nothing");
+    {
+        // The picture named in the file and never handed over: named at
+        // first, as after every start, then taken back.
+        TestOwnPlace("unbacked", key, place);
+        const std::string mark = kNamedMark + frc::Hex(PictureHash(other).substr(0, 4));
+        Check(PictureWanted("unbacked") && WaitFor([&] { return LogFind(kStatusLine, mark) >= 0; }, 10),
+              "picture never handed over: the status names the picture of before at first");
+        Check(WaitFor([&] { return StatusAt(key, place, st) && st.pic.empty() && st.picSize == 0 && BlanksAt(key, place, 0, 6); }, 15),
+              "picture never handed over: after pictureWaitSeconds the status names none and its places are written over");
+        ben::Val now;
+        Check(ReadDat(now) && now.Get("unbacked") && !now.Get("unbacked")->Get("ph") && !now.Get("unbacked")->Get("pd") && PictureWanted("unbacked"),
+              "picture never handed over: nor does the file name it any more (the user may still show one)");
+        std::string got2;
+        Check(SetPicture("unbacked", other) && WaitFor([&] { return StatusAt(key, place, st) && st.pic == PictureHash(other) && FetchPicture(key, place, st.pic, other.size(), got2); }, 10) &&
+                  BlanksAt(key, place, 2, 6),
+              "picture never handed over: handed over later, it is shown again");
+    }
     {
         TestOwnPlace("keys", key, place);
         Check(PiecesAt(place) == 0, "odd picture keys: nothing is written at that user's picture places");
