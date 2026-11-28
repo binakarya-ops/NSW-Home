@@ -29,12 +29,23 @@ bool ReadText(const std::wstring& path, std::string& out) {
 // to a temporary file that then replaces the original in one step.
 bool WriteText(const std::wstring& path, const std::string& text) {
     const std::wstring backup = path + L".dockside-backup", tmp = path + L".dockside-tmp";
-    CopyFileW(path.c_str(), backup.c_str(), TRUE); // fails when it exists already: that is the point
+    const bool copied = CopyFileW(path.c_str(), backup.c_str(), TRUE) != 0; // fails when it exists already: that is the point
+#ifdef _WIN32
+    // (A copy takes the original's attributes there: this one is not left read-only.)
+    const DWORD attrs = copied ? GetFileAttributesW(backup.c_str()) : INVALID_FILE_ATTRIBUTES;
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY))
+        SetFileAttributesW(backup.c_str(), attrs & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY));
+#else
+    (void)copied;
+#endif
     FILE* f = nullptr;
     if (_wfopen_s(&f, tmp.c_str(), L"wb") || !f) return false;
     bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
     ok = fclose(f) == 0 && ok;
-    return ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    ok = ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    // The file could not be replaced (read-only, in use): nothing of ours stays beside it.
+    if (!ok) DeleteFileW(tmp.c_str());
+    return ok;
 }
 
 // ---- who goes where ---------------------------------------------------------
@@ -68,6 +79,13 @@ bool XboxGuid(const uint8_t g[16]) {
     return g[14] == 'x' || g[14] == 'r' || g[14] == 'w';
 }
 
+// An entry of SDL's for a Joy-Con: the left one, the right one, or the pair
+// SDL joins into one pad (Nintendo, products 2006, 2007 and 2008). The Ryujinx
+// family keeps Joy-Con as such entries.
+bool JoyConGuid(const Entry& e) {
+    return e.what == Want::What::Sdl && e.guid[4] == 0x7e && e.guid[5] == 0x05 && e.guid[9] == 0x20 && e.guid[8] >= 0x06 && e.guid[8] <= 0x08;
+}
+
 bool Matches(const Want& w, const Entry& e) {
     if (w.what != e.what) return false;
     if (w.what == Want::What::Keyboard || w.what == Want::What::Xbox) return true;
@@ -97,8 +115,9 @@ struct Seats {
 // pad the file does not know never leaves a number empty in front of them.
 // The exception is a pad that cannot be told apart from its entry (a Joy-Con,
 // which each emulator names its own way; an XInput pad among several) while
-// an entry of that sort nobody else claimed sits at its number: that number
-// is kept for it as it is.
+// an entry of that sort nobody else claimed sits at its number (for a
+// Joy-Con, also one of SDL's Joy-Con entries, as the Ryujinx family has
+// them): that number is kept for it as it is.
 bool Plan(const std::vector<Entry>& entries, std::vector<Want> wants, int slots, Seats& s, std::vector<int>& missing) {
     std::sort(wants.begin(), wants.end(), [](const Want& a, const Want& b) { return a.player < b.player; });
     std::vector<int>& target = s.target;
@@ -129,7 +148,7 @@ bool Plan(const std::vector<Entry>& entries, std::vector<Want> wants, int slots,
         missing.push_back(w.player);
         if (w.what != Want::What::Unknown && w.what != Want::What::Xbox) continue;
         for (size_t i = 0; i < entries.size(); i++)
-            if (!claimed[i] && entries[i].what == w.what && entries[i].slot == w.player) {
+            if (!claimed[i] && entries[i].slot == w.player && (entries[i].what == w.what || (w.what == Want::What::Unknown && JoyConGuid(entries[i])))) {
                 claimed[i] = true;
                 target[i] = w.player;
                 taken.insert(w.player);

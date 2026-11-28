@@ -57,6 +57,10 @@ std::wstring EmuName(const std::string& id);
 // kinds by their ids (the order such a list always had with one install of
 // each), a kind's further installs after its first, programs added by hand last.
 std::vector<std::string> ConfiguredEmus();
+// The emulator used where the default one is not configured (any more): the
+// first configured one in the order of EmuDefs. A start, the pages of the
+// emulator's settings and the lists all take this one. "" when there is none.
+std::string FallbackEmu();
 // Some install of that kind is configured (programs added by hand not counted).
 bool EmuKindConfigured(const std::string& kind);
 // The id of the configured install whose program is that file; "" if none.
@@ -313,6 +317,12 @@ bool EmuDataFolderOk(const std::wstring& dir, char family);
 // The data folder of a program added by hand (empty: back to the usual
 // places). "" or NOT_DATA / IO.
 std::string SetEmulatorData(const std::string& id, const std::wstring& dataDir);
+// Points a configured install at another program file (a newer release
+// unpacked elsewhere): it keeps its id, its name, the games that chose it and
+// its place as the default. "" or PC_MISSING (no such file) / EMU_EXISTS
+// (another install is that program) / NOT_SAME (an install of a known emulator
+// only takes a program of that emulator; one added by hand, none the table knows).
+std::string SetEmulatorProgram(const std::string& id, const std::wstring& exe);
 // A new name for an install (an empty one changes nothing). Saves.
 void RenameEmulator(const std::string& id, const std::wstring& name);
 // Forgets an install: games that named it go back to the default, which moves

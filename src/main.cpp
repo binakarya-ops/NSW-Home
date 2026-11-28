@@ -2759,7 +2759,7 @@ std::string GameCommand(const Game& game, bool dry, const EmuDef*& def, std::wst
         if (per != cfg.perGame.end() && cfg.emulators.count(per->second)) emuId = per->second;
         if (!cfg.emulators.count(emuId)) {
             if (cfg.emulators.empty()) return "NO_EMULATOR";
-            emuId = cfg.emulators.begin()->first;
+            emuId = FallbackEmu();
         }
         def = FindEmu(emuId);
         exe = cfg.emulators[emuId];

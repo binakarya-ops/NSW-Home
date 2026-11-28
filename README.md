@@ -57,6 +57,8 @@ sounds, font and wording are read from your firmware at run time (nothing is cop
 Several installs of the same emulator (a stable and a nightly build, say) can be added side by side
 in Settings > NSW-Home > Add Emulator…, each with a name of its own, and chosen per game. A program
 that is not in this list can be added there too, by saying whether it is based on yuzu or on Ryujinx.
+When a newer release of an emulator is unpacked in another folder, its entry there has
+Change Program… to point it at the new file, keeping its name and the games that use it.
 
 Native PC programs (for example recompiled games) can be added as games too; no emulator is
 needed for them.
