@@ -14,7 +14,8 @@
 //   - The card: nickname, disc colour, identity, and the X25519 key requests
 //     are sealed to. Stored at a place made from the code, so anyone who has
 //     the code can read it, and also write over it; a card is only believed
-//     when its identity makes the code.
+//     when its identity makes the code. A card never carries a picture: who
+//     only has the code sees the nickname and the disc.
 //   - The inbox: four places a day, also made from the code, where requests
 //     are left, each sealed to the card's X25519 key and signed by the
 //     asker's identity. Nobody but the recipient can read one, nobody but the
@@ -27,6 +28,9 @@
 //   - The status: at a place made from a random key of the user's own,
 //     sealed with a random status key; both are given only to accepted
 //     friends and replaced (new key, new place) whenever a friend is removed.
+//     At the same place, sealed with the same key, lie the pieces of the
+//     user's profile picture (only for a user who agreed to show it: see
+//     PictureWanted) and of the icons of the games the status lists.
 //
 // The module starts no network activity by itself: nothing is sent until
 // sharing is on for a user (SetSharing) or a code is looked up (StartLookup),
