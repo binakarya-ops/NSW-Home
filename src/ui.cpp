@@ -30,6 +30,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 using namespace gfx;
@@ -422,8 +423,14 @@ void PackAhead(const std::wstring& name) {
     if (Img* fine = PackFine(pic)) Preload(*fine);
 }
 
+// Called by everything that changes a user's picture, before the file is
+// written (the picture on screen lets go of it) and after. The friends pages
+// are told too: the small copy that user's friends get is made again
+// (FriendsPictureChanged, ui_friends.inc).
+void FriendsPictureChanged(const std::string& userId);
 void RefreshAvatar(int user) {
     avatars[cfg.users[user].id].reset();
+    FriendsPictureChanged(cfg.users[user].id);
 }
 
 // Clickable regions, rebuilt every frame.
@@ -13608,7 +13615,9 @@ void IconApply(bool creating, const std::wstring& file, const PicFrame& frame) {
     }
     RefreshAvatar(u); // lets go of the old file before it is written over
     std::string err = file.empty() ? SetUserDisc(u, iconSel) : SetUserImageFramed(u, file, frame);
-    FriendsNoteDisc(u, file.empty() ? iconSel : -1); // a friend sees the disc's colour, never the picture
+    // The disc's colour is what anyone with the friend code sees; the picture
+    // itself goes to friends only, and only when the user shows it to them.
+    FriendsNoteDisc(u, file.empty() ? iconSel : -1);
     RefreshAvatar(u);
     uSub = creating ? USub::NewDone : USub::None;
     UserReport(err);

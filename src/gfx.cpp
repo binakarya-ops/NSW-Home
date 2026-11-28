@@ -1084,7 +1084,7 @@ bool Decoded(const Img& img) {
 // The picture is read, cut, reduced and written with WIC alone, in plain
 // memory: no render target, nothing of the drawing's state.
 static bool ThumbJpeg(IWICImagingFactory* factory, const std::wstring& srcImage, UINT side, int quality, uint32_t matte,
-                      std::vector<uint8_t>& out) {
+                      std::vector<uint8_t>& out, std::vector<uint8_t>* pixels) {
     ComPtr<IWICBitmapDecoder> dec;
     ComPtr<IWICBitmapFrameDecode> frame;
     UINT w = 0, h = 0;
@@ -1130,6 +1130,14 @@ static bool ThumbJpeg(IWICImagingFactory* factory, const std::wstring& srcImage,
             for (int k = 0; k < 3; k++) to[k] = static_cast<uint8_t>((std::min)(255u, in[k] + (back[k] * rest + 127) / 255));
         }
     }
+    if (pixels) {
+        pixels->resize(static_cast<size_t>(side) * side * 3);
+        uint8_t* to = pixels->data();
+        for (UINT y = 0; y < side; y++) {
+            const uint8_t* in = &bgr[static_cast<size_t>(y) * stride];
+            for (UINT x = 0; x < side; x++, in += 3, to += 3) to[0] = in[2], to[1] = in[1], to[2] = in[0];
+        }
+    }
     ComPtr<IWICBitmap> bitmap;
     if (FAILED(factory->CreateBitmapFromMemory(side, side, GUID_WICPixelFormat24bppBGR, stride, static_cast<UINT>(bgr.size()),
                                                bgr.data(), &bitmap)))
@@ -1168,8 +1176,10 @@ static bool ThumbJpeg(IWICImagingFactory* factory, const std::wstring& srcImage,
     return true;
 }
 
-bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t matte, std::vector<uint8_t>& out) {
+bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t matte, std::vector<uint8_t>& out,
+                   std::vector<uint8_t>* pixels) {
     out.clear();
+    if (pixels) pixels->clear();
     if (srcImage.empty() || side < 1 || side > 1024) return false;
     // An apartment for this call when the thread has none (a worker thread);
     // a thread that has one already, of whichever kind, keeps it.
@@ -1178,10 +1188,11 @@ bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t
     {
         ComPtr<IWICImagingFactory> factory;
         ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
-             ThumbJpeg(factory.Get(), srcImage, static_cast<UINT>(side), quality, matte, out);
+             ThumbJpeg(factory.Get(), srcImage, static_cast<UINT>(side), quality, matte, out, pixels);
     }
     if (SUCCEEDED(apartment)) CoUninitialize();
     if (!ok) out.clear();
+    if (!ok && pixels) pixels->clear();
     return ok;
 }
 
