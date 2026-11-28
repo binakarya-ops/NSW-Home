@@ -191,9 +191,10 @@ constexpr int PicChunks(size_t size) {
 
 // True only for the one kind of JPEG friends exchange, told from the bytes
 // alone before any decoder sees them: kPicMinBytes to kPicMaxBytes long, from
-// the start mark to the end mark with nothing after; before the image data
-// only one JFIF header, 8-bit quantization tables, Huffman tables, a restart
-// interval and exactly one baseline frame (8 bits, square, kPicMinSide to
+// the start mark to the end mark with nothing after; first the JFIF header
+// (so that every decoder takes the three components as brightness and two of
+// colour), then before the image data only 8-bit quantization tables,
+// Huffman tables, a restart interval and exactly one baseline frame (8 bits, square, kPicMinSide to
 // kPicMaxSide, three components, colour at half or full resolution); exactly
 // one scan over all three components, and nothing in its data but the image
 // (and restart marks when an interval was given). Progressive and arithmetic
@@ -202,7 +203,9 @@ constexpr int PicChunks(size_t size) {
 bool PictureCheck(const std::string& jpeg);
 // For the writer: the same picture without what PictureCheck refuses but an
 // encoder may add (application segments, comments). False, and `out` empty,
-// when what is left does not pass PictureCheck.
+// when what is left does not pass PictureCheck (a picture without a JFIF
+// header among them), or when the input carries Adobe's mark of a picture in
+// red, green and blue: without the mark it would be shown in wrong colours.
 bool PictureCanon(const std::string& in, std::string& out);
 
 // Where piece `index` (0 to kPicMaxChunks - 1) is stored: this salt, at the status' place.
@@ -270,10 +273,23 @@ bool PictureWanted(const std::string& owner);
 //     was removed), the status names the picture it named before at once and
 //     the pieces are written right after: friends hold it already.
 //   - Every piece is written again every Tuning::pictureSeconds.
+//   - A page must call this once per start for every user who shares, with
+//     the bytes or with none: the pieces cannot be kept alive without the
+//     bytes. If nothing has been handed over Tuning::pictureWaitSeconds
+//     after the module's thread started, the picture the status still names
+//     from the run before is taken back as below.
 //   - The moment the user stops sharing, turns the switch off, is back under
 //     terms that do not name the picture or hands over no picture, the status
-//     stops naming it and every place that held a piece is written over with
-//     an empty one. (What a friend has already fetched stays with them.)
+//     stops naming it: that status is written first, and then every place
+//     that held a piece is written over with an empty one, each a few times
+//     some minutes apart. (What a friend has already fetched stays with
+//     them.)
+//   - A write that carries a piece, or a status that names the picture, and
+//     is on its way at that moment is stopped: nothing of it is sent from
+//     then on. What cannot be taken back is a packet already handed to the
+//     network (a write sends its packets within about a second, after the
+//     seconds it takes to find the nodes) and what nodes already hold until
+//     the empty piece reaches them or they drop it (a couple of hours).
 //   - The "signing off" status written at exit still names the picture, so
 //     that friends keep it while the user is away.
 bool SetPicture(const std::string& owner, const std::string& jpeg);
@@ -383,6 +399,7 @@ struct Tuning {
     double messageSeconds = 4;     // a friend's message place read this often while an answer is awaited
     double wakeSeconds = 900;      // how long the status carries the mark of a message written
     double pictureSeconds = 1800;  // each piece of the own picture written again
+    double pictureWaitSeconds = 600;   // after a start: how long the status goes on naming the picture of before while nothing hands its bytes over
     double pictureRetrySeconds = 20;   // a piece of a friend's picture that was not there: asked for again (then twice as long, and so on)
     double pictureChangeSeconds = 600; // after a friend's picture was begun to be fetched, another one of theirs is not begun for this long
 };
@@ -394,6 +411,11 @@ void SetLog(std::function<void(const std::string&)> fn);
 void UseMemoryNetwork();
 bool MemPut(const std::string& pub, const std::string& salt, const std::string& value, int64_t seq, const std::string& sig);
 bool MemGet(const std::string& pub, const std::string& salt, std::string& value, int64_t& seq);
+// What the module's own writes to one place of that network run into from
+// now on: each takes `waitSeconds` before anything is stored (as finding the
+// nodes does on the DHT) and is given up if the operation is stopped
+// meanwhile; with `fail` it reaches no node. Zero and false: as before.
+void MemTrouble(const std::string& pub, const std::string& salt, double waitSeconds, bool fail);
 // What a user holds: the status key and place it got from a friend's note
 // (false: none yet), and its own of now.
 bool TestPeek(const std::string& owner, const std::string& friendCode, std::string& key, std::string& place);
