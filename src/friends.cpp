@@ -215,13 +215,15 @@ bool DecodeBody(const std::string& body, Status& st, bool* moved = nullptr) {
     // this status lists (the first such game: that is whose icon it is) and
     // no record before it was for the same game. Anything else there and that
     // record, or the whole key, is passed over; the status is read all the same.
+    // (The game of key "i" counts only while the state is "playing", as for
+    // the writer: BodyOf.)
     if (const ben::Val* y = d.Get("y"))
         if (y->type == ben::Val::Str && !y->s.empty() && y->s.size() % kIconRecord == 0) {
             std::vector<std::pair<std::string, std::string>> listed; // bytes for the game, its title ID
             auto list = [&](const std::string& id) {
                 if (TitleId(id)) listed.emplace_back(IconKey(id), id);
             };
-            list(st.gameId);
+            if (st.state == Playing) list(st.gameId);
             for (const GameTime& g : st.games) list(g.id);
             const size_t records = (std::min)(y->s.size() / kIconRecord, static_cast<size_t>(kIconMaxAnnounce));
             for (size_t r = 0; r < records; r++) {
@@ -716,6 +718,11 @@ struct Asking {
 // of kind 4 per place: see QueueBlanks. Kind 5 is the same for a piece of a
 // game's icon: piece `from` of the icon whose places share `tag`.
 constexpr int kBlankWrites = 3;
+// An empty piece not written this long after it was asked for is of no use
+// any more: nodes drop a piece a couple of hours after its last write, and
+// none was written after that moment. (Its number says nothing of this: it
+// follows the number of the pieces, which may be weeks old.)
+constexpr int64_t kBlankForget = 3 * 3600;
 // Empty pieces of kind 5 read from friends.dat at most (six games of five
 // pieces, with room for some that were left to run out).
 constexpr size_t kIconBlanksMost = 512;
@@ -727,6 +734,7 @@ struct Errand {
     int left = 1;
     int64_t time = 0;
     double at = 0;
+    int64_t born = 0; // kinds 4 and 5: when it was asked for (Unix seconds)
 };
 
 // A game's icon as the page handed it over: the game's title ID (16 hex
@@ -962,6 +970,17 @@ struct Shared {
     // Icons dropped for the folder's size though a page wanted them: not
     // fetched again until there is room, or the pages want something else.
     std::set<std::string> capDropped;
+    // Icons held (and no friend's profile picture): when a friend's status
+    // last listed each (frn::Now). One no status lists any more stays for
+    // Tuning::iconKeepSeconds after that. Not kept on disk.
+    std::map<std::string, double> picListed;
+    // An icon's piece is being written or read (the lock is not held
+    // meanwhile): a message to write stops it. See SendMessage.
+    bool iconOp = false;
+    // A picture that has just arrived and whose file is being written: held
+    // (it counts for the folder's size, and is not fetched again), and not
+    // there for the pages until the file is. See section 6 of Run.
+    std::string arriving;
 
     Look look = Look::Idle;
     bool lookTaken = false;
@@ -1055,6 +1074,7 @@ void QueueBlanks(Owner& o, int from, int to, int64_t seq) {
         e.from = place;
         e.left = kBlankWrites;
         e.time = seq;
+        e.born = UnixNow();
         o.errands.push_back(e);
     }
 }
@@ -1123,6 +1143,7 @@ void QueueIconBlanks(Owner& o, const std::string& hash, int places, int64_t seq)
         e.from = place;
         e.left = kBlankWrites;
         e.time = seq;
+        e.born = UnixNow();
         o.errands.push_back(e);
     }
 }
@@ -1175,43 +1196,69 @@ const std::vector<IconRef>& IconPlan(Owner& o) {
     o.planStale = false;
     o.plan.clear();
     if (IconsAllowed(o) && o.selfSet) {
-        // How many games of the list a status can carry when it carries no
-        // icon (with icons, fewer): none is sent for a game beyond those.
+        // The status as section 4 of Run writes it at its fullest: the
+        // profile picture named whenever the user may show one, and a mark
+        // for a message to every friend (twelve at most). The icons are
+        // chosen against that, so that none is sent for a game the status
+        // then has no room to list, and a message's mark never pushes a game
+        // that has an icon off the list.
         Status st = o.self;
         st.icons.clear();
-        st.wake.clear();
-        size_t fit = 0, over = st.games.size() + 1;
-        while (fit + 1 < over) {
-            const size_t mid = (fit + over) / 2;
-            if (ben::Encode(BodyOf(st, mid, false)).size() <= kMaxStatusBody) fit = mid;
-            else over = mid;
-        }
+        st.time = (std::max)(UnixNow(), o.statusTime + 1);
+        if (o.colour != -2) st.colour = o.colour;
+        st.wake.assign((std::min)(o.mates.size(), kMaxWake), std::string(kWakeTag, 'w'));
+        st.pic = PictureAllowed(o) ? std::string(kPicHash, 'x') : std::string();
+        st.picSize = PictureAllowed(o) ? static_cast<uint32_t>(kPicMaxBytes) : 0;
+        // How many games of the list that status carries beside `records` icons.
+        auto fits = [&](size_t records) {
+            const size_t extra = records == 0 ? 0 : ben::Encode(ben::Val::MakeDict().Set("y", std::string(records * kIconRecord, 'y'))).size() - 2;
+            size_t fit = 0, over = st.games.size() + 1;
+            while (fit + 1 < over) {
+                const size_t mid = (fit + over) / 2;
+                if (ben::Encode(BodyOf(st, mid, false)).size() + extra <= kMaxStatusBody) fit = mid;
+                else over = mid;
+            }
+            return fit;
+        };
         const std::string playing = st.state == Playing && TitleId(st.gameId) ? LowerId(st.gameId) : std::string();
-        auto listed = [&](const std::string& id) {
-            for (size_t i = 0; i < fit; i++)
-                if (TitleId(st.games[i].id) && LowerId(st.games[i].id) == id) return true;
-            return false;
-        };
-        auto add = [&](const std::string& id, const std::string& hash, size_t size) {
-            if (o.plan.size() >= static_cast<size_t>(kIconSend)) return;
-            for (const IconRef& r : o.plan)
-                if (r.id == id || r.hash == hash) return;
+        // The candidates, the most wanted first: the icon of the game being
+        // played, then the others as handed over (before anything was handed
+        // over in this run: those named before); each with where its game
+        // stands in the list (the list's length: nowhere).
+        struct Cand {
             IconRef r;
-            r.id = id;
-            r.hash = hash;
-            r.size = static_cast<uint32_t>(size);
-            o.plan.push_back(std::move(r));
+            size_t at;
         };
-        if (o.iconsGiven) {
-            for (const IconHeld& h : o.iconsIn)
-                if (h.id == playing) add(h.id, h.hash, h.jpeg.size());
-            for (const IconHeld& h : o.iconsIn)
-                if (listed(h.id)) add(h.id, h.hash, h.jpeg.size());
-        } else {
-            for (const IconUp& u : o.iconUp)
-                if (u.named && u.id == playing) add(u.id, u.hash, u.size);
-            for (const IconUp& u : o.iconUp)
-                if (u.named && listed(u.id)) add(u.id, u.hash, u.size);
+        std::vector<Cand> cands;
+        auto add = [&](const std::string& id, const std::string& hash, size_t size, bool first) {
+            if ((id == playing) != first) return;
+            for (const Cand& c : cands)
+                if (c.r.id == id || c.r.hash == hash) return;
+            Cand c;
+            c.r.id = id;
+            c.r.hash = hash;
+            c.r.size = static_cast<uint32_t>(size);
+            c.at = 0;
+            while (c.at < st.games.size() && !(TitleId(st.games[c.at].id) && LowerId(st.games[c.at].id) == id)) c.at++;
+            if (first || c.at < st.games.size()) cands.push_back(std::move(c));
+        };
+        for (const bool first : {true, false}) {
+            if (o.iconsGiven) {
+                for (const IconHeld& h : o.iconsIn) add(h.id, h.hash, h.jpeg.size(), first);
+            } else {
+                for (const IconUp& u : o.iconUp)
+                    if (u.named) add(u.id, u.hash, u.size, first);
+            }
+        }
+        // As many as can be, kIconSend at most: the more icons, the fewer
+        // games fit, and an icon whose game falls off gives its turn to the
+        // next candidate whose game stays.
+        for (size_t k = (std::min)(cands.size(), static_cast<size_t>(kIconSend)); k >= 1 && o.plan.empty(); k--) {
+            const size_t fit = fits(k);
+            std::vector<IconRef> chosen;
+            for (const Cand& c : cands)
+                if (chosen.size() < k && (c.r.id == playing || c.at < fit)) chosen.push_back(c.r);
+            if (chosen.size() == k) o.plan = std::move(chosen);
         }
     }
     // Icons no longer sent are forgotten once nothing of them can be left on
@@ -1273,6 +1320,7 @@ void Rotate(Owner& o) {
     o.errands.push_back(e);
     NewGen(o);
     IconsMoved(o);
+    o.planStale = true; // (a friend fewer: one mark fewer to leave room for)
     for (Mate& m : o.mates) m.noteDirty = true;
     o.dirty = true;
     o.dirtyAt = 0;
@@ -1300,6 +1348,7 @@ void MakeFriend(Shared& s, Owner& o, const Card& who) {
     // Our status is written at once: they may be looking.
     o.dirty = true;
     o.dirtyAt = 0;
+    o.planStale = true; // (a friend more: one more mark to leave room for)
     s.version++;
 }
 
@@ -1394,8 +1443,10 @@ std::string StorePath(const Shared& s) {
 // read from the network. Only the module's thread reads, writes or removes
 // them; the pages get the bytes from memory (PictureOf).
 
-// How many names of that folder are looked at (it holds one file per picture
-// or icon held; at their usual sizes the folder's cap is reached long before).
+// How many pictures and icons are held at most, whatever their size (at an
+// icon's usual two or three thousand bytes that many are less than the
+// folder's size in bytes allows: see SettlePictures), one file each; twice as
+// many names of the folder are looked at, for the files there that are none.
 constexpr size_t kPicFilesMost = 4096;
 // What a profile picture's fetch and an icon's have in common: see Fetch.
 Fetch* FetchOf(Mate& m, bool icon, const std::string& hash) {
@@ -1424,7 +1475,7 @@ std::string PicFile(const Shared& s, const std::string& hash) {
 void LoadPictures(const Shared& s, std::map<std::string, std::string>& out) {
     if (s.dir.empty()) return;
     std::vector<std::string> names;
-    ListDir(PicDir(s), kPicFilesMost, names);
+    ListDir(PicDir(s), 2 * kPicFilesMost, names);
     for (const std::string& name : names) {
         const size_t hex = 2 * kPicHash;
         const bool whole = name.size() == hex + 4, part = name.size() == hex + 8 && name.compare(hex + 4, 4, ".tmp") == 0;
@@ -1480,15 +1531,17 @@ void StorePicture(const Shared& s, const std::string& hash, const std::string& b
 // Every picture no friend is shown with and no friend's status lists any
 // more is dropped from memory and named in `gone` (the caller removes its
 // file): a removed friend's, one that was replaced or taken back, the icon of
-// a game that left a status. And when what is held is more than
-// Tuning::pictureCacheBytes, icons are dropped until it is not: first those
-// no page asked for, the one that came first first; then those asked for,
-// the least wanted first. A profile picture a friend is shown with is never
+// a game that left a status. (An icon stays Tuning::iconKeepSeconds after
+// the last status listed it; a picture a friend was shown with does not.)
+// And when what is held is more than Tuning::pictureCacheBytes, or more
+// pictures than Tuning::pictureCacheFiles, icons are dropped until it is
+// not: first those no status lists, then those no page asked for, the one
+// that came first first; then those asked for, the least wanted first. A profile picture a friend is shown with is never
 // dropped for that. True when something the pages show, or friends.dat
 // keeps, has changed.
 bool SettlePictures(Shared& s, std::vector<std::string>& gone) {
     bool changed = false;
-    std::set<std::string> used, faces, busy;
+    std::set<std::string> used, faces, busy, listed;
     // (An icon another friend is delivering piece after piece is not begun a second time.)
     for (auto& kv : s.owners)
         for (const Mate& m : kv.second.mates)
@@ -1504,6 +1557,7 @@ bool SettlePictures(Shared& s, std::vector<std::string>& gone) {
             if (!shown.empty() && !s.pics.count(shown)) shown.clear();
             bool fetch = false;
             if (!names || st.pic == m.picBad) shown.clear();
+            else if (st.pic == s.arriving) used.insert(st.pic), faces.insert(st.pic); // (kept; shown from the next pass on)
             else if (s.pics.count(st.pic)) shown = st.pic;
             else fetch = o.sharing;
             // What is to be fetched from this friend from now on: a fetch
@@ -1534,8 +1588,14 @@ bool SettlePictures(Shared& s, std::vector<std::string>& gone) {
                 // (As a status that was read has them; a made-up friend of a test run may have anything.)
                 if (!m.f.known || ++looked > static_cast<size_t>(kIconMaxAnnounce) || r.hash.size() != kPicHash || r.size < kPicMinBytes || r.size > kIconMaxBytes)
                     continue;
-                if (s.pics.count(r.hash)) {
-                    used.insert(r.hash);
+                const auto have = s.pics.find(r.hash);
+                if (have != s.pics.end()) {
+                    // Held: this record's icon only when it is as long as the
+                    // record says (so kIconMaxBytes at most). A picture of
+                    // that name and another length (a profile picture, which
+                    // may be longer and is fetched unasked) is no icon, and
+                    // nothing with that name and this length can arrive.
+                    if (have->second.size() == r.size) used.insert(r.hash), listed.insert(r.hash);
                     continue;
                 }
                 if (!o.sharing || WantRank(o, m.f.code, r.hash) >= kWantMost || s.capDropped.count(r.hash)) continue;
@@ -1550,25 +1610,48 @@ bool SettlePictures(Shared& s, std::vector<std::string>& gone) {
             if (!shown.empty()) used.insert(shown), faces.insert(shown);
         }
     }
+    // When each icon was last listed. (Never a picture some friend is shown
+    // with: that one goes the moment it is neither shown nor listed.)
+    const double nowAt = frn::Now(), keep = s.tune.iconKeepSeconds;
+    for (const std::string& h : listed) {
+        if (faces.count(h)) s.picListed.erase(h);
+        else s.picListed[h] = nowAt;
+    }
     size_t total = 0;
+    std::set<std::string> idle; // icons no status lists, kept for a while yet
     for (auto it = s.pics.begin(); it != s.pics.end();) {
         if (used.count(it->first)) {
             total += it->second.size();
             ++it;
             continue;
         }
+        // An icon no status lists any more stays for a while: senders leave
+        // one out for a moment in ordinary use (a list handed over in parts
+        // after a start, a game that leaves the list and comes back), and it
+        // would be fetched whole again.
+        const auto seen = s.picListed.find(it->first);
+        if (seen != s.picListed.end() && nowAt - seen->second < keep) {
+            total += it->second.size();
+            idle.insert(it->first);
+            ++it;
+            continue;
+        }
         gone.push_back(it->first);
         s.picAge.erase(it->first);
+        s.picListed.erase(it->first);
         it = s.pics.erase(it);
     }
     // (Room was made: what was dropped for the size may be fetched again.)
     if (!gone.empty()) s.capDropped.clear();
-    if (total > s.tune.pictureCacheBytes) {
-        // The icons held, in the order they would go: not asked for by any
-        // page (by when they came), then asked for (the least wanted first).
+    const size_t most = (std::min)(s.tune.pictureCacheFiles, kPicFilesMost);
+    if (total > s.tune.pictureCacheBytes || s.pics.size() > most) {
+        // The icons held, in the order they would go: those no status lists
+        // any more (the one listed longest ago first), then those not asked
+        // for by any page (by when they came), then those asked for (the
+        // least wanted first).
         struct Held {
-            bool wanted;
-            uint64_t order;
+            int wanted; // 0: listed by no status; 1: asked for by no page; 2: asked for
+            double order;
             std::string hash;
         };
         std::vector<Held> held;
@@ -1579,17 +1662,20 @@ bool SettlePictures(Shared& s, std::vector<std::string>& gone) {
                 for (size_t i = 0; i < ov.second.want.size() && i < rank; i++)
                     if (ov.second.want[i].second == kv.first) rank = i;
             const auto age = s.picAge.find(kv.first);
-            held.push_back({rank < kWantMost, rank < kWantMost ? kWantMost - rank : (age == s.picAge.end() ? 0 : age->second), kv.first});
+            if (idle.count(kv.first)) held.push_back({0, s.picListed[kv.first], kv.first});
+            else if (rank < kWantMost) held.push_back({2, static_cast<double>(kWantMost - rank), kv.first});
+            else held.push_back({1, age == s.picAge.end() ? 0.0 : static_cast<double>(age->second), kv.first});
         }
-        std::sort(held.begin(), held.end(), [](const Held& a, const Held& b) { return a.wanted != b.wanted ? !a.wanted : a.order < b.order; });
+        std::sort(held.begin(), held.end(), [](const Held& a, const Held& b) { return a.wanted != b.wanted ? a.wanted < b.wanted : a.order < b.order; });
         if (s.capDropped.size() > 4 * kPicFilesMost) s.capDropped.clear();
         for (const Held& h : held) {
-            if (total <= s.tune.pictureCacheBytes) break;
+            if (total <= s.tune.pictureCacheBytes && s.pics.size() <= most) break;
             auto it = s.pics.find(h.hash);
             total -= it->second.size();
             gone.push_back(h.hash);
             s.capDropped.insert(h.hash);
             s.picAge.erase(h.hash);
+            s.picListed.erase(h.hash);
             s.pics.erase(it);
         }
     }
@@ -1677,7 +1763,8 @@ void Save(Shared& s) {
         ben::Val e = ben::Val::MakeList();
         for (const Errand& x : o.errands) {
             e.list.push_back(CardVal(x.to).Set("k", x.kind).Set("sd", x.seed).Set("ky", x.key).Set("l", x.left).Set("t", x.time));
-            if (x.kind >= 4) e.list.back().Set("fr", x.from);
+            // ("qa": a key a version of before does not know and passes over.)
+            if (x.kind >= 4) e.list.back().Set("fr", x.from).Set("qa", x.born);
             if (x.kind == 5) e.list.back().Set("tg", x.tag);
         }
         u.Set("e", std::move(e));
@@ -1840,6 +1927,14 @@ void Load(Shared& s) {
                 x.time = e.Int_("t");
                 if (x.kind < 1 || x.kind > 5 || left < 1 || left > 1000) continue;
                 x.left = static_cast<int>(left);
+                if (x.kind >= 4) {
+                    // An empty piece asked for so long ago that nothing can be
+                    // left to write over is dropped. (A file of before this was
+                    // kept, or a clock that went back: asked for now.)
+                    const int64_t unow = UnixNow(), born = e.Int_("qa", unow);
+                    x.born = born < 0 || born > unow ? unow : born;
+                    if (unow - x.born > kBlankForget) continue;
+                }
                 if (x.kind == 5) {
                     // (One piece of an icon's six, a write or a few, one errand per place, and not without end.)
                     x.tag = e.Str_("tg");
@@ -2026,6 +2121,9 @@ void Run(std::shared_ptr<Shared> sp) {
             if (!named) continue;
             Log(s, "icons named and not handed over: no longer named");
             o.planStale = true;
+            // (The status that stops naming them is due now, not at its next turn.)
+            o.dirty = true;
+            o.dirtyAt = now;
             Save(s);
         }
 
@@ -2621,6 +2719,8 @@ void Run(std::shared_ptr<Shared> sp) {
                 }
             }
             const std::string owner = tgt.owner, identity = m.identity, code = m.f.code, place = m.place, key = m.key, hash = f->hash;
+            // (An icon's read gives way to a message to write: see SendMessage.)
+            s.iconOp = icon;
             lk.unlock();
             // (An icon's place is made from its hash under the friend's status key.)
             const std::string salt = icon ? IconSalt(key, hash, static_cast<int>(i)) : PicSalt(static_cast<int>(i));
@@ -2643,12 +2743,21 @@ void Run(std::shared_ptr<Shared> sp) {
                        std::to_string(n) + " reached=" + std::to_string(g.reached) + " found=" + std::to_string(hit ? 1 : 0) + " values=" +
                        std::to_string(g.items.size()) + " queries=" + std::to_string(g.queried) + " seconds=" + std::to_string(g.seconds));
             lk.lock();
+            // (Stopped for a message: the flag is lowered again, and the
+            // piece is due at once, with no longer a wait than it had.)
+            const bool stopped = s.iconOp && s.abortOp.load() && !s.quit.load();
+            if (stopped) s.abortOp = false;
+            s.iconOp = false;
             auto oit = s.owners.find(owner);
             Mate* mm = oit != s.owners.end() ? MateOf(oit->second, identity) : nullptr;
             Fetch* ff = mm ? FetchOf(*mm, icon, hash) : nullptr;
             // (Nothing if the friend is gone, or their status names another
             // picture by now, or no page wants the icon any more.)
             if (!ff || ff->size != size || ff->parts.size() != n || !ff->parts[i].empty()) continue;
+            if (!hit && stopped) {
+                ff->at = frn::Now();
+                continue;
+            }
             if (!hit) {
                 // Not there (yet: the pieces follow the status after a start
                 // and at a new place), or not reached: again after a wait
@@ -2680,13 +2789,25 @@ void Run(std::shared_ptr<Shared> sp) {
                 }
                 continue;
             }
-            lk.unlock();
-            StorePicture(s, hash, whole);
-            lk.lock();
-            // (Shown at the top of the next pass, or dropped there if the
-            // friend is gone or names another by now.)
+            // Among the pictures held first, though not yet there for the
+            // pages (`arriving`), and what is held is brought in line at
+            // once (the friend may be gone or name another by now, and with
+            // this one the folder may be over its size): the files that have
+            // to go are removed before this one is written, and it is
+            // written only if it stays. So the folder is never over its
+            // size, and a picture is in its file before a page is told of
+            // it (at the top of the next pass).
             if (!s.pics.count(hash)) s.picAge[hash] = ++s.picSerial;
             s.pics[hash] = whole;
+            s.arriving = hash;
+            std::vector<std::string> gone;
+            if (SettlePictures(s, gone)) Save(s);
+            const bool stays = s.pics.count(hash) != 0;
+            lk.unlock();
+            for (const std::string& h : gone) RemoveFile(PicFile(s, h));
+            if (stays) StorePicture(s, hash, whole);
+            lk.lock();
+            s.arriving.clear();
             s.version++;
             continue;
         }
@@ -2814,7 +2935,9 @@ void Run(std::shared_ptr<Shared> sp) {
             const int64_t seq = u->seq;
             // The user shares now, and may stop while this piece is on its
             // way: the write is stopped then, as a piece of the picture is.
+            // It also gives way to a message to write (see SendMessage).
             o.iconFlying = true;
+            s.iconOp = true;
             lk.unlock();
             // (Written "again" every time, as the picture's pieces are: under
             // one number a place only ever gets the same bytes.)
@@ -2823,6 +2946,10 @@ void Run(std::shared_ptr<Shared> sp) {
                             put("icon " + frc::Hex(hash.substr(0, 4)) + " piece=" + std::to_string(i) + "/" + std::to_string(n) + " bytes=" + std::to_string(data.size()),
                                 seed, salt, value, seq, 20, true);
             lk.lock();
+            // (Stopped, by a message or by the icons being taken back: a
+            // piece that is still to be sent is due again at once.)
+            const bool stopped = s.abortOp.load();
+            s.iconOp = false;
             if (!s.quit.load()) s.abortOp = false;
             auto oit = s.owners.find(owner);
             if (oit == s.owners.end()) continue;
@@ -2838,7 +2965,7 @@ void Run(std::shared_ptr<Shared> sp) {
                 if (ok) v->ok[i] = true, v->touched = UnixNow();
                 // Nodes drop a piece a couple of hours after its last write; a
                 // write that reached nobody is tried again soon.
-                v->at[i] = frn::Now() + (ok ? tune.iconSeconds : 30);
+                v->at[i] = frn::Now() + (ok ? tune.iconSeconds : stopped ? 0 : 30);
                 bool all = ok;
                 for (int k = 0; k < n && k < kIconChunks; k++) all = all && v->ok[k];
                 if (all) v->storedAt = UnixNow();
@@ -3202,7 +3329,13 @@ void Kick(std::shared_ptr<Shared>& sp) {
     if (s.offline || !s.inited) return;
     if (!s.threadStarted) {
         bool need = s.look == Look::Busy;
-        for (const auto& kv : s.owners) need = need || kv.second.sharing;
+        for (const auto& kv : s.owners) {
+            need = need || kv.second.sharing;
+            // Empty pieces still to be written over what a user took back
+            // (the program was closed before they all were): written
+            // whether anyone shares or not.
+            for (const Errand& e : kv.second.errands) need = need || e.kind >= 4;
+        }
         if (!need) return;
         s.threadStarted = true;
         std::thread(Run, sp).detach();
@@ -3297,7 +3430,9 @@ std::vector<Friend> List(const std::string& owner) {
                 FriendIcon icon;
                 icon.id = LowerId(r.id);
                 icon.pic = frc::Hex(r.hash);
-                icon.ready = sp->pics.count(r.hash) != 0;
+                // (Held as that icon: by that name and of the length the status gives.)
+                const auto have = sp->pics.find(r.hash);
+                icon.ready = have != sp->pics.end() && r.hash != sp->arriving && (sp->offline || have->second.size() == r.size);
                 out.back().icons.push_back(std::move(icon));
             }
         }
@@ -3349,6 +3484,7 @@ void SetColour(const std::string& owner, int colour) {
     Owner& o = OwnerOf(*sp, owner);
     if (o.colour == colour) return;
     o.colour = colour;
+    o.planStale = true;
     o.cardDirty = true;
     o.dirty = true;
     o.dirtyAt = frn::Now() + 1.5;
@@ -3377,6 +3513,7 @@ void SetTerms(const std::string& owner, int version) {
     version = (std::max)(version, 1);
     if (o.terms == version) return;
     o.terms = version;
+    o.planStale = true;
     if (!PictureAllowed(o)) WithdrawPicture(*sp, o);
     Changed(sp);
 }
@@ -3394,6 +3531,7 @@ void SetPictureOn(const std::string& owner, bool on) {
     Owner& o = OwnerOf(*sp, owner);
     if (o.picOn == on) return;
     o.picOn = on;
+    o.planStale = true;
     if (!PictureAllowed(o)) WithdrawPicture(*sp, o);
     Changed(sp);
 }
@@ -3467,7 +3605,7 @@ bool PictureOf(const std::string& hashHex, std::string& bytes) {
     const std::string hash = frc::Unhex(hashHex);
     auto& sp = G();
     std::lock_guard<std::mutex> lk(sp->m);
-    auto it = hash.size() == kPicHash ? sp->pics.find(hash) : sp->pics.end();
+    auto it = hash.size() == kPicHash && hash != sp->arriving ? sp->pics.find(hash) : sp->pics.end();
     if (it == sp->pics.end()) return false;
     bytes = it->second;
     return true;
@@ -3656,6 +3794,9 @@ bool SendMessage(const std::string& owner, const std::string& code, const std::s
     m->msgFails = 0;
     m->msgSerial++;
     m->msgWriteAt = 0;
+    // An icon's piece being written or read gives way: it is simply due
+    // again, and the message is the next thing written.
+    if (sp->iconOp) sp->abortOp = true;
     sp->version++;
     Kick(sp);
     return true;
