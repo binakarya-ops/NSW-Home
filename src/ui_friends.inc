@@ -1099,6 +1099,10 @@ void FriendsTermsFrame() {
 // A box taken away unanswered (HOME, a game ending, the program closed) is
 // not an answer: it is asked again at the next start, not in this one.
 // Sharing can always be turned on later from "Añadir un amigo".
+// Only the menu style that has the friends pages asks (S2): in the other one
+// there would be no page to see the code on, to add a friend from or to stop
+// sharing from. Nothing is remembered there, so the question comes once that
+// style is chosen, in the same run or at a later start.
 
 bool fStartArmed = false; // a real start (ui::FirstStart ran); never an offscreen run unless a test state arms it
 bool fStartShown = false; // raised, or found unnecessary, in this run
@@ -1112,6 +1116,10 @@ void FriendsStartAgain() {
 
 void FriendsStartFrame() {
     if (!fStartArmed || fStartShown || cfg.friendsAsked) return;
+    if (!S2()) { // no friends pages in this style: not asked, and not marked as asked
+        fStartCalm = -1;
+        return;
+    }
     const bool calm = stack.size() == 1 && stack.back() == Scr::Home && !dlg.open && !entry.open && !picker.open && !trans.on &&
                       fade <= 0 && runningId.empty() && pressAt < 0 && !pcLocked && !cfg.users.empty();
     if (!calm || now < fStartCalm) {
