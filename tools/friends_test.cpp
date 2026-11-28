@@ -21,7 +21,13 @@
 //   nothing about a picture goes out with the status;
 //   a friend's picture arriving: the same bytes, the one before kept until
 //   the new one is whole, pieces written over, a picture that is refused, the
-//   files in friendpics and their removal.
+//   files in friendpics and their removal;
+//   game icons: the status' key for them and its bytes at the largest list
+//   of games, what readers of before make of it, hostile values of it; the
+//   sender (which six, pieces before the status, keep-alive, sharing off,
+//   a friend removed, the next starts) and the receiver (nothing fetched
+//   unasked, the same icon from two friends, pieces that are not what they
+//   must be, a friend who lists many, the folder's size).
 //
 // Build and run: tools\build_friends.bat   (or, anywhere:
 //   g++ -std=c++17 -Wall -Wextra -O2 tools/friends_test.cpp src/fr_crypto.cpp src/fr_dht.cpp src/fr_net.cpp src/friends.cpp -lpthread)
@@ -971,6 +977,368 @@ void Pictures() {
         out = "left over";
         Check(!PictureCanon(Insert(small, small.size() - 2, std::string(kPicMaxBytes, '\0')), out) && out.empty(),
               "canon: a picture that is too long is not made shorter");
+    }
+}
+
+// ---- game icons: the status' key "y", the bytes that stand for a game, the pieces' places
+
+// A status body read by the rules of the version before icons existed (the
+// picture's two keys known, "y" not): what such a friend makes of a status
+// that announces icons.
+bool PicDecodeBody(const std::string& body, friends::Status& st) {
+    ben::Val d;
+    if (!OldDecodeBody(body, st) || !ben::Decode(body, d)) return false;
+    const int64_t z = d.Int_("z");
+    if (d.Has("x", ben::Val::Str) && d.Has("z", ben::Val::Int) && d.Str_("x").size() == friends::kPicHash && z >= 1 &&
+        z <= static_cast<int64_t>(friends::kPicMaxBytes)) {
+        st.pic = d.Str_("x");
+        st.picSize = static_cast<uint32_t>(z);
+    }
+    return true;
+}
+// A small picture that is not any other: the 32-pixel one with one value of
+// its first quantization table changed (`n` from 0 to 200), and made longer
+// by `pad` bytes of image data when asked.
+std::string IconPic(int n, size_t pad = 0) {
+    std::string j = Pic(kPicSmall);
+    j = With(j, Seg(j, 0xDB) + 12, 20 + n);
+    if (pad) j = Insert(j, j.size() - 2, std::string(pad, '\0'));
+    return j;
+}
+// One record of the key "y".
+std::string IconRecord(const std::string& key, const std::string& hash, unsigned size) {
+    return key + hash + static_cast<char>(size >> 8) + static_cast<char>(size & 0xFF);
+}
+std::string TitleOf(int n) {
+    return "0100000000000" + std::to_string(100 + n);
+}
+
+void Icons() {
+    using namespace friends;
+    const std::string K = frc::Sha256("status key one"), K2 = frc::Sha256("status key two"), nonce = H("000102030405060708090a0b");
+    auto body = [&](const Status& s) { return UnsealLike(K, "status", SealStatus(K, s, false, nonce).substr(1)); };
+    auto sealed = [&](const ben::Val& d) { return std::string(1, 2) + SealLike(K, "status", nonce, ben::Encode(d)); };
+    bool moved = false;
+
+    // ---- the bytes that stand for a game, and where pieces lie
+    const std::string id1 = "0100abcdef012345", id2 = "0100abcdef012346";
+    Check(kIconRecord == 22 && IconKey(id1).size() == kIconKey && IconKey(id1) == IconKey(id1) && IconKey(id1) != IconKey(id2) &&
+              IconKey("0100ABCDEF012345") == IconKey(id1),
+          "icon: four bytes stand for a game, made from its title ID (either case)");
+    Check(IconKey("").empty() && IconKey("0100abcdef01234").empty() && IconKey("0100abcdef0123456").empty() && IconKey("0100abcdef01234g").empty() &&
+              IconKey("pc:1234567890abc").empty() && IconKey(std::string(16, ' ')).empty(),
+          "icon: a game without a title ID of 16 hex digits has none (a PC game never has an icon sent)");
+    const std::string a1 = IconPic(1), a2 = IconPic(2), h1 = PictureHash(a1), h2 = PictureHash(a2);
+    Check(PictureCheck(a1) && PictureCheck(a2) && PictureCheck(IconPic(3, 3000)) && IconPic(3, 3012).size() == kIconSendBytes && h1 != h2 &&
+              h1 != PictureHash(Pic(kPicSmall)),
+          "icon: (the test's icons are pictures of the accepted kind, each its own)");
+    {
+        bool apart = true, never = true, blind = true;
+        std::vector<std::string> all;
+        for (int i = 0; i < 6; i++)
+            for (const std::string& h : {h1, h2})
+                for (const std::string& k : {K, K2}) {
+                    const std::string s = IconSalt(k, h, i);
+                    apart = apart && !s.empty() && s.size() <= 32 && std::find(all.begin(), all.end(), s) == all.end();
+                    all.push_back(s);
+                    for (int p = 0; p < kPicMaxChunks; p++) never = never && s != PicSalt(p);
+                    never = never && s != kStatusSalt && s != kCardSalt && s != kNoteSalt && s != kMsgSalt && s.compare(0, 2, "rq") != 0;
+                    // (Nothing of the hash in it: a node that stores the piece is not told which icon it is.)
+                    blind = blind && s.find(frc::Hex(h).substr(0, 6)) == std::string::npos && s.find(h.substr(0, 4)) == std::string::npos;
+                }
+        Check(apart && IconSalt(K, h1, 0) == IconSalt(K, h1, 0), "icon place: one salt per status key, icon and piece");
+        Check(never, "icon place: never a profile picture's place, nor the status', the card's, a note's, a message's or a request's");
+        Check(blind, "icon place: the salt does not show the icon's hash");
+        Check(IconSalt(K, h1, -1).empty() && IconSalt(K, h1, 6).empty() && IconSalt(K, h1.substr(1), 0).empty() && IconSalt(K.substr(1), h1, 0).empty() &&
+                  IconSalt("", h1, 0).empty() && PicChunks(kIconMaxBytes) == 6 && PicChunks(kIconSendBytes) == 5,
+              "icon place: none for a seventh piece, a hash or a key of another length");
+    }
+
+    // ---- the status' key
+    Status st;
+    st.nick = "Prueba A";
+    st.state = Playing;
+    st.game = "Juego de ejemplo";
+    st.gameId = id1;
+    st.time = 1790000000;
+    st.total = 123456;
+    st.colour = 3;
+    st.games = {{id1, "Juego de ejemplo", 100000}, {"", "Programa de PC", 23456}, {id2, "Otro juego", 500}};
+    st.wake = {"wake01"};
+    st.pic = PictureHash(Pic(kPicReal));
+    st.picSize = static_cast<uint32_t>(sizeof kPicReal);
+    Status gs;
+    {
+        ben::Val d;
+        Check(ben::Decode(body(st), d) && !d.Get("y") && d.dict.size() == 12 && OpenStatus(K, SealStatus(K, st, false, nonce), gs, moved) && gs.icons.empty(),
+              "status: without icons the body has the keys it had, and reads as having none");
+    }
+    st.icons = {{id2, h2, static_cast<uint32_t>(a2.size())}, {id1, h1, static_cast<uint32_t>(a1.size())}};
+    const std::string two = SealStatus(K, st, false, nonce);
+    Check(OpenStatus(K, two, gs, moved) && !moved && gs.icons.size() == 2 && gs.icons[0].id == id2 && gs.icons[0].hash == h2 && gs.icons[0].size == a2.size() &&
+              gs.icons[1].id == id1 && gs.icons[1].hash == h1 && gs.icons[1].size == a1.size(),
+          "status: the icons come back, each with its game, hash and length, in the order given");
+    Check(gs.nick == st.nick && gs.state == Playing && gs.game == st.game && gs.gameId == id1 && gs.total == st.total && gs.colour == 3 &&
+              gs.games.size() == 3 && gs.wake.size() == 1 && gs.pic == st.pic && gs.picSize == st.picSize,
+          "status: and so does everything else");
+    {
+        ben::Val d;
+        const std::string b = body(st);
+        Check(ben::Decode(b, d) && d.Has("y", ben::Val::Str) && d.Str_("y") == IconRecord(IconKey(id2), h2, static_cast<unsigned>(a2.size())) +
+                                                                                    IconRecord(IconKey(id1), h1, static_cast<unsigned>(a1.size())) &&
+                  d.Int_("v") == 2 && two[0] == 2 && d.dict.size() == 13,
+              "status: one key more, y: 22 bytes a record (4 for the game, the hash, the length); the format version unchanged");
+        // What friends who have not updated make of it: the program as
+        // published today, and the version that knows pictures and no icons.
+        Status old, prev;
+        Check(OldDecodeBody(b, old) && old.nick == st.nick && old.state == Playing && old.game == st.game && old.gameId == id1 && old.time == st.time &&
+                  old.total == st.total && old.colour == 3 && old.games.size() == 3 && old.games[2].name == "Otro juego" && old.games[2].seconds == 500 &&
+                  old.wake.size() == 1,
+              "status: a reader of before pictures gets nickname, state, game, play time and the list from a status with icons");
+        Check(PicDecodeBody(b, prev) && prev.nick == st.nick && prev.game == st.game && prev.games.size() == 3 && prev.games[1].name == "Programa de PC" &&
+                  prev.pic == st.pic && prev.picSize == st.picSize && prev.wake.size() == 1 && prev.icons.empty(),
+              "status: a reader of before icons gets all of that and the profile picture");
+        // And the other way round: this version reads theirs.
+        Status mine = st;
+        mine.icons.clear();
+        Check(OpenStatus(K, SealStatus(K, mine, false, nonce), gs, moved) && gs.icons.empty() && gs.pic == st.pic && gs.games.size() == 3,
+              "status: one written without the key (a writer of before icons) reads as having no icons");
+    }
+    {
+        // The cost in bytes: three for the key's name, the length before the
+        // string, 22 a record.
+        Status none = st;
+        none.icons.clear();
+        none.games.clear();
+        for (int i = 0; i < 6; i++) none.games.push_back({TitleOf(i), "Juego " + std::to_string(i), 1000});
+        const size_t base = body(none).size();
+        size_t cost[7] = {};
+        for (int n = 1; n <= 6; n++) {
+            Status with = none;
+            for (int i = 0; i < n; i++) with.icons.push_back({TitleOf(i), PictureHash(IconPic(i)), 3000});
+            cost[n] = body(with).size() - base;
+        }
+        Check(cost[1] == 28 && cost[2] == 50 && cost[4] == 94 && cost[5] == 117 && cost[6] == 139, "status: icons cost 28 bytes for one, 94 for four, 139 for six");
+    }
+    {
+        // What the writer does not announce.
+        struct Case {
+            const char* what;
+            IconRef r;
+        } cases[] = {
+            {"a hash of 15 bytes", {id2, h2.substr(1), 3000}},
+            {"a hash of 17 bytes", {id2, h2 + "x", 3000}},
+            {"a length of 0", {id2, h2, 0}},
+            {"a length below the shortest picture", {id2, h2, 124}},
+            {"a length of 4501", {id2, h2, 4501}},
+            {"a length of 65536 + 3000", {id2, h2, 68536}},
+            {"a game the status does not list", {"0100abcdef012399", h2, 3000}},
+            {"a game without a title ID", {"", h2, 3000}},
+            {"a second icon for a game", {id1, h2, 3000}},
+        };
+        bool none = true;
+        for (const Case& c : cases) {
+            Status bad = st;
+            bad.icons = {{id1, h1, 3000}, c.r};
+            ben::Val d;
+            const bool one = ben::Decode(body(bad), d) && d.Str_("y") == IconRecord(IconKey(id1), h1, 3000);
+            if (!one) printf("  (%s)\n", c.what);
+            none = none && one;
+        }
+        Check(none, "status: an icon with a hash or a length that is not one, of a game not listed or without a title ID, or a game's second, is not written");
+        Status pc = st;
+        pc.state = InMenu;
+        pc.games = {{"", "Programa de PC", 23456}};
+        pc.icons = {{id1, h1, 3000}, {"", h2, 3000}};
+        ben::Val d;
+        Check(ben::Decode(body(pc), d) && !d.Get("y"), "status: with no listed game that has a title ID there is no key at all");
+        // (The game being played counts only while it is being played.)
+        pc.gameId = id1;
+        Check(ben::Decode(body(pc), d) && !d.Get("y"), "status: nor for a game named in the status of someone who is not playing");
+        pc.state = Playing;
+        Check(ben::Decode(body(pc), d) && d.Str_("y").size() == 22, "status: the game being played has its icon without being in the list");
+        Status many = st;
+        many.games.clear();
+        many.icons.clear();
+        for (int i = 0; i < 12; i++) {
+            many.games.push_back({TitleOf(i), "Juego", 1000});
+            many.icons.push_back({TitleOf(i), PictureHash(IconPic(i)), 3000});
+        }
+        Check(ben::Decode(body(many), d) && d.Str_("y").size() == 22 * static_cast<size_t>(kIconMaxAnnounce) && kIconMaxAnnounce == 8 && kIconSend == 6,
+              "status: never more than eight records (the module itself announces six)");
+    }
+
+    // ---- the largest list of games
+    {
+        Status big;
+        big.nick = std::string(200, 'N');
+        big.state = Playing;
+        big.game = "Juego con un nombre bastante largo 0";
+        big.gameId = TitleOf(0);
+        big.time = 1790000000;
+        big.total = 99999999;
+        big.colour = -1;
+        big.wake.assign(12, "wakeup");
+        big.pic = st.pic;
+        big.picSize = st.picSize;
+        for (int i = 0; i < 80; i++)
+            big.games.push_back({TitleOf(i), "Juego con un nombre bastante largo " + std::to_string(i), 1000000u - static_cast<unsigned>(i)});
+        Status plain = big, gp;
+        Check(OpenStatus(K, SealStatus(K, plain, false, nonce), gp, moved) && !gp.games.empty(), "full status: (without icons it carries some games)");
+        const size_t fit = gp.games.size();
+        // Six icons, of the six games listed first: all six fit, and games give way.
+        for (int i = 0; i < 6; i++) big.icons.push_back({TitleOf(i), PictureHash(IconPic(i)), static_cast<uint32_t>(kIconSendBytes)});
+        std::string v = SealStatus(K, big, false, nonce);
+        Check(v.size() <= 800 && ben::Encode(ben::Val(v)).size() <= dht::kMaxValue && body(big).size() <= 771,
+              "full status: with a picture, six icons and a full list of games at most 800 bytes, 1000 allowed (" + std::to_string(v.size()) + ")");
+        Check(OpenStatus(K, v, gs, moved) && gs.pic == st.pic && gs.wake.size() == 12 && gs.nick.size() == 60 && !gs.games.empty() && gs.games.size() <= fit,
+              "full status: opens, picture, marks and nickname in it");
+        bool belong = !gs.icons.empty();
+        for (const IconRef& r : gs.icons) {
+            bool in = r.id == gs.gameId;
+            for (const GameTime& g : gs.games) in = in || g.id == r.id;
+            belong = belong && in;
+        }
+        Check(belong, "full status: every icon in it belongs to a game in it");
+        printf("  a full status with a picture and icons carries %zu games and %zu icons in %zu bytes (%zu games without icons)\n", gs.games.size(),
+               gs.icons.size(), v.size(), fit);
+        Check(gs.games.size() == 5 && gs.icons.size() == 5 && fit == 7, "full status: five games and their five icons where seven games fitted");
+        Status old;
+        Check(OldDecodeBody(body(big), old) && old.games.size() == gs.games.size() && old.nick.size() == 60 && PicDecodeBody(body(big), old) &&
+                  old.pic == st.pic && old.games.size() == gs.games.size(),
+              "full status: and readers of before read the same games from it");
+        // Icons of games at the end of the list: a game that does not fit takes its icon along.
+        big.icons.clear();
+        for (int i = 0; i < 6; i++) big.icons.push_back({TitleOf(79 - i), PictureHash(IconPic(i)), 3000});
+        v = SealStatus(K, big, false, nonce);
+        ben::Val d;
+        Check(v.size() <= 800 && OpenStatus(K, v, gs, moved) && gs.icons.empty() && gs.games.size() == fit && ben::Decode(body(big), d) && !d.Get("y"),
+              "full status: a game dropped for room takes its icon with it, and the room goes to the list");
+        // One icon of the game being played and five of games at the end: the first stays whatever is dropped.
+        big.icons.insert(big.icons.begin(), {TitleOf(0), h1, 3000});
+        v = SealStatus(K, big, false, nonce);
+        Check(v.size() <= 800 && OpenStatus(K, v, gs, moved) && gs.icons.size() == 1 && gs.icons[0].id == TitleOf(0) && gs.icons[0].hash == h1 &&
+                  gs.games.size() + 1 >= fit,
+              "full status: the icon of the game being played stays, at the cost of one game at most");
+        // The worst there is: names of 60 bytes, every game with a title ID,
+        // twelve marks, a picture, playing, and no game of the list fits
+        // beside the icons the writer would like to send.
+        Status worst = big;
+        worst.game = std::string(60, 'G');
+        worst.games.clear();
+        worst.icons.clear();
+        for (int i = 0; i < 20; i++) worst.games.push_back({TitleOf(i), std::string(58, 'J') + std::to_string(10 + i), UINT64_C(4000000000) - static_cast<unsigned>(i)});
+        Status wp;
+        Check(OpenStatus(K, SealStatus(K, worst, false, nonce), wp, moved), "worst status: (opens without icons)");
+        for (int i = 0; i < 6; i++) worst.icons.push_back({TitleOf(i), PictureHash(IconPic(i)), 3750});
+        v = SealStatus(K, worst, false, nonce);
+        Check(v.size() <= 800 && body(worst).size() <= 771 && OpenStatus(K, v, gs, moved) && gs.icons.size() == 3 && gs.games.size() == 3 && wp.games.size() == 5,
+              "worst status: at most 800 bytes; three games and their three icons where five games fitted");
+        printf("  the worst status carries %zu games and %zu icons in %zu bytes (%zu games without icons)\n", gs.games.size(), gs.icons.size(), v.size(),
+               wp.games.size());
+        // No game fits at all: the body is still within its bytes with the one icon it can have.
+        worst.games.clear();
+        v = SealStatus(K, worst, false, nonce);
+        Check(v.size() <= 800 && OpenStatus(K, v, gs, moved) && gs.icons.size() == 1 && gs.games.empty(), "worst status: with no list at all, the one icon of the game being played");
+    }
+
+    // ---- what a reader makes of a key that is not as it must be
+    {
+        auto dict = [&] {
+            ben::Val d = ben::Val::MakeDict();
+            d.Set("v", 2).Set("n", "Prueba A").Set("s", 1).Set("t", int64_t{1790000000}).Set("p", 5).Set("c", 3).Set("g", "Juego").Set("i", frc::Unhex(id1));
+            ben::Val l = ben::Val::MakeList();
+            for (int i = 0; i < 10; i++) {
+                ben::Val g = ben::Val::MakeList();
+                g.list.push_back(frc::Unhex(TitleOf(i)));
+                g.list.push_back("Juego " + std::to_string(i));
+                g.list.push_back(int64_t{100});
+                l.list.push_back(g);
+            }
+            ben::Val pc = ben::Val::MakeList();
+            pc.list.push_back("");
+            pc.list.push_back("Programa de PC");
+            pc.list.push_back(int64_t{100});
+            l.list.push_back(pc);
+            d.Set("l", l);
+            return d;
+        };
+        const std::string good = IconRecord(IconKey(TitleOf(0)), h1, 3000), good2 = IconRecord(IconKey(TitleOf(1)), h2, 3750);
+        // The whole key passed over.
+        struct Whole {
+            const char* what;
+            ben::Val y;
+        } wholes[] = {
+            {"21 bytes", ben::Val(good.substr(0, 21))},
+            {"23 bytes", ben::Val(good + "x")},
+            {"one byte", ben::Val("x")},
+            {"43 bytes (a record and most of another)", ben::Val(good + good2.substr(0, 21))},
+            {"an empty string", ben::Val(std::string())},
+            {"a number", ben::Val(int64_t{22})},
+            {"a list of records", ben::Val::MakeList()},
+            {"a dictionary", ben::Val::MakeDict()},
+        };
+        for (const Whole& w : wholes) {
+            ben::Val d = dict();
+            d.Set("y", w.y);
+            gs.icons = {{"left", "over", 7}};
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.nick == "Prueba A" && gs.game == "Juego" && gs.games.size() == 11 && gs.icons.empty(),
+                  std::string("hostile icons: ") + w.what + " leaves the status without icons, and still read");
+        }
+        // One record passed over, the others taken.
+        struct One {
+            const char* what;
+            std::string rec;
+        } ones[] = {
+            {"a length of 0", IconRecord(IconKey(TitleOf(2)), h2, 0)},
+            {"a length of 124", IconRecord(IconKey(TitleOf(2)), h2, 124)},
+            {"a length of 4501", IconRecord(IconKey(TitleOf(2)), h2, 4501)},
+            {"a length of 65535, the most the record can say", IconRecord(IconKey(TitleOf(2)), h2, 65535)},
+            {"the bytes of no game of the status", IconRecord(IconKey("0100abcdef999999"), h2, 3000)},
+            {"bytes that are no game's at all", IconRecord(std::string(4, '\0'), h2, 3000)},
+            {"a second record for a game", IconRecord(IconKey(TitleOf(0)), h2, 3000)},
+        };
+        for (const One& o : ones) {
+            ben::Val d = dict();
+            d.Set("y", good + o.rec + good2);
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.games.size() == 11 && gs.icons.size() == 2 && gs.icons[0].id == TitleOf(0) && gs.icons[0].hash == h1 &&
+                      gs.icons[0].size == 3000 && gs.icons[1].id == TitleOf(1) && gs.icons[1].hash == h2 && gs.icons[1].size == 3750,
+                  std::string("hostile icons: a record with ") + o.what + " is passed over, the others are taken");
+        }
+        {
+            ben::Val d = dict();
+            d.Set("y", IconRecord(IconKey(TitleOf(0)), h1, 125) + IconRecord(IconKey(TitleOf(1)), h2, 4500));
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.icons.size() == 2 && gs.icons[0].size == 125 && gs.icons[1].size == 4500,
+                  "hostile icons: 125 and 4500 bytes are the shortest and the longest taken");
+            // The game being played and the same game in the list: one icon.
+            d = dict();
+            d.Set("i", frc::Unhex(TitleOf(0))).Set("y", good + good);
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.icons.size() == 1 && gs.icons[0].id == TitleOf(0), "hostile icons: the same record twice is one icon");
+            // Nine records, and sixteen (more do not fit a status): the first eight are looked at.
+            std::string nine, thirty;
+            for (int i = 0; i < 9; i++) nine += IconRecord(IconKey(TitleOf(i)), PictureHash(IconPic(i)), 3000);
+            for (int i = 0; i < 16; i++) thirty += IconRecord(IconKey(TitleOf(i % 10)), PictureHash(IconPic(i)), 3000);
+            d = dict();
+            d.Set("y", nine);
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.icons.size() == 8 && gs.icons[7].id == TitleOf(7) && gs.icons[7].hash == PictureHash(IconPic(7)),
+                  "hostile icons: of nine records the first eight are taken");
+            d.Set("y", thirty);
+            Check(sealed(d).size() <= 800 && OpenStatus(K, sealed(d), gs, moved) && gs.icons.size() == 8, "hostile icons: and of sixteen");
+            d.Set("y", IconRecord(IconKey(TitleOf(0)), h1, 0) + nine);
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.icons.size() == 7 && gs.icons[0].id == TitleOf(0) && gs.icons[6].id == TitleOf(6),
+                  "hostile icons: a record passed over among the first eight is not made up for by a ninth");
+            // No game with a title ID in the status: nothing to tie a record to.
+            ben::Val bare = ben::Val::MakeDict();
+            bare.Set("v", 2).Set("n", "Prueba A").Set("t", int64_t{1790000000}).Set("y", nine);
+            Check(OpenStatus(K, sealed(bare), gs, moved) && gs.icons.empty(), "hostile icons: records in a status that lists no game are all passed over");
+            // A title ID longer than eight bytes is read by its first eight, and that is the game.
+            d = dict();
+            d.Set("i", frc::Unhex(id2) + "more").Set("y", IconRecord(IconKey(id2), h1, 3000));
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.icons.size() == 1 && gs.icons[0].id == id2 && gs.gameId == id2,
+                  "hostile icons: a game is known by the eight bytes of its title ID that are read");
+            d.Set("i", frc::Unhex(id2).substr(0, 7));
+            Check(OpenStatus(K, sealed(d), gs, moved) && gs.icons.empty(), "hostile icons: a title ID cut short is no game an icon can belong to");
+        }
     }
 }
 
@@ -2505,8 +2873,1028 @@ int PicOffline() {
     Check(!PictureOf("xyz", got) && !PictureOf(x + "00", got) && PictureOf(y, got) && got == "not a picture", "offline: a name that is not 32 hex digits, or bytes too long, change nothing");
     TestSetPicture(x, "");
     Check(!PictureOf(x, got) && PictureOf(y, got), "offline: empty bytes take a picture away");
+    // A made-up friend whose status lists icons: the entry shows them, held or not.
+    Friend h;
+    h.code = "210987654321";
+    h.st.nick = "Jugadora";
+    h.known = true;
+    h.st.games = {{TitleOf(1), "Juego 1", 100}, {TitleOf(2), "Juego 2", 50}};
+    h.st.icons = {{TitleOf(1), PictureHash(small), static_cast<uint32_t>(small.size())}, {TitleOf(2), frc::Unhex(y), 3000}, {"", frc::Unhex(y), 3000}, {TitleOf(3), "short", 3000}};
+    TestAddFriend("U", h);
+    auto l = List("U");
+    Check(l.size() == 2 && l[1].icons.size() == 2 && l[1].icons[0].id == TitleOf(1) && l[1].icons[0].pic == x && !l[1].icons[0].ready && l[1].icons[1].pic == y &&
+              l[1].icons[1].ready && l[0].icons.empty(),
+          "offline: a made-up friend's icons are listed by game and name, and say whether their bytes are held");
+    TestSetPicture(x, small);
+    WantPictures("U", {{h.code, x}});
+    l = List("U");
+    Check(l.size() == 2 && l[1].icons[0].ready && PictureOf(l[1].icons[0].pic, got) && got == small, "offline: bytes given for an icon's name make it ready");
     Shutdown();
     Check(!Exists(PicPath(PictureHash(small))) && !Exists("friendpics/notes.txt") && !Exists("friends.dat"), "offline: nothing is written to disk");
+    return failed;
+}
+
+// ---- game icons between users of one module, over the network in this process
+//
+// "--icon-send1": the sender (what is refused, that nothing leaves without
+// sharing, which six go out and in which order, pieces before the status,
+// keep-alive, a game or an icon that changes, sharing off and on, a write on
+// its way, a friend removed, the exit); "--icon-send2" and "--icon-send3":
+// the next starts on the file that run left; "--icon-dat": a friends.dat
+// whose icon keys and errands are not what the module writes.
+
+// Two users of one module become friends as people would: the code looked
+// up, a request sent, the request accepted.
+bool Befriend(const std::string& asker, const std::string& other) {
+    using namespace friends;
+    const std::string code = OwnCode(other), mine = OwnCode(asker);
+    Card c;
+    bool found = false;
+    for (int tries = 0; tries < 40 && !found; tries++) {
+        StartLookup(code);
+        Look l = Look::Busy;
+        WaitFor([&] { return (l = LookupState(&c)) != Look::Busy; }, 20);
+        CancelLookup();
+        found = l == Look::Found;
+        if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return found && SendRequest(asker, c) == Sent::Sent && WaitFor([&] { return HasCode(Received(other), mine); }, 10) && Accept(other, mine) &&
+           WaitFor([&] { return IsFriend(asker, code, true) && IsFriend(other, mine, true); }, 10);
+}
+// An icon read as a friend would: every piece at its place, opening with the
+// key as that piece of that icon, as long as it must be, the whole with that
+// hash. `seqs`: the number each piece is stored under.
+bool FetchIcon(const std::string& key, const std::string& place, const std::string& hash, size_t size, std::string& out, std::vector<int64_t>* seqs = nullptr) {
+    out.clear();
+    if (seqs) seqs->clear();
+    if (size < 1 || size > friends::kIconMaxBytes) return false;
+    for (int i = 0; i < friends::PicChunks(size); i++) {
+        std::string v, data;
+        int64_t seq = 0;
+        if (!friends::MemGet(place, friends::IconSalt(key, hash, i), v, seq) || v.size() > 800 || !friends::OpenPicChunk(key, v, hash, i, data)) return false;
+        if (data.size() != (std::min)(friends::kPicChunk, size - friends::kPicChunk * static_cast<size_t>(i))) return false;
+        out += data;
+        if (seqs) seqs->push_back(seq);
+    }
+    return out.size() == size && friends::PictureHash(out) == hash;
+}
+// How many of an icon's six places hold anything at all; whether its first
+// `n` each hold an empty piece; whether place `i` holds a piece of the icon.
+int IconPiecesAt(const std::string& key, const std::string& place, const std::string& hash) {
+    int n = 0;
+    std::string v;
+    int64_t seq = 0;
+    for (int i = 0; i < 6; i++) n += friends::MemGet(place, friends::IconSalt(key, hash, i), v, seq) ? 1 : 0;
+    return n;
+}
+bool IconBlanksAt(const std::string& key, const std::string& place, const std::string& hash, int n) {
+    for (int i = 0; i < n; i++) {
+        std::string v, data;
+        int64_t seq = 0;
+        if (!friends::MemGet(place, friends::IconSalt(key, hash, i), v, seq) || !friends::OpenPicChunk(key, v, std::string(friends::kPicHash, '\0'), i, data) ||
+            !data.empty())
+            return false;
+    }
+    return true;
+}
+bool IconPieceAt(const std::string& key, const std::string& place, const std::string& hash, int i) {
+    std::string v, data;
+    int64_t seq = 0;
+    return friends::MemGet(place, friends::IconSalt(key, hash, i), v, seq) && friends::OpenPicChunk(key, v, hash, i, data) && !data.empty();
+}
+// The games a status' icons are of, as numbers of TitleOf, in their order ("0,3,1").
+std::string IconGames(const friends::Status& st) {
+    std::string out;
+    for (const friends::IconRef& r : st.icons) {
+        int n = -1;
+        for (int k = 0; k < 100 && n < 0; k++)
+            if (r.id == TitleOf(k)) n = k;
+        out += (out.empty() ? "" : ",") + std::to_string(n);
+    }
+    return out;
+}
+const char* const kIconPieceLine = "put icon "; // (with " bytes=": a piece; with " blank": an empty one)
+const char* const kIconBlankLine = "put icon blank";
+const char* const kIconsMark = " icons=";
+
+// The icons of the test's games: number 1 is of five pieces, number 2 of two.
+struct TestIcons {
+    std::vector<std::string> pic;
+    TestIcons() {
+        for (int k = 0; k < 100; k++) pic.push_back(IconPic(k, k == 1 ? 3012 : k == 2 ? 700 : 0));
+    }
+    std::string hash(int k) const { return friends::PictureHash(pic[static_cast<size_t>(k)]); }
+    std::string hex(int k) const { return frc::Hex(hash(k).substr(0, 4)); }
+    int give(const std::string& who, std::initializer_list<int> order) const {
+        std::vector<friends::IconOut> list;
+        for (int k : order) list.push_back({TitleOf(k), pic[static_cast<size_t>(k)]});
+        return friends::SetIcons(who, list);
+    }
+};
+// A user's status: playing game `playing` (-1: in the menu), with `games`
+// games in its list (number 0 the most played) and a PC program after them.
+void SelfWith(const std::string& who, int playing, int games, bool longNames = false) {
+    friends::Status st;
+    st.nick = "Prueba " + who;
+    st.total = 5000;
+    auto name = [&](int k) { return (longNames ? std::string(50, 'J') : std::string("Juego ")) + std::to_string(k); };
+    if (playing >= 0) {
+        st.state = friends::Playing;
+        st.game = name(playing);
+        st.gameId = TitleOf(playing);
+    }
+    for (int k = 0; k < games; k++) st.games.push_back({TitleOf(k), name(k), static_cast<uint64_t>(100000 - k)});
+    st.games.push_back({"", "Programa de PC", 50});
+    friends::SetSelf(who, st);
+}
+void StartUser(const std::string& who) {
+    friends::OwnCode(who);
+    SelfWith(who, -1, 0);
+    friends::SetSharing(who, true);
+}
+
+int IconSend1() {
+    using namespace friends;
+    const TestIcons ic;
+    const std::string real2 = Pic(kPicReal2), hReal2 = PictureHash(real2);
+    UseMemoryNetwork();
+    Tuning t = FastTuning();
+    t.iconSeconds = 1.5;
+    SetTuning(t);
+    KeepLog();
+    Init(".", false);
+    for (const char* who : {"A", "B", "C", "S"}) StartUser(who);
+    const std::string a = OwnCode("A"), c = OwnCode("C");
+    Check(Befriend("A", "B") && Befriend("C", "A"), "icons: (A is friends with B and with C)");
+    std::string aKey, aPlace, got;
+    TestOwnPlace("A", aKey, aPlace);
+    Status st;
+    Friend fa;
+
+    // ---- what is taken as an icon (tried on a user who never shares)
+    Check(SetIcons("N", {{TitleOf(0), ic.pic[0]},
+                         {"", ic.pic[1]},
+                         {"pc:0123456789abc", ic.pic[2]},
+                         {TitleOf(3) + "0", ic.pic[3]},
+                         {TitleOf(4), "not a picture"},
+                         {TitleOf(5), Pic(kPicProgressive)},
+                         {TitleOf(6), Pic(kPicMeta)},
+                         {TitleOf(7), IconPic(7, 3013)},
+                         {TitleOf(8), Pic(kPicReal)},
+                         {TitleOf(0), ic.pic[9]},
+                         {TitleOf(10), ic.pic[0]},
+                         {"0100ABCDEF012345", ic.pic[11]}}) == 2 &&
+              IconPic(7, 3013).size() == kIconSendBytes + 1 && PictureCheck(IconPic(7, 3013)),
+          "icons: taken only for a game with a title ID, as a picture of the accepted kind of 3750 bytes at most, one per game and per picture");
+    Check(ic.give("N", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}) == 12 && SetIcons("N", {}) == 0 && ic.give("N", {1, 0}) == 2,
+          "icons: twelve are held at most; an empty list hands over none");
+
+    // ---- nothing leaves for a user who does not share, nor for one without friends
+    std::string nKey, nPlace, sKey, sPlace;
+    TestOwnPlace("N", nKey, nPlace);
+    TestOwnPlace("S", sKey, sPlace);
+    SelfWith("N", 0, 4);
+    SelfWith("S", 0, 4);
+    Check(ic.give("S", {0, 1, 2}) == 3 && Sharing("S") && !Sharing("N") && List("S").empty(), "icons: (handed over by a user who does not share, and by one who has no friend)");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    Check(LogCount("icon", "") == 0, "icons: not sharing, or no friend: no icon is written and no status names one");
+    Check(!StatusAt(nKey, nPlace, st) && !StatusAt(sKey, sPlace, st) && IconPiecesAt(nKey, nPlace, ic.hash(0)) + IconPiecesAt(nKey, nPlace, ic.hash(1)) +
+                                                                                   IconPiecesAt(sKey, sPlace, ic.hash(0)) + IconPiecesAt(sKey, sPlace, ic.hash(1)) == 0,
+          "icons: nothing at their places");
+
+    // ---- A shows a profile picture as well, all along
+    SetTerms("A", kTermsVersion);
+    SetPictureOn("A", true);
+    Check(SetPicture("A", real2) && WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.pic == hReal2 && FetchPicture(aKey, aPlace, hReal2, real2.size(), got); }, 10),
+          "icons: (A's profile picture is out and named)");
+    auto pictureThere = [&] { return StatusAt(aKey, aPlace, st) && st.pic == hReal2 && FetchPicture(aKey, aPlace, hReal2, real2.size(), got) && got == real2 && PiecesAt(aPlace) == 2; };
+
+    // ---- six icons: the game being played first, then as handed over; the pieces before the status
+    // (Looked at as often as the test can: whatever icon the status names must be there to fetch, whole.)
+    bool early = false;
+    std::vector<std::string> pics = ic.pic; // what A's games look like now
+    auto sound = [&](const std::string& key, const std::string& place, const Status& s) {
+        for (const IconRef& r : s.icons) {
+            int n = -1;
+            for (int k = 0; k < 100 && n < 0; k++)
+                if (r.id == TitleOf(k)) n = k;
+            std::string bytes;
+            if (n < 0 || !FetchIcon(key, place, r.hash, r.size, bytes) || !PictureCheck(bytes)) return false;
+        }
+        return true;
+    };
+    auto named = [&](const std::string& games) {
+        return WaitFor([&] {
+            if (!StatusAt(aKey, aPlace, st)) return false;
+            if (!sound(aKey, aPlace, st)) early = true;
+            return IconGames(st) == games;
+        }, 15);
+    };
+    auto is = [&](const Status& s, size_t at, int game) {
+        return at < s.icons.size() && s.icons[at].id == TitleOf(game) && s.icons[at].hash == PictureHash(pics[static_cast<size_t>(game)]) &&
+               s.icons[at].size == pics[static_cast<size_t>(game)].size();
+    };
+    SelfWith("A", 0, 8);
+    size_t mark = LogSize();
+    Check(ic.give("A", {3, 1, 0, 2, 4, 5, 6, 7}) == 8 && named("0,3,1,2,4,5") && !early,
+          "icons: six are named: the game being played first, then the order handed over; each whole when named");
+    Check(is(st, 0, 0) && is(st, 1, 3) && is(st, 2, 1) && is(st, 3, 2) && is(st, 4, 4) && is(st, 5, 5), "icons: each by its game, its hash and its length");
+    {
+        const long firstNamed = LogFind(kStatusLine, kIconsMark, mark), playing = LogFind(kIconPieceLine + ic.hex(0) + " piece=0/1", "", mark);
+        Check(playing >= 0 && firstNamed > playing, "icons: the pieces were written before the first status that names an icon");
+        std::vector<int64_t> seqs;
+        Check(FetchIcon(aKey, aPlace, ic.hash(1), ic.pic[1].size(), got, &seqs) && got == ic.pic[1] && seqs.size() == 5 &&
+                  std::count(seqs.begin(), seqs.end(), seqs[0]) == 5 && IconPiecesAt(aKey, aPlace, ic.hash(1)) == 5 &&
+                  FetchIcon(aKey, aPlace, ic.hash(2), ic.pic[2].size(), got, &seqs) && seqs.size() == 2 && IconPiecesAt(aKey, aPlace, ic.hash(2)) == 2,
+              "icons: an icon of five pieces lies at five places under one number, one of two at two");
+        Check(IconPiecesAt(aKey, aPlace, ic.hash(6)) == 0 && IconPiecesAt(aKey, aPlace, ic.hash(7)) == 0 && LogCount(kIconPieceLine + ic.hex(6), "") == 0 &&
+                  LogCount(kIconPieceLine + ic.hex(7), "") == 0,
+              "icons: the seventh and the eighth game's are not sent at all");
+        const Keys kA = DeriveKeys(a);
+        Check(!FetchIcon(kA.seal, aPlace, ic.hash(0), ic.pic[0].size(), got) && IconPiecesAt(kA.seal, aPlace, ic.hash(0)) == 0 &&
+                  IconPiecesAt(aPlace, aPlace, ic.hash(0)) == 0 && IconSalt(aKey, ic.hash(0), 0).find(frc::Hex(ic.hash(0)).substr(0, 8)) == std::string::npos,
+              "icons: someone with the code only finds no piece: the places come from the status key");
+        // The status as stored, read by the rules of before.
+        std::string v;
+        int64_t seq = 0;
+        Status old, prev;
+        ben::Val d;
+        Check(MemGet(aPlace, kStatusSalt, v, seq) && v.size() <= 800 && ben::Decode(UnsealLike(aKey, "status", v.substr(1)), d) && d.Str_("y").size() == 6 * 22 &&
+                  OldDecodeBody(UnsealLike(aKey, "status", v.substr(1)), old) && old.nick == "Prueba A" && old.state == Playing && old.gameId == TitleOf(0) &&
+                  old.games.size() == 9 && PicDecodeBody(UnsealLike(aKey, "status", v.substr(1)), prev) && prev.pic == hReal2 && prev.games.size() == 9,
+              "icons: the status that names them is read by the versions of before, game, list and profile picture");
+    }
+    Check(WaitFor([&] { return FindFriend("B", a, fa) && IconGames(fa.st) == "0,3,1,2,4,5"; }, 10) && is(fa.st, 0, 0) && is(fa.st, 2, 1),
+          "icons: the friend's copy of the status names the six");
+    Check(pictureThere() && IconGames(st) == "0,3,1,2,4,5", "icons: the profile picture is named and there beside them");
+
+    // ---- kept alive: the same bytes under the same number
+    {
+        std::vector<std::string> before;
+        std::vector<int64_t> seqs;
+        for (int i = 0; i < 5; i++) {
+            std::string v;
+            int64_t seq = 0;
+            MemGet(aPlace, IconSalt(aKey, ic.hash(1), i), v, seq);
+            before.push_back(v);
+            seqs.push_back(seq);
+        }
+        mark = LogSize();
+        Check(WaitFor([&] { return LogCount(kIconPieceLine + ic.hex(1) + " piece=4/5", " refresh", mark) >= 2 && LogCount(kIconPieceLine + ic.hex(5), " refresh", mark) >= 2; }, 10),
+              "icons: every piece is written again after iconSeconds");
+        bool same = true;
+        for (int i = 0; i < 5; i++) {
+            std::string v;
+            int64_t seq = 0;
+            same = same && MemGet(aPlace, IconSalt(aKey, ic.hash(1), i), v, seq) && v == before[static_cast<size_t>(i)] && seq == seqs[static_cast<size_t>(i)];
+        }
+        Check(same, "icons: ...as the same bytes under the same number");
+        t.iconSeconds = 1000; // (from here on no piece is written again by itself)
+        SetTuning(t);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        mark = LogSize();
+        Check(ic.give("A", {3, 1, 0, 2, 4, 5, 6, 7}) == 8, "icons: (the same list is handed over again)");
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        Check(LogCount(kIconPieceLine, "", mark) == 0 && named("0,3,1,2,4,5"), "icons: handing the same icons over again writes nothing");
+    }
+
+    // ---- another game is played: its icon first, the sixth of before no longer named, its pieces left alone
+    early = false;
+    SelfWith("A", 6, 8);
+    Check(named("6,3,1,0,2,4") && !early && is(st, 0, 6) && is(st, 3, 0), "icons: the game now played comes first once its icon is whole; the last of the six gives way");
+    Check(FetchIcon(aKey, aPlace, ic.hash(5), ic.pic[5].size(), got) && LogCount(kIconBlankLine, "") == 0, "icons: the pieces of the one no longer named are left to run out, not written over");
+    // ---- a game's icon changes
+    pics[3] = IconPic(53);
+    {
+        std::vector<IconOut> list;
+        for (int k : {3, 1, 0, 2, 4, 5, 6, 7}) list.push_back({TitleOf(k), pics[static_cast<size_t>(k)]});
+        early = false;
+        Check(SetIcons("A", list) == 8 && WaitFor([&] {
+                  if (!StatusAt(aKey, aPlace, st)) return false;
+                  if (!sound(aKey, aPlace, st)) early = true;
+                  return IconGames(st) == "6,3,1,0,2,4" && is(st, 1, 3);
+              }, 15) && !early,
+              "icons: a game's new icon is named once it is whole");
+    }
+    // ---- a list of games too long for a status: no icon for a game the status cannot list
+    SelfWith("A", 6, 60, true);
+    Check(ic.give("A", {59, 0, 6}) == 3 && named("6,0") && LogCount(kIconPieceLine + ic.hex(59), "") == 0 && IconPiecesAt(aKey, aPlace, ic.hash(59)) == 0,
+          "icons: none is sent for a game that does not fit the status' list");
+    SelfWith("A", 6, 8);
+    {
+        std::vector<IconOut> list;
+        for (int k : {3, 1, 0, 2, 4, 5, 6, 7}) list.push_back({TitleOf(k), pics[static_cast<size_t>(k)]});
+        early = false;
+        Check(SetIcons("A", list) == 8 && named("6,3,1,0,2,4") && !early && is(st, 1, 3) && WaitFor([&] { return FindFriend("B", a, fa) && IconGames(fa.st) == "6,3,1,0,2,4"; }, 10),
+              "icons: (back to eight games and their icons)");
+    }
+    const std::vector<int> six = {6, 3, 1, 0, 2, 4};
+    auto hashOf = [&](int k) { return PictureHash(pics[static_cast<size_t>(k)]); };
+    auto piecesOf = [&](int k) { return PicChunks(pics[static_cast<size_t>(k)].size()); };
+
+    // ---- sharing off: the status names none, and every place is written over
+    t.answerSeconds = 0.05; // (an empty piece is written again after half a second, and again three seconds later)
+    SetTuning(t);
+    mark = LogSize();
+    SetSharing("A", false);
+    std::vector<std::pair<std::string, int>> out = {{ic.hash(5), 1}, {ic.hash(3), 1}}; // every icon with a piece out there: the two no longer named, and the six
+    for (int k : six) out.emplace_back(hashOf(k), piecesOf(k));
+    auto allBlank = [&] {
+        bool all = true;
+        for (const auto& x : out) all = all && IconBlanksAt(aKey, aPlace, x.first, x.second);
+        return all;
+    };
+    Check(WaitFor([&] { return StatusAt(aKey, aPlace, st) && st.state == SignedOff && allBlank(); }, 15) && st.icons.empty() && st.pic.empty(),
+          "sharing off: the last status names no icon, and every place of the six holds an empty piece; so do those of icons no longer named");
+    {
+        std::string v;
+        int64_t seq = 0;
+        ben::Val d;
+        Check(MemGet(aPlace, kStatusSalt, v, seq) && ben::Decode(UnsealLike(aKey, "status", v.substr(1)), d) && !d.Get("y") && !d.Get("x"),
+              "sharing off: the status stored has no key for icons at all");
+        long bye = -1;
+        for (int k = 1; bye < 0; k++) {
+            const long at = LogFind("put status state=2", "", mark, k);
+            if (at < 0) break;
+            if (LogLine(at).find(kIconsMark) == std::string::npos) bye = at;
+        }
+        const long blank = LogFind(kIconBlankLine, "", mark);
+        Check(bye >= 0 && blank > bye, "sharing off: the status that names none is written before the first empty piece");
+        int stored = 0;
+        for (int k = 1;; k++) {
+            const long at = LogFind(kStatusLine, kIconsMark, mark, k);
+            if (at < 0) break;
+            stored += LogLine(at).find(" stored=0/") == std::string::npos ? 1 : 0;
+        }
+        Check(stored == 0 && LogCount(kIconPieceLine, " bytes=", blank >= 0 ? static_cast<size_t>(blank) : mark) == 0,
+              "sharing off: no status naming an icon is stored after that moment, and no piece is written after the first empty one");
+    }
+    Check(WaitFor([&] { return FindFriend("B", a, fa) && fa.st.state == SignedOff && fa.st.icons.empty(); }, 10), "sharing off: the friend's copy names none");
+    Check(BlanksAt(aKey, aPlace, 0, 2), "sharing off: the profile picture is taken back with them, as before");
+    {
+        // The eleven pieces of the six (one of five pieces, one of two), and one each of the two no longer named: each three times.
+        int places = 2;
+        for (int k : six) places += piecesOf(k);
+        Check(places == 13 && WaitFor([&] { return LogCount(kIconBlankLine, "", mark) >= 3 * places; }, 20), "sharing off: each empty piece is written three times in all");
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        ben::Val users;
+        bool left = false;
+        if (ReadDat(users) && users.Get("A") && users.Get("A")->Get("e"))
+            for (const auto& e : users.Get("A")->Get("e")->list) left = left || e.Int_("k") == 5;
+        Check(LogCount(kIconBlankLine, "", mark) == 3 * places && !left && users.Get("A") && !users.Get("A")->Get("ic") && users.Get("A")->Int_("iq") > 0,
+              "sharing off: and no more after that; the file names no icon any more");
+        // Whatever is handed over or set now, nothing goes out.
+        std::string v0, v1;
+        int64_t seq0 = 0, seq1 = 0;
+        MemGet(aPlace, kStatusSalt, v0, seq0);
+        mark = LogSize();
+        pics[0] = IconPic(60);
+        SelfWith("A", 0, 8);
+        std::vector<IconOut> list;
+        for (int k : {0, 1, 2}) list.push_back({TitleOf(k), pics[static_cast<size_t>(k)]});
+        Check(SetIcons("A", list) == 3, "sharing off: (icons are handed over all the same)");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        Check(LogCount("icon", "", mark) == 0 && MemGet(aPlace, kStatusSalt, v1, seq1) && v1 == v0 && seq1 == seq0 && IconPiecesAt(aKey, aPlace, hashOf(0)) == 0 &&
+                  allBlank() && StatusAt(aKey, aPlace, st) && st.state == SignedOff && st.icons.empty(),
+              "sharing off: icons handed over by a user who does not share stay here: no piece, no hash, no status");
+    }
+
+    // ---- sharing on again, and off while a piece is on its way
+    SelfWith("A", 6, 8);
+    {
+        std::vector<IconOut> list;
+        for (int k : {3, 1, 0, 2, 4, 5, 6, 7}) list.push_back({TitleOf(k), pics[static_cast<size_t>(k)]});
+        Check(SetIcons("A", list) == 8, "in flight: (the eight are handed over again)");
+    }
+    MemTrouble(aPlace, IconSalt(aKey, hashOf(3), 0), 2.0, false);
+    mark = LogSize();
+    SetSharing("A", true);
+    Check(WaitFor([&] { return IconPieceAt(aKey, aPlace, hashOf(6), 0); }, 10) && !IconPieceAt(aKey, aPlace, hashOf(3), 0),
+          "in flight: (sharing again: the first icon is stored, the second is on its way)");
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    SetSharing("A", false);
+    MemTrouble(aPlace, IconSalt(aKey, hashOf(3), 0), 0, false);
+    {
+        bool leaked = false;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < until) {
+            leaked = leaked || IconPieceAt(aKey, aPlace, hashOf(3), 0) || IconPieceAt(aKey, aPlace, hashOf(1), 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        const std::string line = kIconPieceLine + frc::Hex(hashOf(3).substr(0, 4)) + " piece=0/1";
+        const long at = LogFind(line, "", mark);
+        Check(!leaked && at >= 0 && LogLine(at).find(" stored=0/0") != std::string::npos && LogCount(line, "", mark) == 1,
+              "in flight: a piece on its way when sharing goes off is stopped: it is stored nowhere, then or later");
+        Check(LogCount(kIconPieceLine + ic.hex(1), " bytes=", mark) == 0 && WaitFor([&] { return IconBlanksAt(aKey, aPlace, hashOf(6), 1) && IconBlanksAt(aKey, aPlace, hashOf(3), 1); }, 10),
+              "in flight: no further piece is written, and the places it did reach, or was about to, are written over");
+    }
+
+    // ---- sharing on: written again above the empty pieces, named when whole
+    {
+        std::vector<int64_t> now;
+        std::string v;
+        int64_t blankSeq = 0;
+        MemGet(aPlace, IconSalt(aKey, hashOf(1), 0), v, blankSeq);
+        early = false;
+        SetSharing("A", true);
+        Check(named("6,3,1,0,2,4") && !early && FetchIcon(aKey, aPlace, hashOf(1), pics[1].size(), got, &now) && got == pics[1] && now.size() == 5 && now[0] > blankSeq,
+              "sharing on: the icons are written again, above the empty pieces, and named once whole");
+        Check(WaitFor([&] { return pictureThere(); }, 10) && WaitFor([&] { return FindFriend("B", a, fa) && IconGames(fa.st) == "6,3,1,0,2,4" && fa.st.pic == hReal2; }, 10),
+              "sharing on: the profile picture is back beside them, and the friend's copy names both");
+    }
+
+    // ---- a friend is removed: the status moves, names the icons at once, and they are written at the new place
+    t.answerSeconds = 0.2;
+    SetTuning(t);
+    std::string oldKey = aKey, oldPlace = aPlace, cKey, cPlace;
+    Check(TestPeek("C", a, cKey, cPlace) && cKey == aKey && cPlace == aPlace, "remove: (C holds A's status key and place)");
+    mark = LogSize();
+    Remove("A", c);
+    TestOwnPlace("A", aKey, aPlace);
+    bool bLost = false, fewer = false;
+    Check(aKey != oldKey && aPlace != oldPlace && WaitFor([&] {
+              Friend f;
+              bLost = bLost || !FindFriend("B", a, f) || IconGames(f.st) != "6,3,1,0,2,4";
+              if (!StatusAt(aKey, aPlace, st)) return false;
+              fewer = fewer || IconGames(st) != "6,3,1,0,2,4";
+              return sound(aKey, aPlace, st);
+          }, 15) && !fewer,
+          "remove: at the new place the status names the six from its first writing, and their pieces follow");
+    Check(WaitFor([&] { return FindFriend("B", a, fa) && fa.st.time >= st.time; }, 10) && !bLost && IconGames(fa.st) == "6,3,1,0,2,4",
+          "remove: the friend who stays saw the six named all along");
+    {
+        bool none = true;
+        for (int k : six) {
+            none = none && !FetchIcon(oldKey, aPlace, hashOf(k), pics[static_cast<size_t>(k)].size(), got) && IconPiecesAt(oldKey, aPlace, hashOf(k)) == 0 &&
+                   IconSalt(oldKey, hashOf(k), 0) != IconSalt(aKey, hashOf(k), 0);
+        }
+        Status theirs;
+        Check(none && !StatusAt(oldKey, aPlace, theirs), "remove: the one removed cannot work out the new places, nor open what lies there");
+        Check(LogCount(kIconBlankLine, "", mark) == 0, "remove: (nothing is written over for that: the old place is left to run out)");
+    }
+
+    Shutdown();
+    Check(StatusAt(aKey, aPlace, st) && st.state == SignedOff && IconGames(st) == "6,3,1,0,2,4" && sound(aKey, aPlace, st) && st.pic == hReal2,
+          "exit: the 'signing off' status still names the icons, and their pieces stay");
+    Check(!StatusAt(nKey, nPlace, st) && !StatusAt(sKey, sPlace, st), "exit: still nothing at the place of the user who does not share, nor of the one without friends");
+    ben::Val users;
+    Check(ReadDat(users) && users.Get("A") && users.Get("N"), "icon file: written");
+    if (users.Get("A") && users.Get("N")) {
+        const ben::Val& u = *users.Get("A");
+        const ben::Val* list = u.Get("ic");
+        bool good = list && list->type == ben::Val::List && list->list.size() >= 6 && u.Str_("is") == u.Str_("gs") && u.Int_("iq") > 0;
+        int namedInFile = 0;
+        if (good)
+            for (const ben::Val& e : list->list) {
+                good = good && e.Str_("k").size() == 8 && e.Str_("h").size() == 16 && e.Int_("z") >= 125 && e.Int_("q") > 0 && e.Int_("q") <= u.Int_("iq");
+                namedInFile += e.Int_("m") != 0 && e.Int_("a") > 0 && e.Int_("n") == PicChunks(static_cast<size_t>(e.Int_("z"))) ? 1 : 0;
+            }
+        Check(good && namedInFile == 6, "icon file: which icons lie where, under which number, and which are named (keys ic, is, iq)");
+        Check(!users.Get("N")->Get("ic") && !users.Get("N")->Get("is") && !users.Get("N")->Get("iq") && users.Get("B") && !users.Get("B")->Get("ic") &&
+                  !users.Get("B")->Get("is"),
+              "icon file: a user who sent none has none of those keys");
+        Check(u.Str_("id").size() == 32 && CodeOf(frc::Ed25519Public(u.Str_("id"))) == a && u.Str_("code") == a,
+              "icon file: the user's identity is as it was (it still makes the code)");
+    }
+    std::string text;
+    FileBytes("friends.dat", text);
+    bool inFile = text.empty();
+    for (int k : {0, 1, 2, 3, 6})
+        for (size_t at = 0; at + 24 <= pics[static_cast<size_t>(k)].size(); at += 24) {
+            const std::string run = pics[static_cast<size_t>(k)].substr(at, 24);
+            // (Only what tells this icon from any other small picture: tables are common to all.)
+            if (Pic(kPicSmall).find(run) == std::string::npos && run != std::string(24, '\0')) inFile = inFile || text.find(run) != std::string::npos;
+        }
+    Check(!inFile, "icon file: no part of an icon's bytes is in friends.dat");
+    return failed;
+}
+
+// The next start on the file IconSend1 left (the network in this process is
+// empty again): the status names the icons it named, and nothing is written
+// for them, before or after they are handed over, until they are due.
+int IconSend2() {
+    using namespace friends;
+    const TestIcons ic;
+    ben::Val users;
+    const bool read = ReadDat(users) && users.Get("A") && users.Get("A")->Get("ic");
+    UseMemoryNetwork();
+    Tuning t = FastTuning();
+    t.iconSeconds = 1000;
+    t.pictureWaitSeconds = 600;
+    SetTuning(t);
+    KeepLog();
+    Init(".", false);
+    std::string key, place;
+    Status st;
+    TestOwnPlace("A", key, place);
+    Check(read && Sharing("A") && List("A").size() == 1 && !StatusAt(key, place, st), "icons, next start: (A shares and has its friend; the network is empty)");
+    SelfWith("A", 6, 8);
+    bool fewer = false;
+    Check(WaitFor([&] {
+              if (!StatusAt(key, place, st)) return false;
+              fewer = fewer || st.icons.size() != 6;
+              return true;
+          }, 10) && !fewer && st.icons.size() == 6 && st.icons[0].id == TitleOf(6) && st.icons[0].hash == ic.hash(6),
+          "icons, next start: the first status names the six it named before, the game being played first");
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    Check(LogCount(kIconPieceLine, "") == 0, "icons, next start: no piece is written before the icons are handed over (they are not in the file)");
+    std::vector<IconOut> list;
+    for (int k : {3, 1, 0, 2, 4, 5, 6, 7}) list.push_back({TitleOf(k), k == 3 ? IconPic(53) : k == 0 ? IconPic(60) : ic.pic[static_cast<size_t>(k)]});
+    Check(SetIcons("A", list) == 8, "icons, next start: (the icons are handed over)");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    Check(LogCount(kIconPieceLine, "") == 0 && StatusAt(key, place, st) && IconGames(st) == "6,3,1,0,2,4",
+          "icons, next start: handed over, they are not written again before they are due: a start soon after an exit costs no write");
+    Shutdown();
+    return failed;
+}
+
+// The start after that, with nothing handed over for a while: the status
+// stops naming the icons; handed over later, they are written and named again.
+int IconSend3() {
+    using namespace friends;
+    const TestIcons ic;
+    ben::Val users;
+    int64_t was = 0;
+    if (ReadDat(users) && users.Get("A")) was = users.Get("A")->Int_("iq");
+    UseMemoryNetwork();
+    Tuning t = FastTuning();
+    t.iconSeconds = 1000;
+    t.pictureWaitSeconds = 2.5;
+    SetTuning(t);
+    KeepLog();
+    Init(".", false);
+    std::string key, place, got;
+    Status st;
+    TestOwnPlace("A", key, place);
+    SelfWith("A", 6, 8);
+    Check(was > 0 && WaitFor([&] { return StatusAt(key, place, st); }, 10) && st.icons.size() == 6, "icons never handed over: the status names those of before at first");
+    Check(WaitFor([&] { return StatusAt(key, place, st) && st.icons.empty(); }, 15) && LogFind("icons named and not handed over", "") >= 0 &&
+              LogCount(kIconPieceLine, "") == 0 && LogCount(kIconBlankLine, "") == 0,
+          "icons never handed over: after pictureWaitSeconds the status names none; nothing was written for them");
+    Check(ReadDat(users) && users.Get("A") && users.Get("A")->Get("ic") && users.Get("A")->Get("ic")->list.size() >= 6, "icons never handed over: (the file still knows where their pieces may lie)");
+    if (users.Get("A") && users.Get("A")->Get("ic")) {
+        bool none = true;
+        for (const ben::Val& e : users.Get("A")->Get("ic")->list) none = none && e.Int_("m", 1) == 0;
+        Check(none, "icons never handed over: and names none of them");
+    }
+    std::vector<IconOut> list;
+    for (int k : {3, 1, 0, 2, 4, 5, 6, 7}) list.push_back({TitleOf(k), k == 3 ? IconPic(53) : k == 0 ? IconPic(60) : ic.pic[static_cast<size_t>(k)]});
+    std::vector<int64_t> seqs;
+    Check(SetIcons("A", list) == 8 && WaitFor([&] { return StatusAt(key, place, st) && IconGames(st) == "6,3,1,0,2,4"; }, 15) &&
+              FetchIcon(key, place, ic.hash(1), ic.pic[1].size(), got, &seqs) && got == ic.pic[1] && seqs.size() == 5 && seqs[0] > 0,
+          "icons never handed over: handed over later, they are written again and named once whole");
+    // Taken back at the next start by a file that says the user does not share.
+    Shutdown();
+    return failed;
+}
+
+// A friends.dat whose icon keys and errands are not what the module writes.
+int IconDat() {
+    using namespace friends;
+    const TestIcons ic;
+    auto entry = [&](int game, int64_t places, int64_t seq, int64_t stored, int64_t named) {
+        ben::Val e = ben::Val::MakeDict();
+        e.Set("k", frc::Unhex(TitleOf(game))).Set("h", ic.hash(game)).Set("z", static_cast<int64_t>(ic.pic[static_cast<size_t>(game)].size()));
+        e.Set("n", places).Set("q", seq).Set("a", stored).Set("w", stored).Set("m", named);
+        return e;
+    };
+    auto listOf = [](std::initializer_list<ben::Val> entries) {
+        ben::Val l = ben::Val::MakeList();
+        for (const ben::Val& e : entries) l.list.push_back(e);
+        return l;
+    };
+    auto placeOf = [](const std::string& name) { return frc::Sha256("status place of " + name); };
+    auto keyOf = [](const std::string& name) { return frc::Sha256("status key of " + name); };
+    const int64_t unow = UnixNow();
+    ben::Val users = ben::Val::MakeDict();
+    // As the module writes it: one icon named, all its pieces stored a minute ago.
+    users.Set("good", OldUser("good", true, true).Set("is", placeOf("good")).Set("iq", 7000).Set("ic", listOf({entry(1, 5, 7000, unow - 60, 1)})));
+    // Entries that are not what the module writes, around one that is.
+    {
+        ben::Val l = ben::Val::MakeList();
+        l.list.push_back(entry(0, 1, 5, unow, 1).Set("k", std::string(7, 'k')));
+        l.list.push_back(entry(0, 1, 5, unow, 1).Set("k", 8));
+        l.list.push_back(entry(0, 1, 5, unow, 1).Set("h", ic.hash(0).substr(1)));
+        l.list.push_back(entry(0, 1, 5, unow, 1).Set("h", ben::Val::MakeList()));
+        l.list.push_back(entry(0, 1, 5, unow, 1).Set("z", 124));
+        l.list.push_back(entry(0, 1, 5, unow, 1).Set("z", 3751));
+        l.list.push_back(entry(0, 1, 5, unow, 1).Set("z", INT64_MAX));
+        l.list.push_back(entry(0, 1, 5, unow, 1).Set("z", -738));
+        l.list.push_back(entry(0, 7, 5, unow, 1));
+        l.list.push_back(entry(0, -1, 5, unow, 1));
+        l.list.push_back(entry(0, INT64_MAX, 5, unow, 1));
+        l.list.push_back(entry(0, 1, -5, unow, 1));
+        l.list.push_back(entry(0, 1, INT64_MAX, unow, 1));
+        l.list.push_back(entry(0, 1, 5, -1, 1));
+        l.list.push_back(ben::Val(int64_t{5}));
+        l.list.push_back(ben::Val("an entry"));
+        l.list.push_back(ben::Val::MakeList());
+        l.list.push_back(entry(2, 2, 6000, unow - 60, 1));
+        l.list.push_back(entry(2, 2, 6001, unow - 60, 1)); // (a second one for the same icon)
+        users.Set("odd", OldUser("odd", true, true).Set("is", placeOf("odd")).Set("iq", INT64_MAX).Set("ic", l));
+    }
+    // More entries than are ever kept; a list that is none; a place that is not the status'.
+    {
+        ben::Val l = ben::Val::MakeList();
+        for (int k = 0; k < 90; k++) l.list.push_back(entry(k, 1, 5000, unow - 60, 1));
+        users.Set("many", OldUser("many", true, true).Set("is", placeOf("many")).Set("iq", 5000).Set("ic", l));
+    }
+    users.Set("text", OldUser("text", true, true).Set("is", placeOf("text")).Set("iq", "7").Set("ic", "not a list"));
+    users.Set("moved", OldUser("moved", true, true).Set("is", placeOf("another")).Set("iq", -9).Set("ic", listOf({entry(1, 5, 7000, unow - 60, 1)})));
+    users.Set("short", OldUser("short", true, true).Set("is", "short").Set("ic", listOf({entry(1, 5, 7000, unow - 60, 1)})));
+    // Icons in the file of a user who does not share (never written so by the module): taken back.
+    users.Set("quiet", OldUser("quiet", false, false).Set("is", placeOf("quiet")).Set("iq", 7000).Set("ic", listOf({entry(2, 2, 7000, unow - 60, 1), entry(4, 0, 0, 0, 0)})));
+    // Empty pieces still to be written at the last exit, and errands that are not what the module writes.
+    auto tagOf = [&](const std::string& name, int game) { return frc::Unhex(IconSalt(keyOf(name), ic.hash(game), 0).substr(1, 16)); };
+    auto errand = [&](const std::string& name, int game, int64_t from, int64_t left, int64_t seq) {
+        ben::Val e = ben::Val::MakeDict();
+        e.Set("c", "").Set("n", "").Set("o", -1).Set("i", "").Set("x", "");
+        e.Set("k", 5).Set("sd", placeOf(name)).Set("ky", keyOf(name)).Set("l", left).Set("t", seq).Set("fr", from).Set("tg", tagOf(name, game));
+        return e;
+    };
+    users.Set("due", OldUser("due", true, true).Set("e", listOf({errand("due", 1, 0, 3, 5000), errand("due", 1, 4, 1, 5000), errand("due", 1, 4, 2, 9000)})));
+    users.Set("idle", OldUser("idle", false, false).Set("e", listOf({errand("idle", 2, 1, 2, 6000)})));
+    {
+        ben::Val shortSeed = errand("bad", 3, 0, 2, 7000), shortKey = errand("bad", 3, 0, 2, 7000), shortTag = errand("bad", 3, 0, 2, 7000),
+                 noTag = errand("bad", 3, 0, 2, 7000), kind6 = errand("bad", 3, 0, 2, 7000);
+        shortSeed.Set("sd", "short");
+        shortKey.Set("ky", std::string(31, 'k'));
+        shortTag.Set("tg", tagOf("bad", 3).substr(1));
+        noTag.Set("tg", 8);
+        kind6.Set("k", 6);
+        users.Set("bad", OldUser("bad", true, true).Set("e", listOf({errand("bad", 3, 6, 1, 7000), errand("bad", 3, -1, 1, 7000), errand("bad", 3, INT64_MAX, 1, 7000),
+                                                                      errand("bad", 3, 0, 4, 7000), errand("bad", 3, 0, 0, 7000), errand("bad", 3, 0, INT64_MAX, 7000),
+                                                                      shortSeed, shortKey, shortTag, noTag, kind6})));
+    }
+    {
+        // More empty pieces than are ever read: each of its own icon.
+        ben::Val l = ben::Val::MakeList();
+        for (int k = 0; k < 700; k++) {
+            ben::Val e = errand("flood", 0, 0, 1, 7000);
+            e.Set("tg", frc::Sha256("tag " + std::to_string(k)).substr(0, 8));
+            l.list.push_back(e);
+        }
+        users.Set("flood", OldUser("flood", false, false).Set("e", l));
+    }
+    WriteDat(users);
+    UseMemoryNetwork();
+    Tuning t = FastTuning();
+    t.iconSeconds = 1000;
+    t.pictureWaitSeconds = 600;
+    SetTuning(t);
+    KeepLog();
+    Init(".", false);
+    for (const char* name : {"good", "odd", "many", "text", "moved", "short", "due", "bad"}) SelfWith(name, 1, 8);
+    Status st;
+    std::string got;
+    auto statusOf = [&](const std::string& name) { return WaitFor([&] { return StatusAt(keyOf(name), frc::Ed25519Public(placeOf(name)), st); }, 10); };
+    Check(statusOf("good") && IconGames(st) == "1" && st.icons[0].hash == ic.hash(1) && st.icons[0].size == ic.pic[1].size(),
+          "icon file: an icon the file names is named by the first status");
+    Check(statusOf("odd") && IconGames(st) == "2" && st.icons[0].hash == ic.hash(2), "icon file: entries that are not the module's are passed over, the one that is stays");
+    Check(statusOf("many") && IconGames(st) == "1,0,2,3,4,5", "icon file: of ninety entries no more than the module ever keeps are read; six are named, the game played first");
+    Check(statusOf("text") && st.icons.empty() && statusOf("moved") && st.icons.empty() && statusOf("short") && st.icons.empty(),
+          "icon file: a list that is none, or one for a place that is not the status', names nothing");
+    // (A number at the far end of the range must not stop icons being sent.)
+    Check(ic.give("odd", {2, 1}) == 2 && WaitFor([&] { return StatusAt(keyOf("odd"), frc::Ed25519Public(placeOf("odd")), st) && IconGames(st) == "1,2"; }, 10) &&
+              FetchIcon(keyOf("odd"), frc::Ed25519Public(placeOf("odd")), ic.hash(1), ic.pic[1].size(), got) && got == ic.pic[1],
+          "icon file: a number at the end of the range does not stop an icon being sent");
+    Check(ic.give("text", {1}) == 1 && WaitFor([&] { return StatusAt(keyOf("text"), frc::Ed25519Public(placeOf("text")), st) && IconGames(st) == "1"; }, 10),
+          "icon file: nor does a number that is none");
+    {
+        const std::string place = frc::Ed25519Public(placeOf("quiet"));
+        Check(!Sharing("quiet") && WaitFor([&] { return IconBlanksAt(keyOf("quiet"), place, ic.hash(2), 2); }, 10) && IconPiecesAt(keyOf("quiet"), place, ic.hash(2)) == 2 &&
+                  IconPiecesAt(keyOf("quiet"), place, ic.hash(4)) == 0 && !StatusAt(keyOf("quiet"), place, st),
+              "icon file: icons in the file of a user who does not share are taken back: their places written over, nothing else written");
+    }
+    {
+        const std::string place = frc::Ed25519Public(placeOf("due"));
+        std::string v;
+        int64_t seq0 = 0, seq4 = 0;
+        Check(WaitFor([&] { return IconBlanksAt(keyOf("due"), place, ic.hash(1), 1) && MemGet(place, IconSalt(keyOf("due"), ic.hash(1), 4), v, seq4); }, 10) &&
+                  IconPiecesAt(keyOf("due"), place, ic.hash(1)) == 2 && MemGet(place, IconSalt(keyOf("due"), ic.hash(1), 0), v, seq0) && seq0 == 5000 && seq4 == 5000,
+              "icon errands: empty pieces left to write at the last exit are written, under the number they were given (a place's second errand is passed over)");
+        const std::string idle = frc::Ed25519Public(placeOf("idle"));
+        Check(WaitFor([&] { return MemGet(idle, IconSalt(keyOf("idle"), ic.hash(2), 1), v, seq0); }, 10) && seq0 == 6000 && IconPiecesAt(keyOf("idle"), idle, ic.hash(2)) == 1,
+              "icon errands: and so for a user who does not share");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    Check(IconPiecesAt(keyOf("bad"), frc::Ed25519Public(placeOf("bad")), ic.hash(3)) == 0 && statusOf("bad"), "icon errands: those that are not what the module writes write nothing");
+    Shutdown();
+    ben::Val now;
+    size_t flood = 0;
+    if (ReadDat(now) && now.Get("flood") && now.Get("flood")->Get("e")) flood = now.Get("flood")->Get("e")->list.size();
+    Check(flood <= 512 && now.Get("many") && now.Get("many")->Get("ic") && now.Get("many")->Get("ic")->list.size() <= 24,
+          "icon file: no more empty pieces and no more icons are kept than the module ever writes (" + std::to_string(flood) + ")");
+    return failed;
+}
+
+// "--icon-get1": the receiver (nothing fetched that no page asked for, one
+// icon asked for, the same icon from two friends, a game that leaves a
+// status, pieces that are not what they must be, a friend who lists many,
+// the folder's size, a friend removed elsewhere); "--icon-get2": the next
+// start on what that run left.
+
+const char* const kIconFetchLine = "get icon from=";
+std::string HexOf(const std::string& hash) {
+    return frc::Hex(hash);
+}
+// A friend's icon as the pages see it: the entry of List for that game ("" when there is none).
+friends::FriendIcon IconOf(const std::string& owner, const std::string& code, int game) {
+    friends::Friend f;
+    if (FindFriend(owner, code, f))
+        for (const friends::FriendIcon& i : f.icons)
+            if (i.id == TitleOf(game)) return i;
+    return {};
+}
+void CleanIconPics() {
+    for (int k = 0; k < 100; k++)
+        for (size_t pad : {size_t{0}, size_t{700}, size_t{3012}}) {
+            const std::string path = PicPath(friends::PictureHash(IconPic(k, pad)));
+            remove(path.c_str());
+            remove((path + ".tmp").c_str());
+        }
+    CleanPics();
+}
+
+int IconGet1() {
+    using namespace friends;
+    const TestIcons ic;
+    const std::string real2 = Pic(kPicReal2), hReal2 = PictureHash(real2), xReal2 = frc::Hex(hReal2);
+    UseMemoryNetwork();
+    Tuning t = FastTuning();
+    t.iconSeconds = 1000;
+    SetTuning(t);
+    KeepLog();
+    Init(".", false);
+    for (const char* who : {"A", "B", "C", "G"}) StartUser(who);
+    const std::string a = OwnCode("A"), b = OwnCode("B"), c = OwnCode("C"), g = OwnCode("G");
+    Check(Befriend("B", "A") && Befriend("B", "C") && Befriend("B", "G") && Befriend("A", "C"), "icons: (B is friends with A, C and G; A with C)");
+    std::string aKey, aPlace, got;
+    TestOwnPlace("A", aKey, aPlace);
+    Status st;
+    Friend fa;
+    auto hx = [&](int k) { return HexOf(ic.hash(k)); };
+    auto fetched = [&](const std::string& from, const std::string& hash, size_t since = 0) { return LogCount(kIconFetchLine + from, " hash=" + frc::Hex(hash.substr(0, 4)), since); };
+    auto ready = [&](const std::string& code, int game, int icon) {
+        const FriendIcon i = IconOf("B", code, game);
+        std::string bytes;
+        return i.pic == hx(icon) && i.ready && PictureOf(i.pic, bytes) && bytes == ic.pic[static_cast<size_t>(icon)] && PictureCheck(bytes);
+    };
+    auto listed = [&](const std::string& code, int game, int icon) {
+        const FriendIcon i = IconOf("B", code, game);
+        return i.pic == hx(icon) && !i.ready;
+    };
+    auto held = [&](int icon) {
+        std::string bytes;
+        return PictureOf(hx(icon), bytes) && bytes == ic.pic[static_cast<size_t>(icon)];
+    };
+
+    // ---- A shows a profile picture and four icons; B asks for none
+    SetTerms("A", kTermsVersion);
+    SetPictureOn("A", true);
+    SelfWith("A", 0, 8);
+    Check(SetPicture("A", real2) && ic.give("A", {0, 1, 2, 3}) == 4 && WaitFor([&] { return FindFriend("B", a, fa) && IconGames(fa.st) == "0,1,2,3" && fa.pic == xReal2; }, 15),
+          "receiver: (A's status names four icons; B is shown A with its profile picture)");
+    Check(fa.icons.size() == 4 && listed(a, 0, 0) && listed(a, 1, 1) && listed(a, 2, 2) && listed(a, 3, 3) && IconOf("B", a, 4).pic.empty(),
+          "receiver: the friend's entry lists the four, each by its game and its name, none held");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    Check(LogCount(kIconFetchLine, "") == 0 && !held(0) && !held(1) && !Exists(PicPath(ic.hash(1))) && PictureOf(xReal2, got) && got == real2,
+          "receiver: an icon no page asked for is not fetched; the profile picture is, as before");
+    // What a page may hand over that is no wish at all.
+    WantPictures("B", {{"12345", hx(1)}, {a, "zz"}, {a, hx(1).substr(1)}, {a, hx(1) + "00"}, {"", ""}});
+    WantPictures("nobody at all", {{a, hx(1)}});
+    WantPictures("A", {{a, hx(1)}});
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    Check(LogCount(kIconFetchLine, "") == 0, "receiver: a wish that names no friend's icon fetches nothing (nor one of a user who is not that friend's friend)");
+
+    // ---- B asks for one
+    const unsigned version = Version();
+    WantPictures("B", {{a, hx(1)}});
+    Check(WaitFor([&] { return ready(a, 1, 1); }, 10) && FileIs(PicPath(ic.hash(1)), ic.pic[1]) && Version() != version,
+          "receiver: the icon asked for arrives: the entry says so, the bytes are identical, and it is kept as a file");
+    Check(fetched(a, ic.hash(1)) == 5 && LogCount(kIconFetchLine, "") == 5 && LogCount(kIconFetchLine, " found=1") == 5 && listed(a, 0, 0) && listed(a, 2, 2) && !held(0),
+          "receiver: read in five pieces, each once; the three not asked for are not fetched");
+    Check(FindFriend("B", a, fa) && fa.pic == xReal2 && PictureOf(xReal2, got) && got == real2, "receiver: the profile picture is shown beside it");
+
+    // ---- the same icon announced by two friends is fetched and kept once
+    SelfWith("C", 0, 3);
+    Check(SetIcons("C", {{TitleOf(0), ic.pic[0]}, {TitleOf(1), ic.pic[1]}, {TitleOf(2), ic.pic[9]}}) == 3 &&
+              WaitFor([&] { Friend f; return FindFriend("B", c, f) && f.icons.size() == 3; }, 15),
+          "two friends: (C's status names three icons, two of them the very icons A has)");
+    Check(ready(c, 1, 1) && fetched(c, ic.hash(1)) == 0 && listed(c, 0, 0) && listed(c, 2, 9), "two friends: the one B holds from A is there for C's entry at once, with nothing fetched");
+    Check(Terms("C") == 1 && !PictureOn("C") && !PictureWanted("C") && Sharing("C"),
+          "two friends: (C sends its icons under the terms of before, with the picture switch off: sharing is all it takes)");
+    size_t mark = LogSize();
+    WantPictures("B", {{c, hx(0)}, {a, hx(0)}, {a, hx(1)}, {c, hx(1)}});
+    Check(WaitFor([&] { return ready(c, 0, 0) && ready(a, 0, 0); }, 10) && LogCount(kIconFetchLine, " hash=" + hx(0).substr(0, 8)) == 1 && fetched(c, ic.hash(0)) == 1 &&
+              LogCount(kIconFetchLine, "", mark) == 1 && FileIs(PicPath(ic.hash(0)), ic.pic[0]),
+          "two friends: asked for from both, it is read once (from the one wanted more) and held once, for both entries");
+
+    // ---- a game leaves a status: its icon stays while another status lists it, and goes when none does
+    SelfWith("A", 0, 1);
+    Check(WaitFor([&] { return FindFriend("B", a, fa) && IconGames(fa.st) == "0"; }, 10) && fa.icons.size() == 1, "dropped: (A's status lists one game and its icon)");
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    Check(held(1) && Exists(PicPath(ic.hash(1))) && ready(c, 1, 1), "dropped: an icon one friend no longer lists stays while another's status lists it");
+    Check(SetIcons("C", {{TitleOf(0), ic.pic[0]}, {TitleOf(2), ic.pic[9]}}) == 2 && WaitFor([&] { return !held(1) && !Exists(PicPath(ic.hash(1))); }, 10) &&
+              IconOf("B", c, 1).pic.empty(),
+          "dropped: once no friend's status lists it, it is dropped and its file deleted (though a page still asks for it)");
+    Check(held(0) && ready(a, 0, 0) && ready(c, 0, 0) && FindFriend("B", a, fa) && fa.pic == xReal2, "dropped: the others stay");
+
+    // ---- pieces that are not what they must be
+    ben::Val users;
+    const std::string aSeed = ReadDat(users) && users.Get("A") ? users.Get("A")->Str_("gs") : std::string();
+    Check(aSeed.size() == 32 && frc::Ed25519Public(aSeed) == aPlace, "hostile pieces: (the test has the key of A's status place, as only A does)");
+    WantPictures("B", {});
+    SelfWith("A", 0, 8);
+    Check(WaitFor([&] { return FindFriend("B", a, fa) && IconGames(fa.st) == "0,1,2,3"; }, 10) && ready(a, 0, 0) && listed(a, 1, 1) && listed(a, 2, 2) && listed(a, 3, 3),
+          "hostile pieces: (A's status names the four again)");
+    // One piece written over with something that is no piece: asked for again, never shown; put back, the icon arrives.
+    Check(aSeed.size() == 32 && Plant(aSeed, IconSalt(aKey, ic.hash(2), 1), std::string(1, 2) + frc::RandomBytes(300)), "hostile pieces: (a piece of an icon of two is written over with random bytes)");
+    mark = LogSize();
+    WantPictures("B", {{a, hx(2)}});
+    {
+        const std::string miss = kIconFetchLine + a + " hash=" + hx(2).substr(0, 8) + " piece=1/2";
+        Check(WaitFor([&] { return LogCount(miss, " found=0", mark) >= 4; }, 10) && listed(a, 2, 2) && !held(2) && !Exists(PicPath(ic.hash(2))),
+              "hostile pieces: a piece that is not there is asked for again and again; the icon is not held");
+        Check(LogCount(kIconFetchLine + a + " hash=" + hx(2).substr(0, 8) + " piece=0/2", "", mark) == 1, "hostile pieces: the piece already read is not asked for again");
+        double at[4];
+        for (int k = 0; k < 4; k++) at[k] = LogTime(LogFind(miss, " found=0", mark, k + 1));
+        Check(at[1] - at[0] >= 0.19 && at[2] - at[1] >= 0.39 && at[3] - at[2] >= 0.79, "hostile pieces: each time after a wait twice as long as the one before");
+        Check(Plant(aSeed, IconSalt(aKey, ic.hash(2), 1), SealPicChunk(aKey, ic.hash(2), 1, ic.pic[2].substr(kPicChunk))), "hostile pieces: (the piece is put back)");
+        RefreshNow();
+        Check(WaitFor([&] { return ready(a, 2, 2); }, 10) && FileIs(PicPath(ic.hash(2)), ic.pic[2]), "hostile pieces: once the piece is there the icon arrives, identical");
+    }
+    // A piece of the profile picture, and a piece of another icon, offered at an icon's place: not taken.
+    Check(Plant(aSeed, IconSalt(aKey, ic.hash(3), 0), SealPicChunk(aKey, hReal2, 0, real2.substr(0, kPicChunk))), "hostile pieces: (a piece of the profile picture is put at an icon's place)");
+    mark = LogSize();
+    WantPictures("B", {{a, hx(3)}, {a, hx(2)}});
+    {
+        const std::string line = kIconFetchLine + a + " hash=" + hx(3).substr(0, 8) + " piece=0/1";
+        Check(WaitFor([&] { return LogCount(line, " found=0", mark) >= 2; }, 10) && LogCount(line, " found=1", mark) == 0 && listed(a, 3, 3),
+              "hostile pieces: a piece of the profile picture under an icon's name is not taken");
+        Check(Plant(aSeed, IconSalt(aKey, ic.hash(3), 0), SealPicChunk(aKey, ic.hash(0), 0, ic.pic[0])) && Plant(aSeed, IconSalt(aKey, ic.hash(3), 0), SealPicChunk(aKey, ic.hash(3), 0, ic.pic[3].substr(1))),
+              "hostile pieces: (then a piece of another icon, then one of this icon that is a byte short)");
+        RefreshNow();
+        const int before = LogCount(line, " found=0", mark);
+        Check(WaitFor([&] { return LogCount(line, " found=0", mark) >= before + 2; }, 10) && LogCount(line, " found=1", mark) == 0, "hostile pieces: nor is one of another icon, or of another length");
+        // Sealed by the friend as that piece of that icon, as long as it must be, and not the bytes the hash names: refused, for good.
+        std::string wrong = ic.pic[3];
+        wrong[400] ^= 1;
+        Check(Plant(aSeed, IconSalt(aKey, ic.hash(3), 0), SealPicChunk(aKey, ic.hash(3), 0, wrong)), "hostile pieces: (then the friend's own seal over other bytes of the right length)");
+        RefreshNow();
+        Check(WaitFor([&] { return LogFind("icon from=" + a + " hash=" + hx(3).substr(0, 8), " refused", mark) >= 0; }, 10) && listed(a, 3, 3) && !Exists(PicPath(ic.hash(3))) &&
+                  !Exists(PicPath(ic.hash(3)) + ".tmp") && !Exists(PicPath(PictureHash(wrong))),
+              "hostile pieces: an icon whose bytes do not make the hash named is refused: not held, nothing kept");
+        const int gets = LogCount(line, "", mark);
+        RefreshNow();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+        Check(LogCount(line, "", mark) == gets && listed(a, 3, 3) && ready(a, 2, 2), "hostile pieces: and it is not fetched from that friend again while the status goes on listing it");
+    }
+
+    // ---- a friend whose status lists more than a status may, a length no icon has, and other icons every time
+    {
+        std::string gKey, gPlace;
+        TestOwnPlace("G", gKey, gPlace);
+        SetSharing("G", false);
+        Friend fg;
+        Check(WaitFor([&] { return FindFriend("B", g, fg) && fg.st.state == SignedOff; }, 10), "many icons: (G has stopped sharing; the test writes at G's place from here on)");
+        const std::string gSeed = ReadDat(users) && users.Get("G") ? users.Get("G")->Str_("gs") : std::string();
+        auto status = [&](int64_t time, const std::string& y) {
+            ben::Val d = ben::Val::MakeDict();
+            d.Set("v", 2).Set("n", "Prueba G").Set("s", 0).Set("t", time).Set("p", 5).Set("c", 3);
+            ben::Val l = ben::Val::MakeList();
+            for (int k = 0; k < 8; k++) {
+                ben::Val game = ben::Val::MakeList();
+                game.list.push_back(frc::Unhex(TitleOf(k)));
+                game.list.push_back("Juego " + std::to_string(k));
+                game.list.push_back(int64_t{100});
+                l.list.push_back(game);
+            }
+            d.Set("l", l).Set("y", y);
+            return std::string(1, 2) + SealLike(gKey, "status", frc::RandomBytes(12), ben::Encode(d));
+        };
+        auto name = [](const std::string& what, int k) { return friends::PictureHash(what + std::to_string(k)); };
+        // Nine records: the first names a length no icon has, the ninth is one too many.
+        std::string y = IconRecord(IconKey(TitleOf(0)), name("z", 0), 65535);
+        std::vector<std::pair<std::string, std::string>> want = {{g, HexOf(name("z", 0))}};
+        for (int k = 0; k < 8; k++) {
+            y += IconRecord(IconKey(TitleOf(k)), name("x", k), 3000);
+            want.emplace_back(g, HexOf(name("x", k)));
+        }
+        const int64_t time = UnixNow() + 100000;
+        mark = LogSize();
+        Check(gSeed.size() == 32 && frc::Ed25519Public(gSeed) == gPlace && Plant(gSeed, kStatusSalt, status(time, y)) &&
+                  WaitFor([&] { return FindFriend("B", g, fg) && fg.icons.size() == 7; }, 10) && fg.icons[0].id == TitleOf(0) && fg.icons[0].pic == HexOf(name("x", 0)) &&
+                  fg.icons[6].pic == HexOf(name("x", 6)),
+              "many icons: of nine records, one with a length of 65535, the seven good ones among the first eight are listed");
+        WantPictures("B", want);
+        auto begun = [&](const std::string& what) {
+            int n = 0;
+            for (int k = 0; k < 8; k++) n += fetched(g, name(what, k), mark) > 0 ? 1 : 0;
+            return n;
+        };
+        Check(WaitFor([&] { return begun("x") == 7; }, 10) && fetched(g, name("z", 0), mark) == 0 && fetched(g, name("x", 7), mark) == 0,
+              "many icons: those seven are asked for; the one with the huge length and the ninth never are");
+        // Eight other icons at once: only one more is begun (eight in all), the rest wait their turn.
+        y.clear();
+        want.clear();
+        for (int k = 0; k < 8; k++) {
+            y += IconRecord(IconKey(TitleOf(k)), name("y", k), 3000);
+            want.emplace_back(g, HexOf(name("y", k)));
+        }
+        Check(Plant(gSeed, kStatusSalt, status(time + 1, y)) && WaitFor([&] { return FindFriend("B", g, fg) && fg.icons.size() == 8 && fg.icons[0].pic == HexOf(name("y", 0)); }, 10),
+              "many icons: (the status lists eight other icons)");
+        WantPictures("B", want);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+        Check(begun("y") == 1 && fetched(g, name("y", 0), mark) > 0, "many icons: of a friend's icons eight are begun at once and no more: the ninth is the one wanted most, the others wait");
+        t.iconStartSeconds = 0.4;
+        SetTuning(t);
+        Check(WaitFor([&] { return begun("y") >= 4; }, 10), "many icons: one more is begun every iconStartSeconds");
+        t.iconStartSeconds = 0;
+        SetTuning(t);
+        WantPictures("B", {});
+    }
+
+    // ---- the folder's size: icons nobody asks for go first, then the least wanted; a profile picture never
+    {
+        std::vector<IconOut> list;
+        for (int k = 0; k < 4; k++) list.push_back({TitleOf(k), ic.pic[static_cast<size_t>(20 + k)]});
+        Check(SetIcons("C", {}) == 0 && SetIcons("A", list) == 4 && WaitFor([&] { return listed(a, 0, 20) && listed(a, 3, 23) && !held(0) && !held(2); }, 15),
+              "size: (A's four games have other icons now; C names none; what B held of the ones before is dropped)");
+        WantPictures("B", {{a, hx(20)}, {a, hx(21)}, {a, hx(22)}, {a, hx(23)}});
+        Check(WaitFor([&] { return ready(a, 0, 20) && ready(a, 1, 21) && ready(a, 2, 22) && ready(a, 3, 23); }, 10), "size: (B holds the four, and A's profile picture)");
+        WantPictures("B", {{a, hx(20)}, {a, hx(21)}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        Check(ready(a, 2, 22) && ready(a, 3, 23), "size: an icon no page asks for any more stays while the status lists it and there is room");
+        const size_t one = ic.pic[20].size();
+        t.pictureCacheBytes = real2.size() + 3 * one + 10;
+        SetTuning(t);
+        Check(WaitFor([&] { return listed(a, 2, 22) && !Exists(PicPath(ic.hash(22))); }, 10) && ready(a, 3, 23) && ready(a, 0, 20) && ready(a, 1, 21),
+              "size: over the size, an icon nobody asks for goes first, the one that came first");
+        t.pictureCacheBytes = real2.size() + 2 * one + 10;
+        SetTuning(t);
+        Check(WaitFor([&] { return listed(a, 3, 23) && !Exists(PicPath(ic.hash(23))); }, 10) && ready(a, 0, 20) && ready(a, 1, 21), "size: then the other one nobody asks for");
+        mark = LogSize();
+        t.pictureCacheBytes = real2.size() + one + 10;
+        SetTuning(t);
+        Check(WaitFor([&] { return listed(a, 1, 21) && !Exists(PicPath(ic.hash(21))); }, 10) && ready(a, 0, 20), "size: then, of those asked for, the least wanted");
+        t.pictureCacheBytes = 10;
+        SetTuning(t);
+        Check(WaitFor([&] { return listed(a, 0, 20) && !Exists(PicPath(ic.hash(20))); }, 10) && FindFriend("B", a, fa) && fa.pic == xReal2 && PictureOf(xReal2, got) &&
+                  got == real2 && FileIs(PicPath(hReal2), real2),
+              "size: a profile picture a friend is shown with is never dropped for the size");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        Check(LogCount(kIconFetchLine, "", mark) == 0 && listed(a, 0, 20) && listed(a, 1, 21), "size: what was dropped for the size is not fetched again while nothing changes");
+        t.pictureCacheBytes = Tuning().pictureCacheBytes;
+        SetTuning(t);
+        WantPictures("B", {{a, hx(23)}, {a, hx(22)}, {a, hx(21)}, {a, hx(20)}});
+        Check(Tuning().pictureCacheBytes == (16u << 20) && WaitFor([&] { return ready(a, 0, 20) && ready(a, 1, 21) && ready(a, 2, 22) && ready(a, 3, 23); }, 10),
+              "size: with room again, and asked for again, they are fetched again (16 MB is the size a folder may have)");
+    }
+
+    // ---- A removes C: A's status moves; B follows it and fetches nothing again; C is left with nothing new
+    {
+        std::string oldKey = aKey, oldPlace = aPlace;
+        mark = LogSize();
+        Remove("A", c);
+        TestOwnPlace("A", aKey, aPlace);
+        bool lost = false;
+        Check(aPlace != oldPlace && WaitFor([&] {
+                  lost = lost || !ready(a, 0, 20) || !ready(a, 3, 23);
+                  std::string k, p;
+                  return TestPeek("B", a, k, p) && p == aPlace && StatusAt(aKey, aPlace, st) && st.icons.size() == 4 && FindFriend("B", a, fa) && fa.st.time >= st.time &&
+                         FetchIcon(aKey, aPlace, ic.hash(23), ic.pic[23].size(), got);
+              }, 15) && !lost && LogCount(kIconFetchLine, "", mark) == 0 && ready(a, 1, 21),
+              "friend removed elsewhere: B follows A's status to its new place with its icons held all along and nothing fetched again");
+        Check(WaitFor([&] { return !IsFriend("C", a); }, 10) && !FetchIcon(oldKey, aPlace, ic.hash(20), ic.pic[20].size(), got) && IconPiecesAt(oldKey, aPlace, ic.hash(20)) == 0,
+              "friend removed elsewhere: the one removed has no key that opens, or finds, the pieces at the new place");
+    }
+    Shutdown();
+    return failed;
+}
+
+// The next start: friends' icons are there from their files, with nothing read from the network.
+int IconGet2() {
+    using namespace friends;
+    const TestIcons ic;
+    const std::string real2 = Pic(kPicReal2), xReal2 = frc::Hex(PictureHash(real2));
+    // (Left in the folder: an icon no friend's status lists.)
+    WriteFile(PicPath(ic.hash(40)), ic.pic[40]);
+    UseMemoryNetwork();
+    SetTuning(FastTuning());
+    KeepLog();
+    Init(".", false);
+    const std::string a = OwnCode("A");
+    Friend fa;
+    std::string got;
+    Check(WaitFor([&] { return FindFriend("B", a, fa) && fa.pic == xReal2 && fa.icons.size() == 4 && fa.icons[0].ready && fa.icons[3].ready; }, 5) &&
+              fa.icons[0].pic == frc::Hex(ic.hash(20)) && PictureOf(fa.icons[0].pic, got) && got == ic.pic[20] && PictureOf(fa.icons[3].pic, got) && got == ic.pic[23] &&
+              PictureOf(xReal2, got) && got == real2,
+          "icons, next start: a friend's icons and profile picture are there from their files");
+    Check(WaitFor([&] { return !Exists(PicPath(ic.hash(40))); }, 5) && !PictureOf(frc::Hex(ic.hash(40)), got), "icons, next start: an icon in the folder that no friend's status lists is deleted");
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    Check(LogCount(kIconFetchLine, "") == 0 && LogCount(kFetchLine, "") == 0 && FileIs(PicPath(ic.hash(21)), ic.pic[21]), "icons, next start: with nothing read from the network");
+    Shutdown();
     return failed;
 }
 
@@ -2534,6 +3922,19 @@ void Stored(const std::string& self) {
     Check(RunSelf(self, "--dat-pic2") == 0, "friends.dat: the next start on that file (run --dat-pic2)");
     Check(RunSelf(self, "--dat-pic3") == 0, "friends.dat: errands and picture keys that are not the module's (run --dat-pic3)");
     remove("friends.dat");
+    CleanPics({"friendpics/notes.txt", PicPath(friends::PictureHash("not this")), PicPath(friends::PictureHash("too long")),
+               PicPath(friends::PictureHash("half")) + ".tmp"});
+    Check(RunSelf(self, "--icon-send1") == 0, "icons: the sender, two friends and more (run --icon-send1)");
+    Check(RunSelf(self, "--icon-send2") == 0, "icons: the next start on that file (run --icon-send2)");
+    Check(RunSelf(self, "--icon-send3") == 0, "icons: a start with nothing handed over (run --icon-send3)");
+    remove("friends.dat");
+    Check(RunSelf(self, "--icon-dat") == 0, "icons: a file with icon keys and errands that are not the module's (run --icon-dat)");
+    remove("friends.dat");
+    CleanIconPics();
+    Check(RunSelf(self, "--icon-get1") == 0, "icons: the receiver (run --icon-get1)");
+    Check(RunSelf(self, "--icon-get2") == 0, "icons: the next start on what that run left (run --icon-get2)");
+    CleanIconPics();
+    remove("friends.dat");
     remove("friends.dat.tmp");
     CleanPics({"friendpics/notes.txt", PicPath(friends::PictureHash("not this")), PicPath(friends::PictureHash("too long")),
                PicPath(friends::PictureHash("half")) + ".tmp"});
@@ -2550,6 +3951,12 @@ int main(int argc, char** argv) {
                         : arg == "--dat-pic2" ? DatPic2()
                         : arg == "--dat-pic3" ? DatPic3()
                         : arg == "--pic-offline" ? PicOffline()
+                        : arg == "--icon-send1" ? IconSend1()
+                        : arg == "--icon-send2" ? IconSend2()
+                        : arg == "--icon-send3" ? IconSend3()
+                        : arg == "--icon-dat" ? IconDat()
+                        : arg == "--icon-get1" ? IconGet1()
+                        : arg == "--icon-get2" ? IconGet2()
                                               : -1;
         if (bad < 0) printf("usage: friends_test   (no arguments)\n");
         return bad ? 1 : 0;
@@ -2562,6 +3969,7 @@ int main(int argc, char** argv) {
     Bencode();
     Formats();
     Pictures();
+    Icons();
     Stored(argv[0]);
     Protocol();
     printf("%d passed, %d failed\n", passed, failed);

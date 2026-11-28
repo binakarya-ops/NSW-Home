@@ -50,6 +50,15 @@ struct GameTime {
 
 enum State { InMenu = 0, Playing = 1, SignedOff = 2 };
 
+// The small picture of a game a status lists (see "game icons" below): which
+// game (its title ID, 16 hex digits), the icon's hash (kPicHash bytes) and its
+// length in bytes.
+struct IconRef {
+    std::string id;
+    std::string hash;
+    uint32_t size = 0;
+};
+
 struct Status {
     std::string nick; // UTF-8
     int state = InMenu;
@@ -67,6 +76,13 @@ struct Status {
     // Whatever a caller of SetSelf puts here is dropped.
     std::string pic;
     uint32_t picSize = 0;
+    // And the icons of games this status lists (the one being played, or one
+    // of `games`) that friends can fetch, the most wanted first: filled in by
+    // the module too, and whatever a caller of SetSelf puts here is dropped.
+    // In a status that was read, every entry belongs to a game of that status
+    // that has a title ID, no game has two, and there are kIconMaxAnnounce at
+    // most.
+    std::vector<IconRef> icons;
 };
 
 // What anyone who has a code can learn about its owner.
@@ -76,6 +92,15 @@ struct Card {
     int colour = -1;
     std::string identity; // Ed25519 public key (32 bytes); the code is made from it
     std::string dh;       // X25519 public key (32 bytes) requests are sealed to
+};
+
+// The icon of a game a friend's status lists: the game's title ID (16 hex
+// digits, small letters), the icon's name for PictureOf and WantPictures (its
+// hash, 32 hex digits), and whether the module holds it (PictureOf answers).
+struct FriendIcon {
+    std::string id;
+    std::string pic;
+    bool ready = false;
 };
 
 struct Friend {
@@ -88,6 +113,12 @@ struct Friend {
     // name PictureOf takes (its hash, 32 hex digits), or empty for the disc.
     // Only ever a picture the module holds whole and has checked.
     std::string pic;
+    // Filled in by the module as well: the icons their status announces, the
+    // most wanted (by them) first, kIconMaxAnnounce at most, each of a game
+    // of `st` (the one being played, or one of st.games) that has a title
+    // ID. One that is not `ready` is fetched only when a page asks for it
+    // (WantPictures). A game without an entry here has no icon to show.
+    std::vector<FriendIcon> icons;
 };
 
 struct Request {
@@ -220,6 +251,32 @@ std::string SealPicChunk(const std::string& key, const std::string& hash, int in
 // that piece has to be is the caller's to check.
 bool OpenPicChunk(const std::string& key, const std::string& value, const std::string& hash, int index, std::string& data);
 
+// ---- game icons (also used by the tests) --------------------------------------
+
+// The icon of a game travels as a profile picture does: the same kind of JPEG
+// (PictureCheck), cut in the same sealed pieces (SealPicChunk), at the status'
+// place. Only games that have a console title ID get one: the picture of any
+// other program may be an image its user chose. The status announces them in
+// its key "y": one record of kIconRecord bytes per icon, the most wanted
+// first: kIconKey bytes that tie it to a game of that same status, the
+// icon's hash (kPicHash bytes) and its length (two bytes, high one first). A
+// reader of before icons existed reads its keys by name and passes over it.
+constexpr size_t kIconKey = 4;          // bytes that tie a record to a game of the same status
+constexpr size_t kIconRecord = kIconKey + kPicHash + 2;
+constexpr int kIconSend = 6;            // icons a writer announces at most
+constexpr int kIconMaxAnnounce = 8;     // records a reader takes from one status
+constexpr size_t kIconSendBytes = 3750; // the longest icon a writer sends (five pieces)
+constexpr size_t kIconMaxBytes = 4500;  // the longest icon a reader fetches (six pieces)
+// The bytes that stand for a game in a record: made from its title ID (16 hex
+// digits, either case). Empty when `idHex` is not one: such a game has no icon.
+std::string IconKey(const std::string& idHex);
+// Where piece `index` of the icon `hash` is stored, at the status' place: a
+// salt made from the hash under the status key, so that whoever holds the key
+// and reads the hash in the status can work it out, and a node that stores
+// the piece cannot tell which icon (and so which game) it is. Empty when the
+// key, the hash or the index is not as it must be.
+std::string IconSalt(const std::string& key, const std::string& hash, int index);
+
 // ---- the service ----------------------------------------------------------
 
 // `dataDir` (UTF-8) is where friends.dat lives. `offline` is for test runs:
@@ -317,6 +374,84 @@ bool SetPicture(const std::string& owner, const std::string& jpeg);
 //     (the friend was removed, changed it or took it back) is deleted.
 bool PictureOf(const std::string& name, std::string& bytes);
 
+// The icons of the user's games, as its friends are to get them. Each entry
+// is a game by its title ID (16 hex digits) and its icon as a JPEG that
+// passes PictureCheck, kIconSendBytes at most (PictureCanon makes an
+// encoder's output fit): the page makes them, the module encodes nothing.
+// The list is in the order the games were last played, the latest first, and
+// replaces the one handed over before; an empty list hands over none. An
+// entry that is not as said, a game's second entry and a second game with the
+// very same bytes are passed over; the first twelve good ones are held (in
+// memory only, never in friends.dat). Returns how many were taken.
+//
+// What goes out, and when: only ever while the user shares (nothing else is
+// asked: what the user plays is what sharing shows friends), has at least one
+// friend and a status is set. With nothing handed over nothing is sent.
+//   - Which: the icon of the game being played first, then the others in the
+//     order handed over; only of games the status lists (the one being
+//     played, and those of Status::games that fit a status); kIconSend at
+//     most. A program without a title ID never has an icon sent.
+//   - An icon's pieces are all stored first, at places made from its hash
+//     under the status key (IconSalt); only then does the status name it.
+//     Each piece is written again every Tuning::iconSeconds.
+//   - After a start the status goes on naming the icons it named before, and
+//     their pieces are written again when they are due, once the icons are
+//     handed over: a page calls this once per start for every user who
+//     shares. If nothing is handed over Tuning::pictureWaitSeconds after the
+//     module's thread started, the status stops naming them.
+//   - After the status has moved to a new place (a friend was removed) it
+//     goes on naming them, and the pieces are written there right after.
+//   - An icon no longer among those sent (the game left the list, or its icon
+//     changed) is no longer named, and its pieces are left to run out: a
+//     place made from a hash the status does not give cannot be worked out.
+//   - The moment the user stops sharing, the status stops naming every icon
+//     (the "signed off" status written then names none), and every place that
+//     may still hold a piece, also of an icon no longer sent, is written over
+//     with an empty one, each a few times, as the picture's are. A piece, or
+//     a status naming icons, on its way at that moment is stopped.
+//   - The "signing off" status written at exit still names them.
+struct IconOut {
+    std::string id;   // title ID, 16 hex digits
+    std::string jpeg; // the icon
+};
+int SetIcons(const std::string& owner, const std::vector<IconOut>& icons);
+
+// Friends' game icons, the receiving side. Friend::icons says which icons a
+// friend's status announces; none is fetched until a page asks for it here:
+// each entry is a friend's code and an icon's name (FriendIcon::pic), the
+// most wanted first; the list replaces the one given before (an empty one:
+// nothing is wanted), and its first sixty-four good entries count. A page
+// asks only for what it is about to draw and does not have by itself (a game
+// the user owns too is drawn with the user's own picture, and never asked for).
+//
+// What happens then (the module's thread does all of it, for a user who
+// shares; a user needs to have agreed to nothing more to be shown friends'
+// icons):
+//   - An icon is fetched only while it is asked for, that friend's status of
+//     now lists it, and the module does not hold it: one piece at a time, the
+//     most wanted first, a piece that is not there asked for again as a
+//     profile picture's is. It is taken only if every piece opens with that
+//     friend's status key as that piece of that icon, the whole has the
+//     length and the hash the status gave, is kIconMaxBytes at most, and
+//     passes PictureCheck. One that arrived whole and was refused is not
+//     fetched from that friend again.
+//   - From one friend at most kIconMaxAnnounce icons are begun at once, and
+//     one more every Tuning::iconStartSeconds.
+//   - Pictures are held by their content: an icon two friends announce is
+//     fetched and kept once, and Friend::icons shows it ready for both.
+//     PictureOf answers for an icon as for a profile picture, from memory.
+//   - An icon stays (in memory and in <data>/friendpics) for as long as some
+//     friend's status lists it, asked for or not; when none does (the game
+//     left the list, the friend was removed or stopped sharing) it is
+//     deleted. When all that is held is more than Tuning::pictureCacheBytes,
+//     icons are deleted until it is not: those no page asks for first (the
+//     one that came first first), then those asked for, the least wanted
+//     first; never a profile picture a friend is shown with. One dropped so
+//     is not fetched again until something else has gone or the pages ask
+//     for something else.
+// Version() goes up when an icon arrives or goes.
+void WantPictures(const std::string& owner, const std::vector<std::pair<std::string, std::string>>& codeAndPic);
+
 // The status of a user; published (while the user shares and has friends)
 // whenever it changes and every ten minutes. `time` is filled in here.
 void SetSelf(const std::string& owner, const Status& st);
@@ -402,6 +537,9 @@ struct Tuning {
     double pictureWaitSeconds = 600;   // after a start: how long the status goes on naming the picture of before while nothing hands its bytes over
     double pictureRetrySeconds = 20;   // a piece of a friend's picture that was not there: asked for again (then twice as long, and so on)
     double pictureChangeSeconds = 600; // after a friend's picture was begun to be fetched, another one of theirs is not begun for this long
+    double iconSeconds = 3600;     // each piece of the own games' icons written again
+    double iconStartSeconds = 450; // from one friend, after eight icons begun at once, one more is begun this often (0: no limit)
+    size_t pictureCacheBytes = 16u << 20; // friends' pictures and icons held at most, in bytes (profile pictures are never dropped for it)
 };
 void SetTuning(const Tuning& t);
 // One line per network operation, from the module's thread.

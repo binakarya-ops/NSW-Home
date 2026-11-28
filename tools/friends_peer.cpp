@@ -36,6 +36,13 @@
 //     --expect <file>     the picture friends are expected to show: said in the PICTURE line
 //     --picture-refresh <s>  how often each piece of the own picture is written again (default 1800)
 //     --picture-retry <s>    a friend's piece that was not there is asked for again after this (default 20)
+//     --icon <title id> <file>  a game of this user's (16 hex digits) and its icon, a small JPEG as
+//                         the menu would make it (made to fit with PictureCanon); may be given
+//                         several times, the game played latest first. The games go into the
+//                         status' list; friends get the icons whenever this user shares.
+//     --icon-at <s>       hand the icons over at this time instead of at the start
+//     --icon-refresh <s>  how often each piece of the own icons is written again (default 3600)
+//     --want-icons        ask for every icon friends' statuses announce, as a page that draws them all would
 //
 //   friends_peer --stranger <code> [--overwrite]
 //     Someone who has the code and nothing else, with the DHT directly: reads
@@ -47,7 +54,9 @@
 // module (one per network operation); START gives the own code; SELF is this
 // peer changing state; SEEN is a friend's status as the pages would show it
 // (pic= the picture the friend is shown with, named= the one their status
-// names, "-" for none); OWNPIC is the own picture handed to the module;
+// names, "-" for none; icons= how many of the icons their status announces
+// are held, of how many); OWNPIC is the own picture handed to the module,
+// OWNICONS the own games' icons;
 // PICTURE is a friend's picture as the pages get it (PictureOf);
 // RECEIVED / SENT / ACCEPTED / DECLINED / WITHDRAWN / REMOVED / GONE follow
 // the requests and friendships. INVITE / INVITE_STORED / INVITED (received) /
@@ -187,7 +196,9 @@ std::string Line(const friends::Friend& f) {
     return f.code + " nick=" + f.st.nick + " known=" + (f.known ? "1" : "0") + " state=" + std::to_string(f.st.state) + " game=" + f.st.game +
            " round=" + std::to_string(f.st.total >= 3600 ? f.st.total - 3600 : 0) +
            " online=" + (friends::Online(f, friends::UnixNow()) ? "1" : "0") + " pic=" + (f.pic.empty() ? "-" : f.pic) +
-           " named=" + (f.st.pic.empty() ? "-" : frc::Hex(f.st.pic));
+           " named=" + (f.st.pic.empty() ? "-" : frc::Hex(f.st.pic)) + " icons=" +
+           std::to_string(std::count_if(f.icons.begin(), f.icons.end(), [](const friends::FriendIcon& i) { return i.ready; })) + "/" +
+           std::to_string(f.icons.size());
 }
 
 // A picture file as the module takes it (64 KB at most are read); empty when it is none.
@@ -218,9 +229,11 @@ int Peer(int argc, char** argv) {
     int rounds = 0;
     double period = 45, first = 20, duration = -1, withdrawAt = -1, removeAt = -1;
     bool share = true, accept = false, decline = false, join = false, refuse = false;
-    double inviteAt = -1, pictureAt = 0;
+    double inviteAt = -1, pictureAt = 0, iconAt = 0;
     int invites = 1, terms = 1;
     std::string picture, expect;
+    std::vector<std::pair<std::string, std::string>> icons; // title ID, file
+    bool wantIcons = false;
     friends::Tuning tune;
     for (int i = 3; i < argc; i++) {
         std::string a = argv[i];
@@ -252,6 +265,12 @@ int Peer(int argc, char** argv) {
         else if (a == "--expect") expect = next();
         else if (a == "--picture-refresh") tune.pictureSeconds = atof(next().c_str());
         else if (a == "--picture-retry") tune.pictureRetrySeconds = atof(next().c_str());
+        else if (a == "--icon") {
+            const std::string id = next();
+            icons.emplace_back(id, next());
+        } else if (a == "--icon-at") iconAt = atof(next().c_str());
+        else if (a == "--icon-refresh") tune.iconSeconds = atof(next().c_str());
+        else if (a == "--want-icons") wantIcons = true;
     }
     if (duration < 0) duration = first + rounds * period + 30;
 
@@ -265,6 +284,7 @@ int Peer(int argc, char** argv) {
     st.colour = 2;
     st.total = 3600;
     st.games = {{"0100000000001000", "Juego de prueba", 3000}, {"", "Otro juego de prueba", 600}};
+    for (size_t i = 0; i < icons.size(); i++) st.games.push_back({icons[i].first, "Juego con icono " + std::to_string(i + 1), 500 - static_cast<uint64_t>(i)});
     friends::SetSelf(owner, st);
     if (share) friends::SetSharing(owner, true);
     friends::SetTerms(owner, terms);
@@ -272,8 +292,9 @@ int Peer(int argc, char** argv) {
     Say("START nick=" + nick + " code=" + code + " sharing=" + (share ? "1" : "0") + " terms=" + std::to_string(friends::Terms(owner)) +
         " picture_wanted=" + (friends::PictureWanted(owner) ? "1" : "0"));
     const std::string expected = expect.empty() ? std::string() : PictureFile(expect);
-    bool pictureGiven = picture.empty();
+    bool pictureGiven = picture.empty(), iconsGiven = icons.empty();
     std::map<std::string, std::string> pictures; // per friend: the picture last reported
+    std::vector<std::pair<std::string, std::string>> wish; // the friends' icons last asked for
 
     const double start = static_cast<double>(NowMs()) / 1000;
     int done = 0;
@@ -353,7 +374,32 @@ int Peer(int argc, char** argv) {
             Say("OWNPIC bytes=" + std::to_string(bytes.size()) + " pieces=" + std::to_string(friends::PicChunks(bytes.size())) + " hash=" +
                 (bytes.empty() ? "-" : frc::Hex(friends::PictureHash(bytes))) + " taken=" + std::to_string(ok));
         }
+        if (!iconsGiven && t >= iconAt) {
+            iconsGiven = true;
+            std::vector<friends::IconOut> hand;
+            size_t bytes = 0;
+            int pieces = 0;
+            for (const auto& i : icons) {
+                hand.push_back({i.first, PictureFile(i.second)});
+                bytes += hand.back().jpeg.size();
+                pieces += friends::PicChunks(hand.back().jpeg.size());
+            }
+            const int taken = friends::SetIcons(owner, hand);
+            Say("OWNICONS given=" + std::to_string(hand.size()) + " taken=" + std::to_string(taken) + " bytes=" + std::to_string(bytes) + " pieces=" +
+                std::to_string(pieces));
+        }
         std::vector<friends::Friend> list = friends::List(owner);
+        if (wantIcons) {
+            // Every icon friends announce that is not held, in the order met.
+            std::vector<std::pair<std::string, std::string>> now;
+            for (const auto& f : list)
+                for (const auto& i : f.icons)
+                    if (!i.ready) now.emplace_back(f.code, i.pic);
+            if (now != wish) {
+                wish = now;
+                friends::WantPictures(owner, wish);
+            }
+        }
         if (removeAt >= 0 && t >= removeAt && !removed) {
             removed = true;
             for (const auto& f : list) {
