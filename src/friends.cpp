@@ -60,6 +60,12 @@ constexpr size_t kPicCanonIn = 65536;
 // A whole sealed piece (version, nonce, format, hash, index, data, tag) fits a stored value.
 static_assert(1 + kNonce + 1 + kPicHash + 1 + kPicChunk + kTag <= kMaxSealed, "a picture piece fits one item");
 static_assert(kPicMaxChunks * kPicChunk >= kPicMaxBytes && kPicSendBytes <= kPicMaxBytes, "the pieces hold the longest picture");
+// An icon is a picture like any other to the pieces and to the files kept;
+// its length fits the two bytes a record has for it.
+constexpr int kIconChunks = PicChunks(kIconMaxBytes);
+static_assert(kIconChunks <= kPicMaxChunks && kIconSendBytes <= kIconMaxBytes && kIconMaxBytes <= kPicMaxBytes && kIconMaxBytes <= 0xFFFF &&
+                  kIconSend <= kIconMaxAnnounce,
+              "an icon is a small picture");
 
 // Cuts UTF-8 text to at most n bytes without splitting a character.
 std::string Clip(const std::string& s, size_t n) {
@@ -89,6 +95,11 @@ bool Unseal(const std::string& material, const char* label, const std::string& s
     if (!frc::SameBytes(frc::HmacSha256(k.substr(32), nonce + ct).substr(0, kTag), sealed.substr(sealed.size() - kTag))) return false;
     plain = frc::ChaCha20(k.substr(0, 32), nonce, 1, ct);
     return true;
+}
+
+// True when the text is a title ID as a status carries one: 16 hex digits.
+bool TitleId(const std::string& idHex) {
+    return idHex.size() == 16 && frc::Unhex(idHex).size() == 8;
 }
 
 ben::Val BodyOf(const Status& st, size_t games, bool moved) {
@@ -123,6 +134,28 @@ ben::Val BodyOf(const Status& st, size_t games, bool moved) {
     if (st.pic.size() == kPicHash && st.picSize >= 1 && st.picSize <= kPicMaxBytes) {
         d.Set("x", st.pic);
         d.Set("z", static_cast<int64_t>(st.picSize));
+    }
+    // The icons, in the order given: only of games this very body lists (the
+    // one being played, or one of the `games` tuples written above) that have
+    // a title ID, one per game, each with a hash and a length that are what
+    // they must be. A game the caller trims off the list takes its icon along.
+    if (!st.icons.empty()) {
+        std::vector<std::string> listed, used;
+        if (st.state == Playing && TitleId(st.gameId)) listed.push_back(IconKey(st.gameId));
+        for (size_t i = 0; i < games && i < st.games.size(); i++)
+            if (TitleId(st.games[i].id)) listed.push_back(IconKey(st.games[i].id));
+        std::string y;
+        for (const IconRef& r : st.icons) {
+            if (used.size() >= static_cast<size_t>(kIconMaxAnnounce)) break;
+            const std::string key = IconKey(r.id);
+            if (key.empty() || r.hash.size() != kPicHash || r.size < kPicMinBytes || r.size > kIconMaxBytes) continue;
+            if (std::find(listed.begin(), listed.end(), key) == listed.end() || std::find(used.begin(), used.end(), key) != used.end()) continue;
+            used.push_back(key);
+            y += key + r.hash;
+            y += static_cast<char>(r.size >> 8);
+            y += static_cast<char>(r.size & 0xFF);
+        }
+        if (!y.empty()) d.Set("y", y);
     }
     return d;
 }
@@ -176,6 +209,40 @@ bool DecodeBody(const std::string& body, Status& st, bool* moved = nullptr) {
         st.pic = d.Str_("x");
         st.picSize = static_cast<uint32_t>(z);
     }
+    // The icons: a string of whole records, of which the first
+    // kIconMaxAnnounce are looked at. One is taken when its length is that of
+    // a picture an icon may be, its bytes for the game are those of a game
+    // this status lists (the first such game: that is whose icon it is) and
+    // no record before it was for the same game. Anything else there and that
+    // record, or the whole key, is passed over; the status is read all the same.
+    if (const ben::Val* y = d.Get("y"))
+        if (y->type == ben::Val::Str && !y->s.empty() && y->s.size() % kIconRecord == 0) {
+            std::vector<std::pair<std::string, std::string>> listed; // bytes for the game, its title ID
+            auto list = [&](const std::string& id) {
+                if (TitleId(id)) listed.emplace_back(IconKey(id), id);
+            };
+            list(st.gameId);
+            for (const GameTime& g : st.games) list(g.id);
+            const size_t records = (std::min)(y->s.size() / kIconRecord, static_cast<size_t>(kIconMaxAnnounce));
+            for (size_t r = 0; r < records; r++) {
+                const size_t at = r * kIconRecord;
+                const std::string key = y->s.substr(at, kIconKey);
+                const uint32_t size = (static_cast<uint32_t>(static_cast<unsigned char>(y->s[at + kIconKey + kPicHash])) << 8) |
+                                      static_cast<unsigned char>(y->s[at + kIconKey + kPicHash + 1]);
+                if (size < kPicMinBytes || size > kIconMaxBytes) continue;
+                std::string id;
+                for (const auto& l : listed)
+                    if (id.empty() && l.first == key) id = l.second;
+                bool twice = id.empty();
+                for (const IconRef& have : st.icons) twice = twice || IconKey(have.id) == key;
+                if (twice) continue;
+                IconRef ref;
+                ref.id = id;
+                ref.hash = y->s.substr(at + kIconKey, kPicHash);
+                ref.size = size;
+                st.icons.push_back(std::move(ref));
+            }
+        }
     return true;
 }
 
@@ -515,6 +582,29 @@ std::string PicSalt(int index) {
     return "p" + std::to_string(index);
 }
 
+std::string IconKey(const std::string& idHex) {
+    if (!TitleId(idHex)) return {};
+    return frc::Sha256("dockside-icon-v2" + frc::Unhex(idHex)).substr(0, kIconKey);
+}
+
+namespace {
+// What an icon's places have in common (eight bytes), and the salt of one.
+// (Under the status key: a salt goes to the nodes as it is, and the hash of a
+// well-known game's icon would tell them the game.)
+constexpr size_t kIconTag = 8;
+std::string IconTag(const std::string& key, const std::string& hash) {
+    return frc::HmacSha256(key, "dockside-icon-place-v2" + hash).substr(0, kIconTag);
+}
+std::string IconTagSalt(const std::string& tag, int index) {
+    return "g" + frc::Hex(tag) + "." + std::to_string(index);
+}
+} // namespace
+
+std::string IconSalt(const std::string& key, const std::string& hash, int index) {
+    if (key.size() != 32 || hash.size() != kPicHash || index < 0 || index >= kIconChunks) return {};
+    return IconTagSalt(IconTag(key, hash), index);
+}
+
 std::string SealPicChunk(const std::string& key, const std::string& hash, int index, const std::string& data) {
     if (hash.size() != kPicHash || index < 0 || index >= kPicMaxChunks || data.size() > kPicChunk) return {};
     const std::string plain = std::string(1, kPicFormat) + hash + std::string(1, static_cast<char>(index)) + data;
@@ -608,7 +698,7 @@ constexpr int kBlankWrites = 3;
 struct Errand {
     int kind = 0;
     Card to;
-    std::string seed, key;
+    std::string seed, key, tag;
     int from = 0;
     int left = 1;
     int64_t time = 0;
@@ -2695,6 +2785,7 @@ void SetSelf(const std::string& owner, const Status& st) {
     // (The picture's hash and length are the module's to fill in; they are not compared above either.)
     o.self.pic.clear();
     o.self.picSize = 0;
+    o.self.icons.clear();
     o.dirty = true;
     // A moment's patience: a change is often followed by another at once
     // (a game ends: the state and the play time).
