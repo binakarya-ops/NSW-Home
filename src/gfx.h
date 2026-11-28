@@ -155,8 +155,11 @@ bool MakeAvatar(const std::wstring& srcImage, Color bg, const std::wstring& init
 // time, the drawing going on meanwhile: it uses nothing of the drawing's
 // (on Windows a COM apartment and a WIC factory of its own for the call).
 // False, and `out` empty, when the file cannot be read or the picture cannot
-// be made; a port without an encoder always answers false.
-bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t matte, std::vector<uint8_t>& out);
+// be made; a port without an encoder always answers false. `pixels`, when
+// given, gets the picture the JPEG was made from: side x side pixels, three
+// bytes each (red, green, blue), the top row first (empty when false).
+bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t matte, std::vector<uint8_t>& out,
+                   std::vector<uint8_t>* pixels = nullptr);
 
 // ---- framing a picture into a square (the profile picture's "Ajustar imagen") ----
 // The picture's size as decoded (pixels after maxSize; on Windows in the

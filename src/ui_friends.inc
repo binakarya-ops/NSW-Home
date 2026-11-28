@@ -141,6 +141,180 @@ void FriendsNoteDisc(int u, int colour) {
     friends::SetColour(cfg.users[u].id, colour);
 }
 
+// Test runs ("friends-trace:<state>"): one line in <data>\friends_trace.txt
+// for everything the pages tell the friends module about consent and about
+// the user's own picture, so that a run without a window can be checked; the
+// picture handed over is written beside it (friends_trace.jpg).
+// "friends-tracet:<state>" also has the picture made on a thread of its own,
+// as outside a test run.
+bool fTrace = false, fTraceThread = false;
+void FriendsTrace(const std::string& what, const std::string& owner) {
+    if (!fTrace) return;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, (DataDir() + L"\\friends_trace.txt").c_str(), L"ab") || !f) return;
+    fprintf(f, "%s: sharing=%d terms=%d switch=%d wanted=%d\n", what.c_str(), friends::Sharing(owner) ? 1 : 0, friends::Terms(owner),
+            friends::PictureOn(owner) ? 1 : 0, friends::PictureWanted(owner) ? 1 : 0);
+    fclose(f);
+}
+
+// ---- the user's own picture, for their friends --------------------------------
+// A user who shows their picture to friends (friends::PictureWanted: sharing,
+// agreed to the text that names the picture, the switch on) has a small copy
+// of it made and handed to the friends module, which does the rest
+// (friends::SetPicture). For any other user nothing here runs at all: no copy
+// is made and the module is handed nothing.
+//
+// The copy is made again from the pixels of the picture file every time
+// (never the file's own bytes: a picture taken over from an emulator is
+// whatever that emulator kept), kFSendSide pixels a side, at the first of
+// kFSendQuality that fits what the module sends; none fits, or the file cannot
+// be read: no picture, friends see the disc. A picture that is one of the
+// ready-made discs is not sent as a picture: its colour is (TellDisc).
+//
+// Once after every start, and again whenever the picture changes (every path
+// that changes it calls RefreshAvatar) or the user begins to show it. The
+// reading and the encoding are done away from the drawing, one user at a
+// time; a test run does them on the spot, to stay the same from run to run.
+
+constexpr int kFSendSide = 128;
+const int kFSendQuality[] = {75, 65, 55, 45, 35};
+
+struct FSend {
+    unsigned serial = 1; // goes up whenever the picture file may have changed
+    unsigned given = 0;  // the `serial` of what the module was last handed in this run (0: nothing yet)
+};
+std::map<std::string, FSend> fSend; // by user id
+
+// One copy being made: what its thread is given, and what it answers.
+struct FEncode {
+    std::string owner;
+    std::wstring file;             // the user's picture
+    bool kept = false;             // an original is kept beside it: it was made from an image, never a disc
+    std::vector<uint32_t> palette; // the colours of the ready-made discs, 0xRRGGBB
+    unsigned serial = 0;           // the user's `serial` when it began
+    std::mutex reading;            // held while the picture file is open
+    std::atomic<bool> stop{false}; // the picture is changing: the result will not be used
+    std::atomic<bool> done{false};
+    int disc = -1;                 // the picture is the ready-made disc of this colour
+    std::string jpeg;              // the copy, as friends::SetPicture takes it; empty: none
+};
+std::shared_ptr<FEncode> fEncode;
+
+// Whether a picture is one of the ready-made discs (a flat colour with the
+// initial in the middle), told from its pixels: the flag kept with the user
+// is not set by every path that makes one. Eight points round the edge, all
+// within ten of the same colour of the palette (or of the grey a user
+// without a name gets). The colour's index, or -1 for a picture.
+int TellDisc(const std::vector<uint8_t>& rgbPixels, int side, const std::vector<uint32_t>& palette) {
+    if (side < 16 || rgbPixels.size() != static_cast<size_t>(side) * side * 3) return -1;
+    const int a = 3, m = side / 2, z = side - 4;
+    const int at[8][2] = {{a, a}, {m, a}, {z, a}, {a, m}, {z, m}, {a, z}, {m, z}, {z, z}};
+    for (size_t c = 0; c <= palette.size(); c++) {
+        const uint32_t colour = c < palette.size() ? palette[c] : 0x8C8C8C;
+        bool all = true;
+        for (const auto& p : at) {
+            const uint8_t* px = &rgbPixels[(static_cast<size_t>(p[1]) * side + p[0]) * 3];
+            for (int k = 0; k < 3; k++) all = all && abs(static_cast<int>(px[k]) - static_cast<int>((colour >> (16 - 8 * k)) & 255)) <= 10;
+        }
+        // (The nameless grey has no place in the palette: the palette's own grey stands for it.)
+        if (all) return c < palette.size() ? static_cast<int>(c) : static_cast<int>(palette.size()) - 1;
+    }
+    return -1;
+}
+
+// The thread's work. It uses nothing but what it was given: gfx::MakeThumbJpeg
+// may be called from any thread, friends::PictureCanon only looks at bytes.
+void FriendsEncodeWork(FEncode& j) {
+    for (int quality : kFSendQuality) {
+        std::vector<uint8_t> out, pixels;
+        {
+            std::lock_guard<std::mutex> lk(j.reading);
+            if (j.stop || !gfx::MakeThumbJpeg(j.file, kFSendSide, quality, 0x000000, out, &pixels)) return;
+        }
+        if (!j.kept && !j.palette.empty()) {
+            j.disc = TellDisc(pixels, kFSendSide, j.palette);
+            if (j.disc >= 0) return;
+        }
+        std::string canon;
+        if (friends::PictureCanon(std::string(out.begin(), out.end()), canon) && canon.size() <= friends::kPicSendBytes) {
+            j.jpeg = std::move(canon);
+            return;
+        }
+    }
+}
+
+// The user's picture file is about to be written, or just was (RefreshAvatar).
+// A copy being made of it at this moment is given up, and its file let go of
+// before this returns (the reading takes a few thousandths of a second), so
+// that the file can be written.
+void FriendsPictureChanged(const std::string& userId) {
+    fSend[userId].serial++;
+    if (fEncode && fEncode->owner == userId) {
+        fEncode->stop = true;
+        std::lock_guard<std::mutex> lk(fEncode->reading);
+    }
+    Touch();
+}
+
+// Once a frame: takes the copy that was being made, and starts the next.
+void FriendsSendFrame() {
+    if (fEncode) {
+        if (!fEncode->done) {
+            Touch(); // drawn again until it is there
+            return;
+        }
+        const std::shared_ptr<FEncode> j = std::move(fEncode);
+        fEncode.reset();
+        bool user = false;
+        for (const User& one : cfg.users) user = user || one.id == j->owner;
+        FSend& s = fSend[j->owner];
+        // Still that picture, still that user, still shown to friends: else
+        // nothing is handed over (and it is made again if it is ever wanted).
+        if (user && !j->stop && s.serial == j->serial && friends::PictureWanted(j->owner)) {
+            if (j->disc >= 0) {
+                friends::SetColour(j->owner, j->disc);
+                friends::SetPicture(j->owner, std::string());
+                FriendsTrace("handed over: disc of colour " + std::to_string(j->disc), j->owner);
+            } else if (!j->jpeg.empty() && friends::SetPicture(j->owner, j->jpeg)) {
+                friends::SetColour(j->owner, -1);
+                FriendsTrace("handed over: picture of " + std::to_string(j->jpeg.size()) + " bytes", j->owner);
+                FILE* f = nullptr;
+                if (fTrace && !_wfopen_s(&f, (DataDir() + L"\\friends_trace.jpg").c_str(), L"wb") && f) {
+                    fwrite(j->jpeg.data(), 1, j->jpeg.size(), f);
+                    fclose(f);
+                }
+            } else {
+                friends::SetPicture(j->owner, std::string());
+                FriendsTrace("handed over: no picture (it could not be made)", j->owner);
+            }
+            s.given = s.serial;
+        }
+    }
+    for (const User& user : cfg.users) {
+        FSend& s = fSend[user.id];
+        if (!friends::PictureWanted(user.id)) {
+            s.given = 0; // handed over again if the user shows it later
+            continue;
+        }
+        if (s.given == s.serial) continue;
+        auto j = std::make_shared<FEncode>();
+        j->owner = user.id;
+        j->file = AvatarPath(user.id);
+        j->kept = !AvatarSource(user.id).empty(); // (a look at the names in the avatars folder)
+        for (int i = 0; i < AvatarColours(); i++) j->palette.push_back(AvatarColour(i));
+        j->serial = s.serial;
+        fEncode = j;
+        auto work = [j] {
+            FriendsEncodeWork(*j);
+            j->done = true;
+        };
+        if (userTest && !fTraceThread) work();
+        else std::thread(work).detach();
+        Touch();
+        return;
+    }
+}
+
 // The request lists, newest first.
 std::vector<friends::Request> FriendsRequests(int u, bool received) {
     FriendsEnsure();
@@ -1176,6 +1350,7 @@ void FriendsSelf() {
 void FriendsFrame() {
     FriendsEnsure();
     fPicDecodes = 0;
+    FriendsSendFrame();
     static double selfAt = -10;
     static unsigned seen = 0;
     if (now - selfAt >= 1.0 || now < selfAt) {
@@ -1233,12 +1408,21 @@ void FriendsFrame() {
 //                     friends-start-on: the user already shares, so nothing is asked
 //                     friends-start:<state>: any other state, armed in the same way,
 //                     e.g. friends-start:setup-done+first for the end of the assistant
+//   friends-trace:<state>  any of these states, with what the pages then tell the
+//                     friends module about consent and the user's picture written
+//                     down, a line each, in <data>\friends_trace.txt (FriendsTrace);
+//                     friends-tracet:<state>: and the picture made on its own thread
 #include "friends_testpics.inc"
 
 bool DebugFriends(const std::wstring& name) {
     if (name.rfind(L"friends-", 0) != 0) return false;
     if (name.size() > 2 && (name.compare(name.size() - 2, 2, L"-2") == 0 || name.compare(name.size() - 3, 3, L"-2l") == 0))
         return false; // DebugGoto sets the style and comes back
+    if (name.rfind(L"friends-trace:", 0) == 0 || name.rfind(L"friends-tracet:", 0) == 0) {
+        fTrace = true;
+        fTraceThread = name[13] == L't';
+        return DebugFriends(name.substr(fTraceThread ? 15 : 14));
+    }
     userTest = true;
     FriendsEnsure();
     const int u = (std::min)(pageUser, static_cast<int>(cfg.users.size()) - 1);

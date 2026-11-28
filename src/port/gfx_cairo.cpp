@@ -2329,8 +2329,10 @@ bool Decoded(const Img& img) {
 
 // Read, cut, reduced and written in pictures of its own: nothing of the
 // drawing's state is touched (see gfx.h: any thread may call this).
-bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t matte, std::vector<uint8_t>& out) {
+bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t matte, std::vector<uint8_t>& out,
+                   std::vector<uint8_t>* pixels) {
     out.clear();
+    if (pixels) pixels->clear();
     if (srcImage.empty() || side < 1 || side > 1024) return false;
     std::vector<uint8_t> bytes;
     if (!ReadFileBytes(srcImage, bytes)) return false;
@@ -2387,8 +2389,26 @@ bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t
         cut = large;
     }
     ok = ok && EncodeJpegMemory(cut, quality, out);
+    if (ok && pixels) {
+        // (The picture is opaque by now: the matte lies under all of it.)
+        cairo_surface_flush(cut);
+        const unsigned char* data = cairo_image_surface_get_data(cut);
+        const int stride = cairo_image_surface_get_stride(cut);
+        ok = data && cairo_image_surface_get_width(cut) == side && cairo_image_surface_get_height(cut) == side;
+        if (ok) pixels->resize(static_cast<size_t>(side) * side * 3);
+        uint8_t* to = ok ? pixels->data() : nullptr;
+        for (int y = 0; ok && y < side; y++) {
+            const uint32_t* in = reinterpret_cast<const uint32_t*>(data + static_cast<size_t>(y) * stride);
+            for (int x = 0; x < side; x++, to += 3) {
+                to[0] = static_cast<uint8_t>(in[x] >> 16);
+                to[1] = static_cast<uint8_t>(in[x] >> 8);
+                to[2] = static_cast<uint8_t>(in[x]);
+            }
+        }
+    }
     if (cut) cairo_surface_destroy(cut);
     if (!ok) out.clear();
+    if (!ok && pixels) pixels->clear();
     return ok;
 }
 
