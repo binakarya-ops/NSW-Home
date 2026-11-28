@@ -66,11 +66,11 @@ def xts(data, first_sector):
     return out
 
 
-def main():
-    out, keys, tid = sys.argv[1], sys.argv[2], int(sys.argv[3], 16)
+def control_nca(tid, titles):
+    """The control NCA of a game: `titles` are the <lang>=<Title>|<Publisher>[|-] arguments."""
     nacp = bytearray(0x4000)
     icons = []
-    for arg in sys.argv[4:]:
+    for arg in titles:
         idx, text = arg.split('=', 1)
         idx = int(idx)
         fields = text.split('|')
@@ -106,8 +106,18 @@ def main():
     h[fh + 8:fh + 12] = b'IVFC'
     struct.pack_into('<I', h, fh + 0x14, 2)
     struct.pack_into('<QQ', h, fh + 0x18, 0, len(romfs))
-    nca = xts(bytes(h[:0x400]), 0) + xts(bytes(h[0x400:]), 2) + romfs
+    return xts(bytes(h[:0x400]), 0) + xts(bytes(h[0x400:]), 2) + romfs
 
+
+def write_keys(keys):
+    os.makedirs(keys, exist_ok=True)
+    with open(os.path.join(keys, 'prod.keys'), 'w') as f:
+        f.write('header_key = ' + HEADER_KEY.hex() + '\n')
+
+
+def main():
+    out, keys, tid = sys.argv[1], sys.argv[2], int(sys.argv[3], 16)
+    nca = control_nca(tid, sys.argv[4:])
     name = b'00000000000000000000000000000001.nca\0'
     name += bytes(-len(name) % 16)
     pfs = b'PFS0' + struct.pack('<III', 1, len(name), 0) + struct.pack('<QQII', 0, len(nca), 0, 0) + name + nca
@@ -115,9 +125,8 @@ def main():
         os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, 'wb') as f:
         f.write(pfs)
-    os.makedirs(keys, exist_ok=True)
-    with open(os.path.join(keys, 'prod.keys'), 'w') as f:
-        f.write('header_key = ' + HEADER_KEY.hex() + '\n')
+    write_keys(keys)
 
 
-main()
+if __name__ == '__main__':
+    main()
