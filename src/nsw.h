@@ -1,4 +1,5 @@
-// Nintendo Switch dump metadata reader (.nsp, .xci best-effort).
+// Nintendo Switch dump metadata reader (.nsp, .xci best-effort, and their compressed forms
+// .nsz and .xcz: the same containers, in which the big NCAs are stored as zstd-compressed .ncz).
 // Reads title name, publisher, display version, title ID and icon using the
 // user's own prod.keys / title.keys. Only positional reads; a call touches a few
 // hundred KB of the dump.
@@ -24,7 +25,21 @@ struct Title {
     std::vector<Names> all;
     std::vector<int> iconLangs;
     int iconLang = -1;
+    // What PackedKind says of the dump.
+    int packed = 0;
 };
+
+// A file name that is a dump's: .nsp, .xci, .nsz, .xcz, in any case. The one list of the file
+// types NSW-Home looks for.
+bool IsDumpName(const std::wstring& name);
+// The compressed ones of those: .nsz and .xcz.
+bool IsPackedName(const std::wstring& name);
+// Whether the dump holds compressed NCAs (.ncz entries), and of which kind: 0 none (or the file
+// cannot be read), 1 compressed by blocks, or in a way that cannot be told, 2 at least one is a
+// single zstd stream ("solid", what the nsz tool writes for an .nsz unless told otherwise).
+// Emulators differ in which they open. Needs no keys and decompresses nothing: per .ncz it reads
+// the 16 bytes that begin its section table and the 8 that follow the table. Never throws.
+int PackedKind(const std::wstring& file);
 
 // NACP index of a language by its name ("AmericanEnglish", "Spanish"...), -1 if unknown.
 int LanguageIndex(const char* name);
