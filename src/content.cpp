@@ -2,6 +2,7 @@
 #include "content.h"
 #include "nsw.h"
 #include "nsw_core.h"
+#include "nupnx.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -636,7 +637,7 @@ void LoadCacheLocked() {
         // (A compressed dump kept without its kind: read again.)
         if (!e.get("packed") && nsw::IsPackedName(d.file)) continue;
         d.packed = static_cast<int>(NumU64(e.get("packed")));
-        if (d.packed > 2) d.packed = 0;
+        if (d.packed > nupnx::kNx) d.packed = 0;
         if (const J* ms = e.get("metas"))
             for (const J& m : ms->a) {
                 Meta x;
@@ -858,6 +859,29 @@ bool Probe(const std::wstring& file, const std::wstring& keysDir, Dump& out) {
     d.file = file;
     d.size = size;
     d.mtime = mtime;
+    // A NUP or NX container (told by its first bytes, whatever its name): no keys, and the
+    // game, its updates and its DLC are all in the one file, each listed with the game's id.
+    if (const int box = nupnx::Sniff(file)) {
+        nsw::Title t;
+        nupnx::Info info;
+        if (nupnx::Read(file, {}, t, info, d.error)) {
+            for (const nupnx::Package& part : info.packages) {
+                Meta m;
+                m.type = part.kind == 0 ? kGame : part.kind == 1 ? kUpdate : kDlc;
+                m.id = part.kind == 2 && part.id ? part.id : info.id;
+                m.app = info.id;
+                m.version = part.version;
+                m.display = part.display;
+                d.metas.push_back(m);
+            }
+        }
+        d.packed = box;
+        std::lock_guard<std::mutex> g(cacheLock);
+        cache[key] = d;
+        cacheDirty = true;
+        out = d;
+        return d.error.empty();
+    }
     try {
         ProbeImpl(file, keysDir, d);
     } catch (const nsw::core::Fail& f) {

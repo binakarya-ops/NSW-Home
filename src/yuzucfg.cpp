@@ -241,13 +241,14 @@ const std::vector<Setting>& Settings(const std::string& emulatorId) {
     if (it != lists.end()) return it->second;
     std::vector<Setting>& v = lists[emulatorId];
     Common(v);
-    const bool edenBased = emulatorId == "eden" || emulatorId == "suyu" || emulatorId == "lichii";
+    const bool edenBased = emulatorId == "eden" || emulatorId == "suyu" || emulatorId == "lichii" || emulatorId == "eglantine";
     if (edenBased) {
         // Eden's ResolutionSetup (settings_enums.h): thirteen steps from a
         // quarter to eight times, 3 = original. Suyu v0.1.4 is built from
         // Eden's tree and its own file has the same default (3). So is Lichii
         // (its settings_enums.h has the same lists for all of these; none of
-        // its own files has been seen, and a key a file lacks is not offered).
+        // its own files has been seen, and a key a file lacks is not offered),
+        // and Eglantine, which Lichii builds on (the same lists again).
         v.push_back({"Renderer.resolution_setup", ryucfg::kPantallas, L"Resolución",
                      L"Multiplica la resolución a la que se dibuja el juego.", Kind::Choice, Type::Int,
                      {{"1", L"×0,5 (360p/540p)"},

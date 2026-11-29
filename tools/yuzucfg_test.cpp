@@ -122,7 +122,7 @@ int wmain(int argc, wchar_t** argv) {
     {
         const ryucfg::Setting* mode = yuzucfg::Find(emu, "System.sound_index");
         Check(mode != nullptr && mode->choices.size() == 3, "the sound mode is in the table with its three modes");
-        const bool edenBased = emu == "eden" || emu == "suyu" || emu == "lichii";
+        const bool edenBased = emu == "eden" || emu == "suyu" || emu == "lichii" || emu == "eglantine";
         if (mode) Check(mode->verified == edenBased, "the sound mode is only offered for Eden-based emulators");
         if (mode && yuzucfg::Available(*mode)) {
             const std::string was = yuzucfg::Get("System.sound_index");
