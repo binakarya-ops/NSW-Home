@@ -182,6 +182,7 @@ struct ListPage {
     float catScroll = -1;        // left column; -1 = place it without moving
     int sub = 0;                 // the tile within a line of user tiles
     float over = -1, overFrom = 0; // reading on below the last row: where the page has been moved to
+    bool overWheel = false;        // that reading on came from the wheel or a drag, with the focused row maybe out of view
 };
 ListPage settings, options;
 std::string optionsGame;
@@ -4609,6 +4610,20 @@ int NextRow(const std::vector<Row>& rows, int from, int d) {
     return -1;
 }
 
+// Where the page rests with row `r` focused, coming from scroll `from`: the
+// row brought wholly into view.
+float RowScroll(const std::vector<Row>& rows, const std::vector<RowBox>& box, int r, float view, float most, float from) {
+    float target = from;
+    const float top = box[r].y - from, fh = box[r].fh;
+    if (top < 0) target = box[r].y - (r > 0 && rows[r - 1].heading ? box[r - 1].h : 0);
+    if (top + fh > view) target = box[r].y + fh - view;
+    // The first row brings whatever stands above it back with it,
+    // and the last one whatever follows it, as far as it fits.
+    if (NextRow(rows, r, 1) < 0 && most <= box[r].y) target = most;
+    if (NextRow(rows, r, -1) < 0 && box[r].y + fh <= view) target = 0;
+    return target;
+}
+
 // -- row widgets --
 
 // Colours sampled on walkthrough.mp4 (144-157 s, dark theme). Settings was
@@ -5189,13 +5204,7 @@ void DrawListBody(ListPage& p, float dt, const ListLay& L, bool cursor, Color li
             // Reading on past the last row (see ListButton).
             target = (std::min)(most, p.over);
         } else if (p.row >= 0 && p.row < nr) {
-            float top = box[p.row].y - target, fh = box[p.row].fh;
-            if (top < 0) target = box[p.row].y - (p.row > 0 && rows[p.row - 1].heading ? box[p.row - 1].h : 0);
-            if (top + fh > view) target = box[p.row].y + fh - view;
-            // The first row brings whatever stands above it back with it,
-            // and the last one whatever follows it, as far as it fits.
-            if (NextRow(rows, p.row, 1) < 0 && most <= box[p.row].y) target = most;
-            if (NextRow(rows, p.row, -1) < 0 && box[p.row].y + fh <= view) target = 0;
+            target = RowScroll(rows, box, p.row, view, most, target);
         } else {
             target = 0;
         }
@@ -5222,6 +5231,7 @@ void DrawListBody(ListPage& p, float dt, const ListLay& L, bool cursor, Color li
             p.over = -1;
             if (to < 0) {
                 p.over = p.overFrom = v;
+                p.overWheel = true;
             } else if (to != p.row) {
                 p.row = to;
                 p.inRows = true;
@@ -5406,18 +5416,38 @@ void ListButton(ListPage& p, Btn b) {
             // down: the page moves instead of the cursor.
             const ListLay L = s2 && &p == &options ? PanelLay() : LL();
             float total = 0;
-            LayRows(rows, L, total);
-            const float most = (std::max)(0.0f, total - (L.bottom - L.rowY0 - 14));
+            const std::vector<RowBox> box = LayRows(rows, L, total);
+            const float view = L.bottom - L.rowY0 - 14, most = (std::max)(0.0f, total - view);
+            // Where the page is going for this row, not where it has got to
+            // so far: a Down pressed while the page still glides to the last
+            // row is not a Down past it.
+            // Same start as DrawListBody: on the second console the glide's
+            // destination, so the page never jumps back on that Down.
+            const float from = s2 && listGlide.t0 >= 0 ? listGlide.to : p.scroll;
+            const float rest = p.row >= 0 && p.row < nr ? (std::max)(from, RowScroll(rows, box, p.row, view, most, from)) : from;
+            bool step = true;
             if (d < 0 && p.over >= 0) {
+                // Back up the text read below the last row; the press that
+                // gets back to the row goes on to the row above (issue #21:
+                // the first Up seemed to do nothing). After the wheel or a
+                // drag the focused row may be out of view: that press only
+                // brings it back.
                 p.over -= 150;
-                if (p.over <= p.overFrom) p.over = -1;
                 Touch();
+                if (p.over > p.overFrom + 1) step = false;
+                else {
+                    if (p.overWheel) step = false;
+                    p.over = -1;
+                }
+            }
+            if (p.over < 0) p.overWheel = false;
+            if (!step) {
             } else if (n >= 0) {
                 p.row = n;
                 p.over = -1;
                 PlaySfx(Sfx::Move);
-            } else if (d > 0 && (p.over >= 0 ? p.over : p.scroll) < most - 1) {
-                if (p.over < 0) p.over = p.overFrom = p.scroll;
+            } else if (d > 0 && (p.over >= 0 ? p.over : rest) < most - 1) {
+                if (p.over < 0) p.over = p.overFrom = rest, p.overWheel = false;
                 p.over = (std::min)(most, p.over + 150);
                 Touch();
             } else {
@@ -19871,6 +19901,9 @@ std::string DebugState() {
                     " running=" + (runningId.empty() ? std::string("-") : runningId) + " dialog=" + (dlg.open ? "1" : "0") +
                     " order=";
     for (size_t i = 0; i < games.size(); i++) s += (i ? "," : "") + games[i].id;
+    // The settings and options pages: section, row, whether reading on below the last row.
+    s += " set=" + std::to_string(settings.cat) + "," + std::to_string(settings.row) + "," + (settings.over >= 0 ? "1" : "0") +
+         " opt=" + std::to_string(options.cat) + "," + std::to_string(options.row) + "," + (options.over >= 0 ? "1" : "0");
     return s;
 }
 
