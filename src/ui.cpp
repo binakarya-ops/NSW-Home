@@ -4257,7 +4257,7 @@ const ListPage* catFor = nullptr;
 // Said, in the console's dialog, by every console option that leads to a page
 // nobody captured and that has nothing to act on in a PC.
 const wchar_t* const kOnlyConsole = L"Esta función solo está disponible en la consola.";
-const wchar_t* const kNSWHomeVersion = L"0.3.5";
+const wchar_t* const kNSWHomeVersion = L"0.3.6";
 
 void Notice() {
     Info(kOnlyConsole);
