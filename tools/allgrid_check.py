@@ -16,7 +16,9 @@
           - any other outline is the one the cursor just left, fading on that
             same tile for at most three frames: never an outline on a third tile,
             and never one left behind on the screen while the grid scrolls;
-          - second style: the name's balloon is by the selected tile.
+          - second style: the name's balloon is by the selected tile;
+          - first style: the grid still glides (eased) after a single move, rather
+            than jumping most of the way in the move's first frame.
         Prints one line per failing frame and a summary; exits 1 on a failure.
 """
 import colorsys, json, os, sys
@@ -97,6 +99,7 @@ def check(folder, s, dark, n, script):
     worst_other = 0.0
     least_sel, most_other = 1e9, 0.0
     seen_ghost = 0
+    scroll = []  # the grid's scroll position in each frame (None: not found)
     for f, name in enumerate(frames):
         im = np.asarray(Image.open(os.path.join(folder, name)).convert("RGB")).astype(np.int32)
         if f > 0 and sel[f] != sel[f - 1]:
@@ -125,6 +128,9 @@ def check(folder, s, dark, n, script):
         # Every row's place from the rows found (they are `step` apart).
         if row_top:
             base = float(np.median([t - r * step for r, t in row_top.items()]))
+            scroll.append(L["y0"] - base)
+        else:
+            scroll.append(None)
         # The page's ground: down the gap between the third and fourth columns.
         gx = int((L["x0"] + 3 * step - L["gap"] / 2) * SCALE)
         bg = np.median(im[int(top_px) + 4:int(bot_px) - 4, gx], axis=0)
@@ -183,6 +189,25 @@ def check(folder, s, dark, n, script):
         if problems:
             fails += 1
             print("  frame %3d (selected %d): %s" % (f, cur + 1, "; ".join(problems)))
+    if s == 1:
+        # A single move's scroll (one that settles before the next move comes): the first frame
+        # covers under 60 % of the way, as an ease would (Smooth: about a quarter a frame).
+        move_frames = [f for f in range(1, len(sel)) if sel[f] != sel[f - 1]] + [len(sel)]
+        for a, nxt in zip(move_frames, move_frames[1:]):
+            seg = scroll[a - 1:nxt]
+            if any(v is None for v in seg) or len(seg) < 3 or abs(seg[-1] - seg[-2]) > 0.3:
+                continue  # (a held key's repeat: the next move comes while the grid still glides)
+            total = seg[-1] - seg[0]
+            if abs(total) < 20:
+                continue
+            first = seg[1] - seg[0]
+            frac = first / total
+            moving = sum(1 for i in range(1, len(seg)) if abs(seg[i] - seg[i - 1]) > 0.7)
+            print("  scroll after the move at frame %d: %.0f units, %.0f %% in its first frame, %d frames moving" %
+                  (a, total, 100 * frac, moving))
+            if frac > 0.6 or moving < 4:
+                fails += 1
+                print("  frame %3d: the grid jumps instead of gliding (%.0f %% of %.0f units at once)" % (a, 100 * frac, total))
     print("  outline strength: selected tile at least %.0f, any other tile at most %.0f" % (least_sel, most_other))
     print("  %d frames, %d moves, %d frames with the old outline fading on its own tile, %d bad frames" %
           (len(frames), sum(1 for f in range(1, len(sel)) if sel[f] != sel[f - 1]), seen_ghost, fails))

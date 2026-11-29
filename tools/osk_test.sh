@@ -34,8 +34,12 @@ for style in 1 2; do
   expect "the pad alone: erased with Y, typed (capital Ñ with L, ú on the accents' set with R, a space with X), A on Aceptar" "$(run $style 400 "$erase7,$s")" "Ñandú 2"
   s=$(plan "Eva" 30 PLUS)
   expect "accepted with +" "$(run $style 200 "$erase7,$s")" "Eva"
-  s=$(plan "Zoe" 30 B)
-  expect "typed, then backed out of with B: nothing saved" "$(run $style 200 "$erase7,$s")" "Jugador"
+  s=$(plan "Zoe" 30 B+)
+  expect "typed, then B once and +: B erased the last letter typed, the box stayed open" "$(run $style 200 "$erase7,$s")" "Zo"
+  s=$(plan "Zoe" 30 B4)
+  expect "typed, then B four times: three letters erased, the fourth backs out, nothing saved" "$(run $style 200 "$erase7,$s")" "Jugador"
+  expect "nothing typed (two letters erased with Y), B: backs out at once" "$(run $style 60 "Y@2,Y@6,B@10,PLUS@16")" "Jugador"
+  expect "two letters typed on the computer's keyboard, then B and Enter: B erased the last" "$(run $style 60 "CHAR:q@2,CHAR:r@4,B@8,ENTER@12")" "Jugadorq"
   expect "A as the entry opens (on Aceptar), after two letters erased with Y: taken as it is" "$(run $style 60 "Y@2,Y@6,A@12")" "Jugad"
   s=$(plan "abcdefghijkl" 30 A)
   expect "twelve letters into a nickname of ten: the first ten" "$(run $style 400 "$erase7,$s")" "abcdefghij"

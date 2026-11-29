@@ -4,7 +4,8 @@
     python tools/osk_test.py plan "<text>" <first frame> [accept: A|PLUS|B]
         prints the script: the buttons that type <text> from where the keyboard opens (on
         "Aceptar", small letters, the letters' set), one every 4 frames, then the accept
-        (A: walk to "Aceptar" and press it; PLUS: press +; B: back out)
+        (A: walk to "Aceptar" and press it; PLUS: press +; B, or Bn: press B once or n times,
+        each erasing a letter typed, the one after them backing out; B+: B, then +)
     python tools/osk_test.py name <config.json>
         prints the first user's nickname
 """
@@ -105,8 +106,15 @@ def plan(text, first, accept):
         p.press("A")
     elif accept == "PLUS":
         p.press("PLUS")
+    elif accept.startswith("B"):  # B, Bn (n presses of B), B+ (B, then +)
+        if accept == "B+":
+            p.press("B")
+            p.press("PLUS")
+        else:
+            for _ in range(int(accept[1:] or 1)):
+                p.press("B")
     else:
-        p.press("B")
+        raise SystemExit("unknown accept %r" % accept)
     return ",".join("%s@%d" % (s, first + 4 * i) for i, s in enumerate(p.steps)), first + 4 * len(p.steps)
 
 
