@@ -56,7 +56,7 @@ sounds, font and wording are read from your firmware at run time (nothing is cop
 | Family | Emulators | Notes |
 |---|---|---|
 | Ryujinx | Ryujinx 1.1.x, Ryubing, Kenji-NX | Online play with friends: Ryubing and Kenji-NX only |
-| yuzu | Eden, Suyu, Citron, Lichii | Lichii: recognised and set up from its source; not yet tried with the program itself |
+| yuzu | Eden, Suyu, Citron, Lichii, Eglantine | Lichii and Eglantine: recognised and set up from their source; not yet tried with the programs themselves |
 
 Several installs of the same emulator (a stable and a nightly build, say) can be added side by side
 in Settings > NSW-Home > Add Emulator…, each with a name of its own, and chosen per game. A program
@@ -79,6 +79,7 @@ Not every emulator opens compressed dumps, so a game is only started with one th
 |---|---|
 | Lichii | Yes (files compressed in one stream, the `nsz` tool's default for `.nsz`: build 228 or later) |
 | Eden | Only files compressed in blocks (`nsz -B`, and the default for `.xcz`), and only in builds made after 26 October 2026; the stable 0.2.1 opens none |
+| Eglantine | Only files compressed in blocks |
 | Ryujinx, Ryubing, Kenji-NX, Suyu, yuzu | No |
 | Citron, Sudachi, programs added by hand | Not known: NSW-Home lets them try |
 
@@ -87,6 +88,39 @@ another emulator you have that does; the emulators' rows in the game's options c
 note. Compressed updates and DLC are left out for the emulators that cannot read them. If a game
 is in your folders both plain and compressed it is listed once, and the plain file is the one
 started. Decompressing a file (with the tool that made it) makes it work everywhere.
+
+### NUP and NX files
+
+Two newer kinds of file are looked for as well: `.nup` ([NUP](https://github.com/a55uka/nup)) and
+`.nx` ([NXFormat](https://github.com/fab918/nxformat)). Each is a container for a dump that has
+already been decrypted, of a Switch or a Switch 2 game, and one file can hold the game together
+with its updates and its DLC. They need no keys: such games are listed with their title, icon and
+version even when no console keys are set up. A file is told by its content, not by its name
+(`.nx` is used by other things too), so another kind of file that happens to be called `.nx` is
+left alone.
+
+| Emulator | `.nup` | `.nx` |
+|---|---|---|
+| Lichii | Yes | Yes |
+| Eglantine | Yes | No |
+| Eden, Ryujinx, Ryubing, Kenji-NX, Suyu, yuzu | No | No |
+| Citron, Sudachi, programs added by hand | Not known: NSW-Home lets them try | Not known |
+
+The same rule applies as for compressed dumps: a game is only started with an emulator that opens
+its file, and NSW-Home says so and offers another one otherwise. The updates and DLC inside such a
+file are loaded by the emulator itself, so the game's Update Data and DLC pages only say what the
+file holds and its version: nothing is chosen there, and loose update or DLC files are not offered
+for such a game. A game that is in your folders in several forms is listed once; the file started
+is the plain dump if there is one, then the compressed one, then the `.nup`, then the `.nx`.
+(Without console keys a plain dump cannot be read, so it cannot be matched with its container and
+both show.)
+
+What is not verified: the readers were written from the two formats' specifications and tried
+only with made-up files written from those same specifications, never with a real dump, and
+neither Lichii nor Eglantine has been run. The table comes from reading the emulators' source in
+November 2026 (Lichii, Eglantine and Eden that day; the others as read for compressed dumps).
+Files from the NUP reference packer that number their metadata one too low are read as well. An
+`.nx` file with more than one game in it shows as its first game only.
 
 ## Features
 
