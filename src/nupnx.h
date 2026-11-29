@@ -40,6 +40,11 @@ struct Package {
     uint64_t id = 0;        // its title id (a DLC's own; 0 when the file does not give it)
     uint32_t version = 0;   // the number the dump gave, as it is
     std::wstring display;   // "1.2.0" when the file has it for this package
+    // An update the game starts from with no base in the file (issue #27), as Lichii boots it:
+    // a NUP update with an ExeFS of its own (the packer drops an empty base/ and marks such
+    // updates standalone_update), an NX update or standalone-update snapshot of a primary
+    // program (every NX snapshot is a complete view of the game, its §8).
+    bool standalone = false;
 };
 
 struct Info {

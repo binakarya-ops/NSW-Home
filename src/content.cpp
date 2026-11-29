@@ -642,6 +642,9 @@ void LoadCacheLocked() {
         // that does not know them, 0.2.0 among them: read again, or the container's updates
         // and DLC would be offered to other dumps of the game.)
         if (nupnx::IsName(d.file) && d.packed != nupnx::kNup && d.packed != nupnx::kNx) continue;
+        // (A container read before updates that start on their own were told apart, 0.3.x up
+        // to issue #27: read again, or such a game would stay out of the library.)
+        if ((d.packed == nupnx::kNup || d.packed == nupnx::kNx) && NumU64(e.get("boxv")) < 2) continue;
         if (const J* ms = e.get("metas"))
             for (const J& m : ms->a) {
                 Meta x;
@@ -652,6 +655,7 @@ void LoadCacheLocked() {
                 x.display = StrW(m.get("display"));
                 if (const J* v = m.get("nca")) x.nca = v->s;
                 if (const J* v = m.get("ncaTitle")) ParseHex16(v->s, x.ncaTitle);
+                x.standalone = NumU64(m.get("standalone")) != 0;
                 d.metas.push_back(x);
             }
         cache[kv.first] = d;
@@ -876,6 +880,7 @@ bool Probe(const std::wstring& file, const std::wstring& keysDir, Dump& out) {
                 m.app = info.id;
                 m.version = part.version;
                 m.display = part.display;
+                m.standalone = part.standalone;
                 d.metas.push_back(m);
             }
         }
@@ -939,9 +944,11 @@ void SaveCache() {
             x.o.emplace_back("display", J::str(ToUtf8(m.display)));
             x.o.emplace_back("nca", J::str(m.nca));
             x.o.emplace_back("ncaTitle", J::str(Hex16(m.ncaTitle)));
+            if (m.standalone) x.o.emplace_back("standalone", J::num("1"));
             ms.a.push_back(x);
         }
         e.o.emplace_back("metas", ms);
+        if (d.packed == nupnx::kNup || d.packed == nupnx::kNx) e.o.emplace_back("boxv", J::num("2"));
         doc.o.emplace_back(kv.first, e);
     }
     std::string out;
@@ -954,7 +961,7 @@ void SaveCache() {
 bool AddOnOnly(const Dump& d) {
     if (d.metas.empty()) return false;
     for (const Meta& m : d.metas)
-        if (m.type == kGame) return false;
+        if (m.type == kGame || (m.type == kUpdate && m.standalone)) return false;
     return true;
 }
 

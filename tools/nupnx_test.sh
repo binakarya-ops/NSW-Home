@@ -187,7 +187,7 @@ fi
 
 echo "2. a folder of such files is searched, with no console keys at all"
 conf set/good ryujinx
-scan scan_good all
+NSWHOME_LOG=1 scan scan_good all
 expect "full.nup" "$(lib full.nup titleId) | $(lib full.nup name) | $(lib full.nup publisher) | $(lib full.nup version) | $(lib full.nup packed) | $(lib full.nup error)" "$N1 | Juego Completo | Pub Full | 1.0.0 | 3 | "
 expect "full.nx" "$(lib full.nx titleId) | $(lib full.nx name) | $(lib full.nx publisher) | $(lib full.nx version) | $(lib full.nx packed) | $(lib full.nx error)" "$X1 | NX Completo | Pub NX | 1.0.0 | 4 | "
 expect "id-zero.nup: listed by its title, and no icon file written under an empty id" "$(lib id-zero.nup name) | $(lib id-zero.nup titleId) | $(ls -a "$T/data/icons" | grep -c '^\.jpg$')" "Zero Id |  | 0"
@@ -198,7 +198,19 @@ expect "source-name.nup: the name of the dump it was made from" "$(lib source-na
 expect "bundle.nup, bundle.nx: the version of the newest content inside" "$(lib bundle.nup version) | $(lib bundle.nx version)" "1.2.0 | 1.1.0"
 expect "the library lists full.nup" "$(listed $N1 ryujinx)" "Juego Completo ($N1)"
 expect "... and bundle.nx" "$(listed $X2 ryujinx)" "Bundle NX ($X2)"
-expect "update-only.nup holds no game: read, and not listed" "$(lib update-only.nup name) | $(listed $N9 ryujinx)" "Only Update | (not listed)"
+# Issue #27: updates that start without a base are games (Lichii boots them); a patch alone is not.
+expect "update-only.nup (standalone) is listed" "$(lib update-only.nup name) | $(listed $N9 ryujinx)" "Only Update | Only Update ($N9)"
+expect "an update with its own ExeFS and DLC, name off ASCII, is listed" "$(listed 0400f00000110000 ryujinx)" "Pokémon Pokopia (0400f00000110000)"
+expect "an NX of an update alone and a standalone-update NX are listed" "$(listed 0400f100000d0000 ryujinx) | $(listed 0400f100000e0000 ryujinx)" "Mario Kart World (0400f100000d0000) | Standalone NX (0400f100000e0000)"
+expect "patch-only.nup holds no game: read, and not listed" "$(lib patch-only.nup name) | $(listed 0400f00000120000 ryujinx)" "Patch Only | (not listed)"
+expect "exefs-patch.nup (an ExeFS, no standalone mark) is no game" "$(listed 0400f00000130000 ryujinx)" "(not listed)"
+expect "a base beats a standalone update of its id that sorts first (NUP, NX)" "$(listed 0400f00000140000 ryujinx) | $(listed 0400f100000f0000 ryujinx)" "Twin Base (0400f00000140000) | Twin NX Base (0400f100000f0000)"
+SL="$T/data/scan.log"
+has "scan.log: one line per file" "$(cat "$SL" 2>/dev/null)" "patch-only.nup | nup | skipped: updates/DLC only"
+has "scan.log: an added container" "$(cat "$SL" 2>/dev/null)" "| nx | added: title id 0400f100000d0000, version 1.8.0, \"Mario Kart World\""
+has "scan.log: the standalone update is the duplicate" "$(cat "$SL" 2>/dev/null)" "Twin + Update 1.0.1.nup | nup | skipped: duplicate of "
+has "scan.log: summary" "$(cat "$SL" 2>/dev/null)" "summary | "
+
 expect "icons: the default one (the menu is in Spanish), as the file has it" "$(icon $N1) $(iconkind $N1) | $(icon $X1) $(iconkind $X1)" "FDEF ffd8fffe | XFDEF ffd8fffe"
 expect "a PNG icon is kept as PNG" "$(icon $N7) $(iconkind $N7) | $(icon $XPNG) $(iconkind $XPNG)" "PNGDEF 89504e47 | XPNG 89504e47"
 cp "$LIB" "$T/lib_first.json"
@@ -224,7 +236,8 @@ expect "back in Spanish" "$(lib full.nup name) | $(icon $N1) | $(lib tags.nup na
 
 echo "4. damaged files, and the wrong content under the right name"
 conf set/bad ryujinx
-scan scan_bad all; expect "exit code" "$?" "0"
+NSWHOME_LOG=1 scan scan_bad all; expect "exit code" "$?" "0"
+has "scan.log: a damaged container is listed as unreadable" "$(cat "$T/data/scan.log" 2>/dev/null)" "added, unreadable ("
 expect "a table of contents that does not match its hash" "$(lib toc-hash.nup error) | $(lib toc-hash.nup name) | $(lib toc-hash.nup packed)" "BAD_FORMAT | toc-hash | 3"
 expect "a file cut short" "$(lib cut.nup error) | $(lib cut.nx error)" "BAD_FORMAT | BAD_FORMAT"
 expect "a later version of each format" "$(lib version-2.nup error) | $(lib minor-9.nx error) | $(lib minor-9.nx packed)" "UNSUPPORTED | UNSUPPORTED | 4"

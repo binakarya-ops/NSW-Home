@@ -314,6 +314,17 @@ or `software` forces one way of drawing, which helps on PCs with several graphic
 virtual display (Moonlight, Parsec, virtual display drivers). `NSW-Home.exe --version` prints the
 version.
 
+**A game is missing from the library.** With `NSWHOME_LOG` set (any value) every search of the
+game folders also writes `scan.log` in the data folder: one line per file found (path, kind,
+outcome), then a summary. A file is either `added` (title id, version, name and whether the name
+came from the dump or the file name; `added, unreadable (<code>)` when the dump could not be
+read, still listed by its file name) or `skipped` with the reason: not a NUP or NX container,
+updates/DLC only, a title id that is an update or DLC, or a duplicate of an earlier file of the
+same game (named). The log is rewritten on each search, stays under 1 MiB, and holds paths,
+title ids, versions and names only, nothing of your keys. The paths include your folder names (often your Windows user name): look the log over before you attach it to an issue. A NUP or NX file of a game's updates
+without its base (a dump whose base was empty) is listed as a game when the update starts on its
+own, as Lichii does: a NUP update with its own ExeFS or marked standalone, an NX update snapshot.
+
 ## Privacy
 
 NSW-Home sends nothing over the network until you turn something on: friends (after a consent
