@@ -1322,6 +1322,19 @@ std::vector<bool> ConnectedPads() {
 bool ProgramInfo(const std::wstring&, std::wstring&, const std::wstring&) {
     return false;
 }
+// Microsoft Store apps are a Windows thing: none here, and the entry is not shown.
+bool StoreAppsSupported() {
+    return false;
+}
+bool StoreAppInstalled(const std::wstring&) {
+    return false;
+}
+std::vector<StoreApp> ListStoreApps() {
+    return {};
+}
+bool StoreAppIcon(const StoreApp&, const std::wstring&) {
+    return false;
+}
 
 // ---- entry ----------------------------------------------------------------
 
