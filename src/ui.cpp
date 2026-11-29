@@ -36,6 +36,9 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#if defined(_WIN32)
+#include <tlhelp32.h>
+#endif
 
 using namespace gfx;
 
@@ -6975,9 +6978,316 @@ void ScCloudMenu() {
     });
 }
 
-// Transferir datos de guardado: where the current user's saves are, and a
-// copy of just that user's when the emulator's files say whose is whose.
+// Transferir datos de guardado (issue #25): a COPY of one game's save from one
+// emulator's profile to another's, in the same emulator or across the two
+// families (emudata.h: CopyGameSave). The target's save is backed up in
+// NSW-Home's data folder first (<data>\save-backups) and can be put back from
+// here. Refused while one of the emulators involved is running.
+
+std::wstring ScBackupsDir() {
+    return DataDir() + L"\\save-backups";
+}
+
+// The programs running now, by their full path where it can be read.
+std::vector<std::wstring> ScProcessImages() {
+    std::vector<std::wstring> out;
+#if defined(_WIN32)
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return out;
+    PROCESSENTRY32W e = {sizeof e};
+    for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
+        std::wstring path = e.szExeFile;
+        if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID)) {
+            wchar_t b[1024];
+            DWORD n = ARRAYSIZE(b);
+            if (QueryFullProcessImageNameW(h, 0, b, &n)) path.assign(b, n);
+            CloseHandle(h);
+        }
+        out.push_back(path);
+    }
+    CloseHandle(snap);
+#elif defined(__linux__) && !defined(__ANDROID__)
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it("/proc", ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code le;
+        const std::filesystem::path exe = std::filesystem::read_symlink(it->path() / "exe", le);
+        if (!le) out.push_back(exe.wstring());
+    }
+#endif
+    return out;
+}
+
+// Whether a program of the emulators keeping their data in `r` is running; `who`: its name.
+// A test run looks for the configured programs themselves only, never for the PC's own emulators.
+bool ScEmuRunning(const emudata::Root& r, std::wstring& who) {
+    auto norm = [](std::wstring s) {
+        for (wchar_t& c : s) c = c == L'/' ? L'\\' : static_cast<wchar_t>(towlower(c));
+        return s;
+    };
+    auto leaf = [](const std::wstring& s) {
+        const size_t at = s.find_last_of(L'\\');
+        return at == std::wstring::npos ? s : s.substr(at + 1);
+    };
+    const bool safe = ScSafe();
+    std::vector<std::pair<std::string, std::wstring>> exes;
+    for (const auto& e : cfg.emulators) {
+        bool there = e.first == r.emu;
+        if (!there && !safe) {
+            const EmuStatus st = EmuInfo(e.first);
+            there = st.found && ScLower(st.dataDir) == ScLower(r.dir);
+        }
+        if (there) exes.push_back({e.first, norm(e.second)});
+    }
+    // Forks NSW-Home has not been told of can share the same data folder (a
+    // yuzu fork on %APPDATA%\yuzu, say): their usual program names count too.
+    std::vector<std::wstring> family;
+    if (!safe) {
+        if (r.family == 'r') family = {L"ryujinx.exe", L"ryujinx"};
+        else
+            for (const wchar_t* n : {L"yuzu", L"yuzu-cmd", L"eden", L"citron", L"sudachi", L"suyu", L"torzu", L"lichii", L"eglantine"}) {
+                family.push_back(std::wstring(n) + L".exe");
+                family.push_back(n);
+            }
+    }
+    if (exes.empty() && family.empty()) return false;
+    for (const std::wstring& image : ScProcessImages()) {
+        const std::wstring p = norm(image);
+        for (const auto& x : exes)
+            if (p == x.second || (!safe && leaf(p) == leaf(x.second))) {
+                who = EmuLabel(x.first);
+                return true;
+            }
+        if (std::find(family.begin(), family.end(), leaf(p)) != family.end()) {
+            who = EmuLabel(r.emu);
+            return true;
+        }
+    }
+    return false;
+}
+
+// True (and said) when the copy must wait: a game open, or the emulator running.
+bool ScXferBusy(const std::vector<emudata::Root>& roots) {
+    if (ScGameOpen()) return true;
+    for (const emudata::Root& r : roots) {
+        std::wstring who;
+        if (!ScEmuRunning(r, who)) continue;
+        Info(L"Cierra " + who + L" antes de copiar datos de guardado.\nPodría estar escribiendo en ellos.");
+        return true;
+    }
+    return false;
+}
+
+// The copy runs beside the menu under Settings' busy box. From a game's options
+// (whose page that box cannot stand on) it runs at once: a save is small.
+void ScXferRun(const std::wstring& text, std::function<void()> work, std::function<void()> after) {
+    if (stack.back() == Scr::Settings || stack.back() == Scr::Extra) {
+        ScRun(text, std::move(work), std::move(after));
+        return;
+    }
+    work();
+    after();
+}
+
+// One profile of one emulator and its save of the game in hand.
+struct ScXferSave {
+    emudata::Root root;
+    std::string profile;
+    std::wstring name;
+    emudata::GameSave save;
+    std::string err; // FindGameSave's
+};
+
+std::wstring ScXferWho(const ScXferSave& s) {
+    return EmuLabel(s.root.emu) + L"  ·  " + (s.name.empty() ? std::wstring(L"?") : s.name);
+}
+
+std::wstring ScXferWhat(const emudata::GameSave& g) {
+    return ScSize(g.bytes) + (g.changed.empty() ? std::wstring() : L", " + g.changed);
+}
+
+std::wstring ScProfileName(const std::string& emu, const std::string& id) {
+    for (const FreeProfile& p : EmuProfileList(emu))
+        if (ScLower(Widen(p.id)) == ScLower(Widen(id))) return p.name;
+    return {};
+}
+
+// Every profile of every emulator, with its save of `title` (found or not).
+std::vector<ScXferSave> ScXferSpots(const std::string& title) {
+    std::vector<ScXferSave> out;
+    for (const emudata::Root& r : ScRoots(false))
+        for (const FreeProfile& p : EmuProfileList(r.emu)) {
+            std::string err;
+            ScXferSave s{r, p.id, p.name, emudata::FindGameSave(r, title, p.id, err), {}};
+            s.err = err;
+            out.push_back(s);
+        }
+    return out;
+}
+
+void ScXferReport(const emudata::Outcome& o, const std::wstring& done) {
+    const std::wstring kept = o.where.empty() ? std::wstring() : L"\n\nCopia de seguridad de los datos anteriores:\n" + o.where;
+    if (o.ok) Info(done + kept);
+    else if (o.error == "NEEDS_LAUNCH")
+        Info(L"Este perfil de Ryujinx todavía no tiene datos de este programa.\n"
+             L"Inícialo una vez con este perfil en el emulador para que los cree, y vuelve a intentarlo.");
+    else if (o.error == "SAME") Info(L"El origen y el destino son los mismos datos. No se ha cambiado nada.");
+    else if (o.error == "NO_INDEX") Info(L"El índice de partidas de Ryujinx no se puede leer. No se ha cambiado nada.");
+    else if (o.error == "TWICE")
+        Info(L"El índice de Ryujinx tiene dos partidas de este programa para este perfil.\nNo se sabe cuál abre el emulador: no se ha cambiado nada.");
+    else if ((o.error == "VERIFY" || o.error == "IO") && !o.where.empty())
+        Info(L"La copia no ha salido bien. Se han vuelto a poner los datos anteriores." + kept);
+    else ScReport(o, done);
+}
+
+void ScXferConfirm(const std::string& title, const ScXferSave& a, const ScXferSave& b) {
+    if (b.root.family == 'r' && !b.save.found) {
+        ScXferReport(emudata::Outcome{false, 0, 0, b.err == "TWICE" ? "TWICE" : "NEEDS_LAUNCH", {}}, L"");
+        return;
+    }
+    if (ScXferBusy({a.root, b.root})) return;
+    std::wstring text = L"¿Copiar los datos de guardado?\n" + ScGameName(title) + L"\nDe: " + ScXferWho(a) + L"\nA: " + ScXferWho(b);
+    if (b.save.found)
+        text += L"\n\nEl perfil de destino ya tiene datos (" + ScXferWhat(b.save) + L"): se sustituirán.\n"
+                L"Antes se guarda una copia de seguridad en NSW-Home.";
+    if (ScLower(Widen(a.profile)) != ScLower(Widen(b.profile)))
+        text += L"\n\nAlgunos programas guardan el perfil dentro de sus datos y pueden no aceptarlos en otro.";
+    Ask(text, {L"Cancelar", L"Copiar"}, [title, a, b](int k) {
+        if (k != 1 || ScXferBusy({a.root, b.root})) return;
+        auto out = std::make_shared<emudata::Outcome>();
+        const std::wstring backups = ScBackupsDir();
+        ScXferRun(L"Copiando los datos de guardado…",
+              [title, a, b, out, backups] { *out = emudata::CopyGameSave(a.root, a.profile, b.root, b.profile, title, backups); },
+              [out] {
+                  ScXferReport(*out, L"Datos copiados: " + ScSize(out->bytes) + L".\nLos datos de origen no se han tocado.");
+              });
+    });
+    if (b.save.found) dlg.sel = 0; // overwriting: Cancel is where the cursor starts
+}
+
+void ScXferGame(const std::string& title) {
+    auto spots = std::make_shared<std::vector<ScXferSave>>(ScXferSpots(title));
+    std::vector<int> from;
+    std::vector<std::wstring> items;
+    for (size_t i = 0; i < spots->size(); i++)
+        if ((*spots)[i].save.found) {
+            from.push_back(static_cast<int>(i));
+            items.push_back(ScXferWho((*spots)[i]) + L"  ·  " + ScXferWhat((*spots)[i].save));
+        }
+    if (from.empty()) {
+        Info(L"Este programa no tiene datos de guardado en ningún perfil.");
+        return;
+    }
+    Pick(L"Copiar desde", items, -1, [title, spots, from](int i) {
+        if (i < 0 || i >= static_cast<int>(from.size())) return;
+        const int s = from[static_cast<size_t>(i)];
+        std::vector<int> to;
+        std::vector<std::wstring> names;
+        for (size_t j = 0; j < spots->size(); j++) {
+            if (static_cast<int>(j) == s) continue;
+            const ScXferSave& t = (*spots)[j];
+            if (ScLower(t.root.dir) == ScLower((*spots)[s].root.dir) && ScLower(Widen(t.profile)) == ScLower(Widen((*spots)[s].profile))) continue;
+            to.push_back(static_cast<int>(j));
+            names.push_back(ScXferWho(t) + (t.save.found ? L"  ·  " + ScXferWhat(t.save) : std::wstring()));
+        }
+        if (to.empty()) {
+            Info(L"No hay otro perfil al que copiarlos.");
+            return;
+        }
+        Pick(L"Copiar a", names, -1, [title, spots, s, to](int k) {
+            if (k < 0 || k >= static_cast<int>(to.size())) return;
+            ScXferConfirm(title, (*spots)[static_cast<size_t>(s)], (*spots)[static_cast<size_t>(to[static_cast<size_t>(k)])]);
+        });
+    });
+}
+
+void ScXferPickGame() {
+    std::vector<std::string> titles;
+    for (const emudata::Root& r : ScRoots(false))
+        for (const FreeProfile& p : EmuProfileList(r.emu)) {
+            std::string err;
+            for (const auto& s : emudata::UserSaves(r, p.id, err))
+                if (std::find(titles.begin(), titles.end(), s.first) == titles.end()) titles.push_back(s.first);
+        }
+    if (titles.empty()) {
+        Info(L"No hay datos de guardado de ningún perfil.");
+        return;
+    }
+    std::sort(titles.begin(), titles.end(), [](const std::string& x, const std::string& y) { return ScLower(ScGameName(x)) < ScLower(ScGameName(y)); });
+    std::vector<std::wstring> items;
+    for (const std::string& t : titles) items.push_back(ScGameName(t));
+    Pick(L"Elige un programa", items, -1, [titles](int i) {
+        if (i >= 0 && i < static_cast<int>(titles.size())) ScXferGame(titles[static_cast<size_t>(i)]);
+    });
+}
+
+void ScXferRestore() {
+    auto list = std::make_shared<std::vector<emudata::SaveBackup>>(emudata::ListSaveBackups(ScBackupsDir()));
+    if (list->empty()) {
+        Info(L"No hay copias de seguridad de datos de guardado.");
+        return;
+    }
+    auto items = std::make_shared<std::vector<std::wstring>>();
+    for (const emudata::SaveBackup& b : *list) {
+        const std::wstring name = ScProfileName(b.emu, b.user);
+        items->push_back(b.stamp + L"  ·  " + ScGameName(b.title) + L"  ·  " + EmuLabel(b.emu) + L"  ·  " +
+                         (name.empty() ? std::wstring(L"?") : name));
+    }
+    Pick(L"Restaurar una copia de seguridad", *items, -1, [list, items](int i) {
+        if (i < 0 || i >= static_cast<int>(list->size())) return;
+        const emudata::SaveBackup b = (*list)[static_cast<size_t>(i)];
+        emudata::Root root;
+        bool found = false;
+        bool moved = false;
+        for (const emudata::Root& r : ScRoots(false))
+            if (r.emu == b.emu) {
+                if (!b.from.empty() && ScLower(r.dir) != ScLower(b.from)) {
+                    moved = true;
+                    continue;
+                }
+                root = r;
+                found = true;
+            }
+        if (!found) {
+            if (moved)
+                Info(L"Esta copia de seguridad es de otra carpeta de datos del emulador:\n" + b.from +
+                     L"\nNo se restaura en la carpeta que usa ahora.");
+            else Info(L"Ese emulador ya no está configurado.");
+            return;
+        }
+        Ask(L"¿Restaurar esta copia de seguridad?\n" + (*items)[static_cast<size_t>(i)] + L"  ·  " + ScSize(b.bytes) +
+                L"\n\nAntes se guarda otra copia de los datos que tiene ahora ese perfil.",
+            {L"Cancelar", L"Restaurar la copia"}, [root, b](int k) {
+                if (k != 1 || ScXferBusy({root})) return;
+                auto out = std::make_shared<emudata::Outcome>();
+                const std::wstring backups = ScBackupsDir();
+                ScXferRun(L"Restaurando la copia de seguridad…", [root, b, out, backups] { *out = emudata::RestoreGameSave(root, b, backups); },
+                      [out] { ScXferReport(*out, L"Copia de seguridad restaurada."); });
+            });
+        dlg.sel = 0;
+    });
+}
+
+// Transferir datos de guardado: copying a game's save to another profile,
+// putting a backup back, or the current user's saves (where they are, and a
+// copy of just that user's when the emulator's files say whose is whose).
+void ScUserSaves();
 void ScTransfer() {
+    if (OnAndroid()) { // [android] the emulators' files are not reachable there
+        ScUserSaves();
+        return;
+    }
+    Pick(L"Transferir datos de guardado",
+         {L"Copiar los datos de un programa a otro perfil", L"Datos de guardado de este usuario", L"Restaurar una copia de seguridad"}, -1,
+         [](int i) {
+             if (i == 0) ScXferPickGame();
+             else if (i == 1) ScUserSaves();
+             else if (i == 2) ScXferRestore();
+         });
+}
+
+// Where the current user's saves are, and a copy of just that user's when
+// the emulator's files say whose is whose.
+void ScUserSaves() {
     const std::vector<emudata::Root> roots = ScRoots(true);
     if (roots.empty() || emudata::SaveParts(roots[0]).empty() || cfg.currentUser >= static_cast<int>(cfg.users.size())) {
         Info(L"No hay datos de guardado.");
@@ -13045,9 +13355,15 @@ void AddOptionRow(std::vector<Row>& out, const console::Row& cr) {
                  Widen(game->titleId));
         };
     } else if (id == "data.transfer_saves") {
-        r.act = OpenSaveFolder;
-        r.note = OnAndroid() ? L"Los datos de guardado se gestionan en el emulador." // [android]
-                             : L"Abre la carpeta donde el emulador guarda los datos de guardado.";
+        if (OnAndroid()) {
+            r.act = OpenSaveFolder;
+            r.note = L"Los datos de guardado se gestionan en el emulador."; // [android]
+        } else {
+            r.act = [] {
+                if (Game* game = FindGame(optionsGame)) ScXferGame(game->titleId);
+            };
+            r.note = L"Copia los datos de guardado de este programa de un perfil a otro, también entre emuladores.";
+        }
     } else if (id == "cloud.user_not_backed_up") {
         // One row per user, as on the console; nothing here is saved to a cloud.
         for (int u = 0; u < static_cast<int>(cfg.users.size()); u++) {

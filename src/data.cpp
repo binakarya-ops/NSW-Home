@@ -1635,6 +1635,14 @@ std::vector<FreeProfile> FreeProfiles() {
     return out;
 }
 
+std::vector<FreeProfile> EmuProfileList(const std::string& emuId) {
+    std::vector<FreeProfile> out;
+    const EmuDef* e = FindEmu(emuId);
+    if (!e || NoFiles(*e)) return out;
+    for (const EmuProfile& p : ReadProfiles(*e, EmuFiles(*e))) out.push_back({p.id, p.name, {}});
+    return out;
+}
+
 std::string AdoptProfile(const std::string& profileId) {
     // The profile's id becomes the user's: play time recorded under it by an
     // earlier version is theirs again. Unless a user already has that id, as

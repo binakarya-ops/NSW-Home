@@ -140,7 +140,7 @@ launch() {
     nsw "${3:-$EXE}" --no-setup --log --shotseq home-2 "" 400 "$s,A@100" || bad "launch: exit $?"
     grep -a "would launch" "$T/data/debug.log" | sed 's/^.*would launch: //; s/^"[^"]*" //; s/ *"[^"]*nsp"$//' | tr -d '\r' | tail -1
 }
-TRANSFER="DOWN@10,DOWN@20,DOWN@30,DOWN@40,A@60" # Gestión de datos: down to "Transferir datos de guardado"
+TRANSFER="DOWN@10,DOWN@20,DOWN@30,DOWN@40,A@60,DOWN@75,A@90" # Gestión de datos: down to "Transferir datos de guardado", then "Datos de guardado de este usuario"
 SAVES="settings-rows"; SAVESCRIPT="A@2,A@12" # "Modo idéntico" switched and switched back: two saves, the same values
 
 echo "1. a configuration written by 0.2.0 loads unchanged and is written as before"
