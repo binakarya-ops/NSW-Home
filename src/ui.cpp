@@ -3342,7 +3342,9 @@ void DrawHome(float dt) {
         if (s2) Circle(ax, ay, Px(46), T.avRing);
         DrawAvatar(i, ax, ay, s2 ? Px(40) : 30.0f);
         FriendsMarkUser(i, ax, ay, s2 ? Px(40) : 30.0f);
-        if (homeRow == 0 && i == homeUser) CircleCursor(ax, ay, s2 ? 35.5f : 36.0f);
+        // rec_1129b 1:57-2:01 and 8:30-8:36: the focused picture's ring covers
+        // 45.1..52.8 px from the centre (sat > 60), steady from the first frame.
+        if (homeRow == 0 && i == homeUser) CircleCursor(ax, ay, s2 ? 32.6f : 36.0f);
         AddHit(ax - 34, ay - 34, 68, 68, [i] {
             homeRow = 0;
             homeUser = i;
@@ -3362,9 +3364,11 @@ void DrawHome(float dt) {
             OnButtonImpl(Btn::A);
         });
     }
+    // Second console (rec_1129b 1:57.5, 8:30-8:36): "Página de Zeik" in the
+    // game title's size, ink from pixel column 70, rows 182..217.
     if (homeRow == 0)
         Text(homeUser < userCount ? PageOf(homeUser) : std::wstring(L"Añadir usuario"),
-             (s2 ? 52.0f : 66.0f) + ScreenL(), s2 ? 116.0f : 100.0f, 500, 34, 20, T.title);
+             (s2 ? 44.5f : 66.0f) + ScreenL(), s2 ? 113.3f : 100.0f, 500, 34, s2 ? 22.7f : 20.0f, T.title);
     {
         Shifted corner(SideRoom()); // the clock keeps to the screen's right edge
         DrawStatus();
