@@ -113,8 +113,16 @@ target_link_libraries(nswhome_friends_test PRIVATE nswhome_warnings Threads::Thr
 add_executable(nswhome_nupnx_test tools/nupnx_test.cpp src/nupnx.cpp src/nsw.cpp)
 target_link_libraries(nswhome_nupnx_test PRIVATE nswhome_compat)
 
+# The SDL build's sound mixer (src/sfxmix.h) offline, issue #13: held and fast
+# sounds must not click; the 0.3.5 one-voice path (--old) must be caught. No audio device.
+add_executable(nswhome_sdl_sound_test tools/sdl_sound_test.cpp)
+target_link_libraries(nswhome_sdl_sound_test PRIVATE nswhome_warnings)
+
 enable_testing()
 add_test(NAME compat COMMAND nswhome_selftest)
 add_test(NAME friends COMMAND nswhome_friends_test)
 add_test(NAME nupnx_names COMMAND nswhome_nupnx_test names)
 add_test(NAME nupnx_self COMMAND nswhome_nupnx_test self ${CMAKE_CURRENT_BINARY_DIR})
+add_test(NAME sdl_sound COMMAND nswhome_sdl_sound_test)
+add_test(NAME sdl_sound_old_caught COMMAND nswhome_sdl_sound_test --old)
+set_tests_properties(sdl_sound_old_caught PROPERTIES WILL_FAIL TRUE)
