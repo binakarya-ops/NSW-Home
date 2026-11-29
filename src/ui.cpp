@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cwctype>
+#include <filesystem>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -2246,6 +2247,49 @@ uint32_t WebGround() {
 // Opens the page for the bar's action 8 or 9 at `url`: false when there is no
 // web view on this system (the caller opens the browser instead).
 // `afterPress`: the bar button is playing its 21-frame reaction first.
+// A folder shown in the file manager: the folder itself, opened (#19: "explorer /select" showed
+// its parent with it selected). One not made yet opens the nearest folder above it that is
+// there, and says so; a file is shown selected in its folder (RevealFile).
+void ShowFolder(const std::wstring& path) {
+    std::wstring dir = path;
+    while (dir.size() > 1 && (dir.back() == L'\\' || dir.back() == L'/') && !(dir.size() == 3 && dir[1] == L':'))
+        dir.pop_back();
+    if (dir.empty()) {
+        Info(L"No se ha podido abrir la carpeta.");
+        return;
+    }
+    if (!emudata::IsDir(dir)) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(std::filesystem::path(dir), ec)) {
+            RevealFile(dir);
+            return;
+        }
+        std::wstring up = dir;
+        for (;;) {
+            const size_t cut = up.find_last_of(L"\\/");
+            if (cut == std::wstring::npos) {
+                up.clear();
+                break;
+            }
+            const bool root = cut == 0 || (cut == 2 && up[1] == L':');
+            const std::wstring next = up.substr(0, root ? cut + 1 : cut);
+            if (next == up) {
+                up.clear();
+                break;
+            }
+            up = next;
+            if (emudata::IsDir(up)) break;
+        }
+        if (up.empty() || !OpenFolder(up)) {
+            Info(L"No se ha podido abrir la carpeta.");
+            return;
+        }
+        Info(L"Esa carpeta todavía no existe. Se ha abierto la carpeta más cercana que sí existe:\n" + up);
+        return;
+    }
+    if (!OpenFolder(dir)) Info(L"No se ha podido abrir la carpeta.");
+}
+
 bool WebGo(int action, const std::wstring& url, bool afterPress) {
     if (!web::Available() || url.empty()) return false;
     webp.snap.reset();
@@ -2637,7 +2681,7 @@ bool DebugWeb(const std::wstring& name) {
     if (news) base.resize(base.size() - 5);
     const int action = news ? 9 : 8;
     cfg.console["dockside.shop_url"] = "https://www.example.com/"; // in memory only: nothing is saved
-    const std::wstring url = news ? L"https://www.nintendo.com/es-es/Noticias/" : L"https://www.example.com/";
+    const std::wstring url = news ? std::wstring(lang::Cur().news) : L"https://www.example.com/";
     if (base == L"web-bar") {
         homeRow = 2;
         for (int i = 0; i < SysCount(); i++)
@@ -2718,8 +2762,10 @@ void GameFolderMenu() {
     }
     Ask(L"Carpeta de juegos:\n" + cfg.gameDirs[0], {L"Cancelar", L"Cambiar carpeta", L"Abrir carpeta"}, [change](int i) {
         if (i == 1) change();
-        if (i == 2 && (cfg.gameDirs.empty() || !OpenFolder(cfg.gameDirs[0])))
-            Info(L"No se ha podido abrir la carpeta de juegos.");
+        if (i == 2) {
+            if (cfg.gameDirs.empty()) Info(L"No se ha podido abrir la carpeta de juegos.");
+            else ShowFolder(cfg.gameDirs[0]);
+        }
     });
 }
 
@@ -2783,7 +2829,7 @@ void SysAction(int i) {
     }
     case 9: {
         // The news: the console maker's own news page, inside NSW-Home or in the browser.
-        if (WebGo(9, L"https://www.nintendo.com/es-es/Noticias/", s2)) break;
+        if (WebGo(9, lang::Cur().news, s2)) break; // the regional page of the menu's language (#20)
         auto open = [] {
             if (!OpenUrl(lang::Cur().news)) // the regional page of the menu's language
                 Info(L"No se ha podido abrir el navegador.");
@@ -5748,7 +5794,7 @@ void OpenSaveFolder() {
     }
     Ask(L"Los datos de guardado están en la carpeta del emulador.\nNSW-Home no borra ni mueve nada.",
         {L"Cancelar", L"Abrir carpeta"}, [dir](int b) {
-            if (b == 1) RevealFile(dir);
+            if (b == 1) ShowFolder(dir);
         });
 }
 
@@ -6692,7 +6738,7 @@ void ScCloudMenu() {
             if (i == 0) ScCloudCopy();
             else ScCloudMenu();
         } else if (i == 2) {
-            RevealFile(dir);
+            ShowFolder(dir);
         }
     });
 }
@@ -6728,7 +6774,7 @@ void ScTransfer() {
     std::vector<std::wstring> buttons = {L"Cerrar", L"Abrir carpeta"};
     if (canExport) buttons.push_back(L"Exportar una copia");
     Ask(text, buttons, [r, u, profile, folder](int b) {
-        if (b == 1) RevealFile(folder);
+        if (b == 1) ShowFolder(folder);
         if (b != 2) return;
         const std::wstring dir = ScChooseFolder();
         if (dir.empty()) return;
@@ -11757,7 +11803,7 @@ void EmuManage(const std::string& id) {
         add(L"Copiar las claves de " + EmuLabel(st.keysFrom), [id] { EmuReport(GiveKeys(id)); });
     if (!st.firmware && !st.firmwareFrom.empty())
         add(L"Copiar el firmware de " + EmuLabel(st.firmwareFrom), [id] { EmuReport(GiveFirmware(id)); });
-    add(L"Mostrar su carpeta de datos", [st] { RevealFile(st.dataDir); });
+    add(L"Mostrar su carpeta de datos", [st] { ShowFolder(st.dataDir); });
     add(L"Cambiar nombre", [id] { EmuAskName(EmuName(id), [id](const std::wstring& typed) { RenameEmulator(id, typed); }); });
     add(L"Opciones de inicio…", [id] {
         auto cur = cfg.emuArgs.find(id);
@@ -12560,7 +12606,7 @@ std::wstring CtKinds(const std::wstring& kinds) {
 void CtOpenFolder(const std::wstring& dir) {
     if (!ct.have) return;
     emudata::MakeDir(dir); // the emulator makes it too, the first time it looks for mods
-    if (!OpenFolder(dir)) Info(L"No se ha podido abrir la carpeta.");
+    ShowFolder(dir);
 }
 
 std::wstring CtModsDir() {
@@ -19543,6 +19589,11 @@ void DebugGoto(const std::wstring& name) {
     if (name.rfind(L"reload::", 0) == 0) {
         PcReload();
         DebugGoto(name.substr(8));
+        return;
+    }
+    if (name.rfind(L"showfolder:", 0) == 0) { // "showfolder:<path>": ShowFolder on it (tools/folders_news_test.sh)
+        ShowFolder(name.substr(11));
+        fade = 0;
         return;
     }
     if (DebugFeed(name)) return;
