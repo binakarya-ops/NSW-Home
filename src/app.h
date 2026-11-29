@@ -246,6 +246,24 @@ struct FreeProfile {
 std::vector<FreeProfile> FreeProfiles();
 // Makes one of them a user (with its name and picture). "" or an error code.
 std::string AdoptProfile(const std::string& profileId);
+// One list of profiles of the configured emulators' (those that keep theirs
+// in one file count once), as user `idx` stands in it.
+struct ProfileStore {
+    std::string emu;    // the first emulator that has the list
+    std::wstring emus;  // the names of all that have it
+    std::string linked; // the profile of the emulator's own the user stands for; empty: the one NSW-Home keeps for them
+    bool found = false; // ... and whether the list still has it,
+    std::wstring name;  // and its name there
+    bool own = true;    // nobody else is the profile with the user's id: the user's own can be gone back to
+    std::vector<FreeProfile> free; // the list's profiles the user may be: those no other user is (`emus` unused)
+};
+std::vector<ProfileStore> ProfileStores(int idx);
+// Makes user `idx` stand for that profile of the emulator's own (and of the
+// emulators that share its list), or, with an empty id, be the user's own
+// profile there again. Only the configuration changes for a profile of the
+// emulator's; the user's own is mirrored as for any user. "" or an error code:
+// PROFILE_TAKEN (another user is that profile), NO_PROFILE (the list has no such one), IO.
+std::string LinkUserProfile(int idx, const std::string& emuId, const std::string& profileId);
 // The id of the profile the user is in that emulator: the one the user stands
 // for there, or the one with the user's own id. Its saves are the user's.
 std::string UserProfileId(const User& u, const std::string& emuId);
