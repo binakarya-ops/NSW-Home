@@ -169,7 +169,7 @@ expect "Eden's got Ana" "$(edennames)" "edenuser,Otro,Ana"
 echo "2. the user's page says who the user is in each list, and offers the profiles nobody is"
 S="$(said "u1+user-link:0")"
 has "Ana, Ryujinx's list (one row for Ryujinx and Ryubing)" "$S" "Perfil en Ryujinx, Ryubing"
-has "... her own, the stock profile and the guest's can be chosen" "$S" "El de NSW-Home"
+has "... her own, the stock profile and the guest's can be chosen" "$S" "El creado por NSW-Home"
 S="$(said "u1+user-link:0" 60 "DOWN@10,DOWN@20,DOWN@30,DOWN@40")"
 has "... the stock profile, whose id is the first user's own" "$S" "RyuPlayer"
 has "... the guest's" "$S" "Invitado"
@@ -244,7 +244,7 @@ expect "Eden's got a record for the new user" "$(edennames)" "edenuser,Otro,Ana,
 cp "$CFG" "$T/keep/before.json"
 run "u0+user-link:0=" 30 "B@20"
 same "$CFG" "$T/keep/before.json" "the first user asking for the profile with the user's own id, now somebody's: the configuration"
-hasnot "... and the list does not offer it" "$(said "u0+user-link:0" 60 "UP@10,UP@20,DOWN@30,DOWN@40")" "El de NSW-Home"
+hasnot "... and the list does not offer it" "$(said "u0+user-link:0" 60 "UP@10,UP@20,DOWN@30,DOWN@40")" "El creado por NSW-Home"
 
 echo "9. more profiles than the Add User page has rows for: all of them can be reached"
 ryuprofiles $RM=Mio $U1=RyuPlayer $RI=Invitado $U2=Ana 61${RI:2}=Uno 62${RI:2}=Dos 63${RI:2}=Tres 64${RI:2}=Cuatro 65${RI:2}=Cinco 66${RI:2}=Seis 67${RI:2}=Siete
@@ -281,6 +281,63 @@ if [ -n "$OLD" ]; then
   run $SAVES 30 "$SAVESCRIPT"
   same "$CFG" "$T/keep/linked.json" "... and by this build again"
 fi
+
+echo "12. a user who stands for the profile with the user's own id (the first user of a new Ryujinx) has no other one to go to"
+# Two users again; the first stands for Ryujinx's stock profile, which has the first user's id.
+ryuprofiles $U1=RyuPlayer $RM=Mio $RI=Invitado
+edit "c['users'] = c['users'][:2]; c['users'][0]['emu'] = {'eden': '$EE', 'ryubing': '$U1', 'ryujinx': '$U1'}; c['users'][1].pop('emu', None); c['currentUser'] = 0"
+S="$(said "u0+user-link:0" 60 "UP@10,UP@20,DOWN@30,DOWN@40")"
+has "the list marks the stock profile" "$S" "RyuPlayer, seleccionado"
+hasnot "... and does not offer it a second time as NSW-Home's" "$S" "El creado por NSW-Home"
+cp "$CFG" "$T/keep/before.json"; cp "$RYU" "$T/keep/ryu.json"
+run "u0+user-link:0=" 30 "B@20"
+same "$CFG" "$T/keep/before.json" "asked for all the same: the configuration"
+same "$RYU" "$T/keep/ryu.json" "... and Ryujinx's Profiles.json (the stock profile keeps its name and picture)"
+has "Ryujinx starts as the stock profile, by the name it has" "$(launch ryujinx 0)" '--profile "RyuPlayer"'
+run "u1+user-link:0=$U2" 30 "B@20"
+expect "the profile with the user's own id, asked for by its id, is the user's own: no entry" "$(user 1)" "55555555 Ana"
+expect "Ryujinx's list got Ana, and the stock profile is as it was" "$(ryunames | tr ',' '\n' | sort | tr '\n' ',')" "Ana,Invitado,Mio,RyuPlayer,"
+
+echo "13. the profile NSW-Home made for a user who now stands for another one stays that user's"
+run "u1+user-link:0=$RI" 30 "B@20"
+expect "Ana stands for the guest profile" "$(user 1)" "55555555 Ana ryubing=22222222,ryujinx=22222222"
+S="$(said "u0+user-link:0" 80 "DOWN@10,DOWN@20,DOWN@30,DOWN@40,UP@50,UP@55,UP@60,UP@65")"
+has "the first user's list offers the profile nobody is" "$S" "Mio"
+hasnot "... not the one made for Ana" "$S" "Ana"
+S="$(said "user-new" 80 "DOWN@10,DOWN@20,DOWN@30,DOWN@40")"
+has "Add User offers the profile nobody is" "$S" "Mio"
+hasnot "... not the one made for Ana" "$S" "Ana"
+cp "$CFG" "$T/keep/before.json"
+run "u0+user-link:0=$U2" 30 "B@20"
+same "$CFG" "$T/keep/before.json" "the first user asking for it: the configuration"
+run "u1+user-link:0=" 30 "B@20"
+expect "Ana can go back to it" "$(user 1)" "55555555 Ana"
+has "... and Ryujinx starts as it" "$(launch ryujinx 1)" '--profile "Ana"'
+
+echo "14. a profile's name with quotes in it reaches Ryujinx whole"
+ryuprofiles $U1=RyuPlayer $RM=Mio $RI=Invitado $U2=Ana '68'${RI:2}='El "Jefe" \'
+run "u1+user-link:0=68${RI:2}" 30 "B@20"
+expect "Ana stands for it" "$(user 1)" "55555555 Ana ryubing=68222222,ryujinx=68222222"
+edit "c['defaultEmu'] = 'ryujinx'"; rm -f "$T/data/debug.log"
+nsw "$EXE" --no-setup --log --shotseq home-2 "" 400 "A@12,LEFT@50,LEFT@54,LEFT@58,RIGHT@66,A@100" || bad "launch: exit $?"
+has "the command a start would run" "$(grep -a "would launch" "$T/data/debug.log" | tr -d '\r' | tail -1)" '--profile "El \"Jefe\" \\" --fullscreen'
+run "u1+user-link:0=" 30 "B@20"
+
+echo "15. another program for an emulator that keeps its data folder: who the users are there stays"
+run "u0+user-link:1=" 30 "B@20"
+expect "the first user is the record NSW-Home keeps in Eden, not Eden's first user" "$(user 0)" "00000000 Dani ryubing=00000000,ryujinx=00000000"
+A="$(launch eden 0)"
+mkdir -p "$T/emu/Eden2"; : > "$T/emu/Eden2/eden.exe"
+run "feed+pick=$(W "$T/emu/Eden2/eden.exe")::emus-manage-eden:program" 10 "NOP@0"
+has "Eden's program is the new one" "$(grep -a -o '"eden": "[^"]*"' "$CFG" | tail -1)" "Eden2"
+expect "the first user is who the user was" "$(user 0)" "00000000 Dani ryubing=00000000,ryujinx=00000000"
+expect "... and Eden starts as before" "$(launch eden 0)" "$A"
+hasnot "... which is not as Eden's first user" "$A" "-u 0 "
+mkdir -p "$T/emu/Eden3"; : > "$T/emu/Eden3/eden.exe"
+run "setup-emu+pick=$(W "$T/emu/Eden3/eden.exe")" 60 "DOWN@2,DOWN@4,DOWN@6,DOWN@8,DOWN@10,DOWN@12,DOWN@14,DOWN@16,UP@20,A@30"
+has "the assistant, given one more program of Eden's: it takes the install's place" "$(grep -a -o '"eden": "[^"]*"' "$CFG" | tail -1)" "Eden3"
+expect "the first user is still who the user was" "$(user 0)" "00000000 Dani ryubing=00000000,ryujinx=00000000"
+expect "... and Eden starts as before" "$(launch eden 0)" "$A"
 
 echo
 [ $fails = 0 ] && echo "ALL OK" || echo "FAILURES: $fails"
