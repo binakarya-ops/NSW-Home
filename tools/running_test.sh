@@ -125,6 +125,24 @@ w=$(state s${style}_stuck 1); e=$(state s${style}_stuck 2)
 expect "waiting: still the first running" "$(field "$w" running)" "$GB"
 expect "nothing else started" "$(launched_ids s${style}_stuck)" "B.nsp"
 expect "message" "$(field "$e" dialog)" "1"
+
+echo " 5. while it closes: a dialog holds the menu; its button gives the start up, no message later"
+seed $style
+run s${style}_cancel 1500 "RIGHT@10,A@40,HOME@200,NOCLOSE@300,RIGHT@340,A@360,RIGHT@400,A@420,STATE@470,A@500,STATE@560,A@600,STATE@700,STATE@1460"
+a=$(state s${style}_cancel 1); b=$(state s${style}_cancel 2); c=$(state s${style}_cancel 3); d=$(state s${style}_cancel 4)
+expect "waiting dialog" "$(field "$a" dialog)" "1"
+expect "button closes it" "$(field "$b" dialog)" "0"
+expect "A on the closing game: the wait again, no resume" "$(field "$c" dialog)/$(field "$c" screen)" "1/$(field "$b" screen)"
+expect "nothing else started" "$(launched_ids s${style}_cancel)" "B.nsp"
+expect "no message after the wait" "$(field "$d" dialog)" "0"
+
+echo " 6. HOME while it closes gives the start up; another tile then shows the wait, starts nothing"
+seed $style
+run s${style}_home2 1500 "RIGHT@10,A@40,HOME@200,NOCLOSE@300,RIGHT@340,A@360,RIGHT@400,A@420,HOME@480,RIGHT@520,RIGHT@540,A@560,STATE@620,A@660,STATE@1460"
+a=$(state s${style}_home2 1); d=$(state s${style}_home2 2)
+expect "another tile: the wait dialog" "$(field "$a" dialog)" "1"
+expect "nothing else started" "$(launched_ids s${style}_home2)" "B.nsp"
+expect "no message after the wait" "$(field "$d" dialog)" "0"
 done
 echo "pictures in $T/shots"
 echo "$fails failure(s)"

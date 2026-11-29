@@ -1983,8 +1983,23 @@ std::string switchTo, switchFrom;
 double switchAt = -1;
 constexpr double kSwitchWait = 15; // seconds; a PC program gets 5 to close by itself, then it is ended (main.cpp)
 
+// While the open program is closing, a dialog says so and holds the menu
+// (no second start, no resume of a program on its way out); its one button,
+// or HOME, gives up the start that was waiting (the close goes on).
+void ShowSwitchWait() {
+    Game* other = FindGame(switchFrom);
+    Ask(L"Cerrando el programa abierto…\n" + (other ? other->name : L""), {L"No iniciar el otro"}, [](int) {
+        switchTo.clear();
+    });
+    if (other) dlg.iconGame = other->id;
+}
+
 void StartLaunch(const std::string& id) {
     if (!runningId.empty()) {
+        if (switchAt >= 0 && runningId == switchFrom) { // still closing for another start
+            if (!dlg.open) ShowSwitchWait();
+            return;
+        }
         if (runningId == id) {
             PlaySfx(Sfx::Resume);
             ResumeGame();
@@ -2001,7 +2016,8 @@ void StartLaunch(const std::string& id) {
                 switchTo = id;
                 switchFrom = runningId;
                 switchAt = now;
-                CloseGame();
+                ShowSwitchWait();
+                CloseGame(); // (may end it at once: OnGameExit then drops the dialog)
             });
         if (other) dlg.iconGame = other->id;
         return;
@@ -19191,7 +19207,12 @@ void OnGameExit(const std::string& id, bool quick) {
     relaunchId.clear();
     if (!next.empty()) {
         StartDelay(0.5f, [next] {
-            if (FindGame(next) && runningId.empty()) StartLaunch(next);
+            if (!runningId.empty()) return; // something else was started meanwhile
+            if (FindGame(next)) StartLaunch(next);
+            else {
+                PlaySfx(Sfx::Error);
+                Info(L"No se encuentra el programa.\nPuede que se haya movido o borrado.");
+            }
         });
     }
     Touch();
@@ -19219,9 +19240,12 @@ void SwitchFrame() {
     Touch(); // (the wait is timed by the frames)
     if (now - switchAt < kSwitchWait) return;
     const Game* g = FindGame(switchFrom);
+    bool wanted = !switchTo.empty();
     switchTo.clear();
     switchFrom.clear();
     switchAt = -1;
+    if (dlg.open && dlg.btns.size() == 1 && dlg.btns[0] == L"No iniciar el otro") dlg.open = false; // the wait's own
+    if (!wanted) return; // the start was given up already
     PlaySfx(Sfx::Error);
     Info(L"El programa abierto no se ha cerrado:\n" + (g ? g->name : L"") +
          L"\n\nNo se ha podido iniciar el otro. Vuelve a intentarlo.");
@@ -19233,6 +19257,7 @@ void OnHomePressed() {
     if (PcHome()) return;
     if (WebHome()) return; // the web page closes the console's way
     PlaySfx(Sfx::Home);
+    if (switchAt >= 0) switchTo.clear(); // HOME gives up a start waiting for a close
     dlg.open = false;
     entry.open = false;
     pressAt = -1;
