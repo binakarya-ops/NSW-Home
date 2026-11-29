@@ -73,6 +73,28 @@ std::string H(const std::string& hex) {
     return frc::Unhex(hex);
 }
 
+// The random bytes every seed, key and nonce is made of. A generator that
+// answers with zeros (a processor's own, on some processors, with every core
+// asking) gave users the same places: no word of zeros among 64 000, asked
+// for 32 bytes at a time by eight threads at once. (One by chance: 1 in 67 000.)
+void Random() {
+    std::vector<int> zeros(8, 0), shorts(8, 0);
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < zeros.size(); t++)
+        threads.emplace_back([&zeros, &shorts, t] {
+            for (int i = 0; i < 1000; i++) {
+                const std::string r = frc::RandomBytes(32);
+                if (r.size() != 32) shorts[t]++;
+                for (size_t at = 0; at + 4 <= r.size(); at += 4) zeros[t] += r.compare(at, 4, std::string(4, '\0')) == 0 ? 1 : 0;
+            }
+        });
+    for (auto& th : threads) th.join();
+    int z = 0, s = 0;
+    for (size_t t = 0; t < zeros.size(); t++) z += zeros[t], s += shorts[t];
+    Check(s == 0 && z == 0, "random: 8000 seeds asked for by eight threads at once hold no word of zeros (" + std::to_string(z) + ")");
+    Check(frc::RandomBytes(0).empty() && frc::RandomBytes(5).size() == 5 && frc::RandomBytes(32) != frc::RandomBytes(32), "random: as many bytes as asked for, never the same twice");
+}
+
 void Hashes() {
     using namespace frc;
     const std::string m448 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
@@ -4224,6 +4246,7 @@ int main(int argc, char** argv) {
         if (bad < 0) printf("usage: friends_test   (no arguments)\n");
         return bad ? 1 : 0;
     }
+    Random();
     Hashes();
     Cipher();
     Signatures();
