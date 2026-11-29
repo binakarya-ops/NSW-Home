@@ -118,7 +118,7 @@ Theme Th() {
 
 // ---- state ----------------------------------------------------------------
 
-enum class Scr { Home, All, Settings, Options, Album, Viewer, Pads, User, Who, Launch, Sleep, Setup, Page, Lock, Extra, PadTest, PadCal, Remap, Frame, Web, Amiibo, Netplay };
+enum class Scr { Home, All, Settings, Options, Album, Viewer, Pads, User, Who, Launch, Sleep, Setup, Page, Lock, Extra, PadTest, PadCal, Remap, Frame, Web, Amiibo, Netplay, PadMap };
 
 std::vector<Scr> stack = {Scr::Home};
 double now = 0;
@@ -9031,6 +9031,7 @@ bool DebugPc(const std::wstring& name) {
 //
 // Where things are kept:
 //   cfg.console["pads.remap"]                 the menu's remapping ("0,1,2..."; absent: stock)
+//   cfg.console["pads.map.*"], ["pads.ignore"] the other pads' own buttons (see "Configurar los mandos")
 //   cfg.console["controllers.pro_wired"]      on / off, the console's row of that id
 //   cfg.console["accessibility.remap_quick"]  on / off, likewise
 //   cfg.console["pads.wish.*"]                emulator values waiting to be written (padwish.h)
@@ -9045,6 +9046,13 @@ std::vector<pads::Pad> PadsNow();
 void PadsConfigApply() {
     int map[pads::kActions];
     if (pads::RemapParse(Cos("pads.remap", ""), map)) pads::SetRemap(map);
+    // The other pads' mappings, per model (a key that does not parse is left as it is, unused).
+    for (const auto& kv : cfg.console) {
+        if (kv.first.compare(0, 9, "pads.map.") != 0) continue;
+        pads::PadMap m;
+        if (pads::MapParse(kv.second, m)) pads::SetMap(kv.first.substr(9), m);
+    }
+    pads::SetIgnored(pads::SplitOrder(Cos("pads.ignore", "")));
     // (On by default, unlike the console's switch: there a pad on a cable still works over Bluetooth;
     // on a PC a Pro Controller that is only on a cable would do nothing at all until this is found.)
     pads::SetProWired(Cos("controllers.pro_wired", "on") == "on");
@@ -9745,6 +9753,606 @@ void PadsFrame() {
         top == Scr::Who || top == Scr::Viewer)
         return;
     OpenRemap();
+}
+
+// -- "Configurar los mandos": the other pads' own buttons --
+//
+// A pad that is none of the well-known ones (pads.h, "other pads") is read
+// from what it says it has; which of its buttons is A, and which of its axes
+// the sticks, is set here, per model of pad, and kept in the configuration.
+// What the menu does with A, B and the rest is the remapping above ("Asignar
+// las acciones del menú" goes there). The keyboard always drives this page,
+// so a wrong mapping can never shut anybody out of it. Test states: DebugPadMap.
+//
+// Where things are kept:
+//   cfg.console["pads.map.<model key>"]   that model's mapping (pads::MapText; absent: its default)
+//   cfg.console["pads.ignore"]            models that are not pads, "key|key"
+
+struct PadMapUi {
+    int step = 0;          // 0 the list of pads, 1 one pad
+    int sel = 0;           // the list's row / the pad's row
+    std::string id, key;   // the pad on show
+    pads::PadMap map;      // as being changed
+    int from = 0;          // where the saved mapping came from
+    bool dirty = false;
+    int capture = -1;      // the row waiting for a button or a stick, -1 none
+    int phase = 0;         // which part of a stick's or the direction pad's capture
+    double captureAt = 0;
+    bool first = true;
+    pads::GenericInput base; // what the pad held when the wait began
+    std::map<std::string, uint32_t> held; // the list: each pad's buttons at the last frame
+    int debugRelease = 0;  // test states: frames until the made-up input ends
+} padMapUi;
+
+constexpr int kPmButtons = 14, kPmDpad = 14, kPmLeft = 15, kPmRight = 16, kPmInvert = 17, kPmZone = 21, kPmLetters = 22,
+              kPmActions = 23, kPmIgnore = 24, kPmRows = 25;
+// The console's buttons the first rows are for, as bits of pads::State.
+const uint32_t kPmBit[kPmButtons] = {pads::kEast, pads::kSouth, pads::kNorth, pads::kWest, pads::kL, pads::kR, pads::kZL,
+                                     pads::kZR, pads::kPlus, pads::kMinus, pads::kHome, pads::kCapture, pads::kLS, pads::kRS};
+const wchar_t* const kPmName[kPmRows] = {L"A", L"B", L"X", L"Y", L"L", L"R", L"ZL", L"ZR", L"+", L"−", L"HOME", L"Captura",
+                                         L"Palanca L (pulsar)", L"Palanca R (pulsar)", L"Cruceta", L"Palanca izquierda",
+                                         L"Palanca derecha", L"Invertir el eje X (izquierda)", L"Invertir el eje Y (izquierda)",
+                                         L"Invertir el eje X (derecha)", L"Invertir el eje Y (derecha)", L"Zona muerta",
+                                         L"Letras como en la consola", L"Asignar las acciones del menú", L"Ignorar este dispositivo"};
+
+int PmBitIndex(uint32_t bit) {
+    int n = 0;
+    while (bit > 1) bit >>= 1, n++;
+    return n;
+}
+
+bool PadMapFind(pads::RawPad& out) {
+    for (auto& r : pads::RawSnapshot())
+        if (r.id == padMapUi.id) return out = r, true;
+    return false;
+}
+
+std::wstring PadMapPadName(const pads::RawPad& r) {
+    return r.name.empty() ? std::wstring(L"Otro mando") : Widen(r.name);
+}
+
+const wchar_t* PadMapFromName(const pads::RawPad& r) {
+    if (r.ignored) return L"Ignorado";
+    return r.from == pads::kMapSaved ? L"Personalizada" : r.from == pads::kMapBuiltIn ? L"Predeterminada" : L"Sin configurar";
+}
+
+// What a value of the pad is called ("Eje Rz").
+std::wstring PadMapAxisName(const pads::GenericCaps& caps, int index) {
+    if (index < 0 || index >= static_cast<int>(caps.values.size())) return L"—";
+    static const struct {
+        uint16_t usage;
+        const wchar_t* name;
+    } names[] = {{pads::uX, L"X"},           {pads::uY, L"Y"},         {pads::uZ, L"Z"},         {pads::uRx, L"Rx"},
+                 {pads::uRy, L"Ry"},         {pads::uRz, L"Rz"},       {pads::uSlider, L"Slider"}, {pads::uDial, L"Dial"},
+                 {pads::uWheel, L"Wheel"},   {pads::uAccel, L"Accel"}, {pads::uBrake, L"Brake"}};
+    for (const auto& n : names)
+        if (n.usage == caps.values[index]) return std::wstring(L"Eje ") + n.name;
+    return L"Eje " + std::to_wstring(index + 1);
+}
+
+// What a row is on the pad now, as the row's chip says it.
+std::wstring PadMapSource(const pads::RawPad& r, int row) {
+    const pads::PadMap& m = padMapUi.map;
+    if (row < kPmButtons) {
+        const int b = m.button[PmBitIndex(kPmBit[row])];
+        if (b >= 0) return L"Botón " + std::to_wstring(b + 1);
+        const int t = row == 6 ? pads::aLT : row == 7 ? pads::aRT : -1;
+        if (t >= 0 && m.axis[t] >= 0) return PadMapAxisName(r.caps, m.axis[t]);
+        return L"—";
+    }
+    if (row == kPmDpad) {
+        int buttons = 0;
+        for (uint32_t bit : {pads::kUp, pads::kDown, pads::kLeft, pads::kRight}) buttons += m.button[PmBitIndex(bit)] >= 0;
+        if (m.hatDpad && r.caps.hat) return buttons ? L"Hat + botones" : L"Hat";
+        return buttons ? L"Botones" : L"—";
+    }
+    if (row == kPmLeft || row == kPmRight) {
+        const int x = m.axis[row == kPmLeft ? pads::aLX : pads::aRX], y = m.axis[row == kPmLeft ? pads::aLY : pads::aRY];
+        if (x < 0 && y < 0) return L"—";
+        // (Short: "X / Y", the axes' own names.)
+        const auto shortName = [&](int i) {
+            const std::wstring n = PadMapAxisName(r.caps, i);
+            return n.compare(0, 4, L"Eje ") == 0 ? n.substr(4) : n;
+        };
+        return shortName(x) + L" / " + shortName(y);
+    }
+    if (row >= kPmInvert && row < kPmInvert + 4) {
+        static const int axes[4] = {pads::aLX, pads::aLY, pads::aRX, pads::aRY};
+        const int a = axes[row - kPmInvert];
+        // The Y axes are turned by default (HID's Y grows downwards): "invert" is against that.
+        const bool on = (a == pads::aLY || a == pads::aRY) ? !m.invert[a] : m.invert[a];
+        return m.axis[a] < 0 ? L"—" : on ? L"Sí" : L"No";
+    }
+    if (row == kPmZone) return std::to_wstring(m.deadzone) + L" %";
+    if (row == kPmLetters) return m.nintendo ? L"Sí" : L"No";
+    if (row == kPmIgnore) return r.ignored ? L"Sí" : L"No";
+    return L"";
+}
+
+void OpenPadMap() {
+    padMapUi = PadMapUi();
+    Push(Scr::PadMap);
+}
+
+void PadMapOpenPad(const pads::RawPad& r) {
+    PadMapUi& u = padMapUi;
+    u.step = 1;
+    u.sel = 0;
+    u.id = r.id, u.key = r.key;
+    u.map = r.map, u.from = r.from;
+    u.dirty = false;
+    u.capture = -1;
+}
+
+void PadMapSaveIgnored(const std::string& key, bool on) {
+    std::vector<std::string> keys = pads::Ignored();
+    keys.erase(std::remove(keys.begin(), keys.end(), key), keys.end());
+    if (on) keys.push_back(key);
+    pads::SetIgnored(keys);
+    if (keys.empty()) cfg.console.erase("pads.ignore");
+    else cfg.console["pads.ignore"] = pads::JoinOrder(keys);
+    SaveConfig();
+}
+
+void PadMapSave() {
+    PadMapUi& u = padMapUi;
+    pads::RawPad r;
+    if (!PadMapFind(r)) return;
+    if (!pads::MapValid(u.map, &r.caps)) {
+        PlaySfx(Sfx::Error);
+        Info(L"A y B tienen que estar en un botón del mando.\nNo se ha guardado la asignación.");
+        return;
+    }
+    pads::SetMap(u.key, u.map);
+    cfg.console["pads.map." + u.key] = pads::MapText(u.map);
+    SaveConfig();
+    u.from = pads::kMapSaved;
+    u.dirty = false;
+    PlaySfx(Sfx::Ok);
+}
+
+void PadMapReset() {
+    PadMapUi& u = padMapUi;
+    pads::ResetMap(u.key);
+    cfg.console.erase("pads.map." + u.key);
+    SaveConfig();
+    pads::RawPad r;
+    if (PadMapFind(r)) u.map = r.map, u.from = r.from;
+    u.dirty = false;
+}
+
+// Puts physical button `b` on the row's button; the row that had it takes this row's old one.
+void PadMapTakeButton(int row, int b) {
+    pads::PadMap& m = padMapUi.map;
+    const int at = PmBitIndex(kPmBit[row]);
+    const int old = m.button[at];
+    for (int i = 0; i < pads::kMapButtons; i++)
+        if (i != at && m.button[i] == b) m.button[i] = static_cast<int8_t>(old);
+    m.button[at] = static_cast<int8_t>(b);
+    if (row == 6 || row == 7) m.axis[row == 6 ? pads::aLT : pads::aRT] = -1;
+}
+
+void PadMapTakeAxis(int slot, int index, bool invert) {
+    pads::PadMap& m = padMapUi.map;
+    const int old = m.axis[slot];
+    for (int i = 0; i < pads::kMapAxes; i++)
+        if (i != slot && m.axis[i] == index) m.axis[i] = static_cast<int8_t>(old);
+    m.axis[slot] = static_cast<int8_t>(index);
+    m.invert[slot] = invert;
+}
+
+void PadMapCaptured() {
+    padMapUi.capture = -1;
+    padMapUi.dirty = true;
+    PlaySfx(Sfx::Ok);
+}
+
+// One frame of a wait: what was pressed or moved on the pad since the wait began.
+void PadMapListen(const pads::RawPad& r) {
+    PadMapUi& u = padMapUi;
+    if (u.first) {
+        u.base = r.in;
+        u.first = false;
+        return;
+    }
+    const uint32_t fresh = r.in.buttons & ~u.base.buttons;
+    u.base.buttons &= r.in.buttons; // (let go, it counts again)
+    int button = -1;
+    for (int k = 0; k < r.caps.buttons && button < 0; k++)
+        if (fresh & (1u << k)) button = k;
+    int axis = -1;
+    float best = 0.6f, sign = 1;
+    for (int i = 0; i < static_cast<int>(r.caps.values.size()) && i < pads::kMaxValues; i++) {
+        const float d = r.in.values[i] - u.base.values[i];
+        if (fabsf(d) > best) best = fabsf(d), axis = i, sign = d > 0 ? 1.0f : -1.0f;
+    }
+    const bool hatMoved = r.caps.hat && r.in.hat >= 0 && u.base.hat < 0;
+    const int row = u.capture;
+    if (row < kPmButtons) {
+        if (button >= 0) {
+            PadMapTakeButton(row, button);
+            PadMapCaptured();
+        } else if (axis >= 0 && (row == 6 || row == 7)) {
+            // A trigger that is an axis: from where it rests to where it was pushed.
+            const int slot = row == 6 ? pads::aLT : pads::aRT;
+            PadMapTakeAxis(slot, axis, sign < 0);
+            padMapUi.map.button[PmBitIndex(kPmBit[row])] = -1;
+            PadMapCaptured();
+        }
+        return;
+    }
+    if (row == kPmDpad) {
+        static const uint32_t dirs[4] = {pads::kUp, pads::kDown, pads::kLeft, pads::kRight};
+        if (hatMoved) {
+            padMapUi.map.hatDpad = true;
+            for (uint32_t bit : dirs) padMapUi.map.button[PmBitIndex(bit)] = -1;
+            PadMapCaptured();
+        } else if (button >= 0) {
+            pads::PadMap& m = padMapUi.map;
+            const int at = PmBitIndex(dirs[u.phase]);
+            for (int i = 0; i < pads::kMapButtons; i++)
+                if (i != at && m.button[i] == button) m.button[i] = m.button[at];
+            m.button[at] = static_cast<int8_t>(button);
+            if (++u.phase == 4) {
+                m.hatDpad = false;
+                PadMapCaptured();
+            } else {
+                u.captureAt = now;
+                u.base = r.in;
+                PlaySfx(Sfx::Move);
+            }
+        }
+        return;
+    }
+    // A stick: to the right (its X axis and which way it grows), then up.
+    if (axis < 0) return;
+    const bool left = row == kPmLeft;
+    if (u.phase == 0) {
+        PadMapTakeAxis(left ? pads::aLX : pads::aRX, axis, sign < 0);
+        u.phase = 1;
+        u.captureAt = now;
+        u.base = r.in;
+        PlaySfx(Sfx::Move);
+    } else if (axis != padMapUi.map.axis[left ? pads::aLX : pads::aRX]) {
+        PadMapTakeAxis(left ? pads::aLY : pads::aRY, axis, sign < 0);
+        PadMapCaptured();
+    }
+}
+
+void DrawPadMapList() {
+    Theme T = Th();
+    PadMapUi& u = padMapUi;
+    Header(4, L"Configurar los mandos");
+    const float top = 96, y0 = top + 40, rh = 66;
+    Text(L"Elige el mando que quieres configurar, o pulsa un botón en él.", 64, top, 1152, 30, 17.5f, T.sub, Center);
+    const std::vector<pads::RawPad> all = pads::RawSnapshot();
+    const int n = (std::min)(6, static_cast<int>(all.size()));
+    u.sel = (std::max)(0, (std::min)(u.sel, n - 1));
+    for (int i = 0; i < n; i++) {
+        const pads::RawPad& r = all[i];
+        const float y = y0 + i * rh;
+        if (i == u.sel) {
+            if (S2()) RRect(64, y, 1152, rh, 6, T.focusBg);
+            CursorFill(T.focusBg);
+            Cursor(64, y, 1152, rh, 6);
+        } else {
+            HRule(74, 1206, Snap(y + rh), T.line);
+        }
+        PadLights(140, y + 26, r.player);
+        Text(PadMapPadName(r), 220, y, 560, rh, 20.0f, r.ignored ? T.sub : T.text);
+        char id[16];
+        snprintf(id, sizeof id, "%04x:%04x", r.vendor, r.product);
+        Text(Widen(id) + L"  ·  " + (r.link == pads::Link::Bluetooth ? L"Bluetooth" : L"USB"), 720, y, 220, rh, 16.0f, T.sub);
+        const std::wstring state = PadMapFromName(r);
+        const float w = (std::max)(120.0f, TextWidth(state, 16.0f) + 34);
+        PadChip(state.c_str(), 1192 - w, y + (rh - 32) / 2, w, 32, false, r.from != pads::kMapBuiltIn && !r.ignored);
+        AddHit(64, y, 1152, rh, [i] {
+            padMapUi.sel = i;
+            OnButtonImpl(Btn::A);
+        });
+    }
+    if (!n) {
+        Text(L"No hay ningún otro mando conectado.", 64, y0 + 150, 1152, 40, 21.6f, T.sub, Center);
+    }
+    Text(L"◆ Los mandos Xbox, DualSense, DUALSHOCK 4, el mando Pro y los Joy-Con ya tienen su asignación: no hace falta configurarlos.",
+         64, 600, 1152, 28, 16.0f, T.sub, Center);
+    // A press on one of them picks it.
+    for (const auto& r : all) {
+        const uint32_t before = u.first ? r.in.buttons : u.held[r.id];
+        u.held[r.id] = r.in.buttons;
+        if (!u.first && (r.in.buttons & ~before)) {
+            PlaySfx(Sfx::Ok);
+            PadMapOpenPad(r);
+            break;
+        }
+    }
+    u.first = false;
+    Footer(n ? std::vector<Hint>{{L"B", L"Atrás", Btn::B}, {L"A", L"Configurar", Btn::A}} : std::vector<Hint>{{L"B", L"Atrás", Btn::B}});
+}
+
+void DrawPadMapPad() {
+    Theme T = Th();
+    PadMapUi& u = padMapUi;
+    pads::RawPad r;
+    if (!PadMapFind(r)) {
+        // Unplugged while on show.
+        u.step = 0, u.capture = -1, u.first = true;
+        DrawPadMapList();
+        return;
+    }
+    Header(4, L"Configurar los mandos");
+    const float top = 92, y0 = top + 34, rh = 36, cw = 556;
+    Text(PadMapPadName(r) + L"  ·  " + (u.dirty ? L"Cambios sin guardar" : PadMapFromName(r)), 64, top, 1152, 30, 17.5f,
+         u.dirty ? T.accent : T.sub, Center);
+    for (int i = 0; i < kPmRows; i++) {
+        const float x = i < kPmButtons ? 64.0f : 660.0f, y = y0 + (i < kPmButtons ? i : i - kPmButtons) * rh;
+        const bool focused = i == u.sel && u.capture < 0;
+        if (focused) {
+            if (S2()) RRect(x, y, cw, rh, 6, T.focusBg);
+            CursorFill(T.focusBg);
+            Cursor(x, y, cw, rh, 6);
+        } else {
+            HRule(x + 10, x + cw - 10, Snap(y + rh), T.line);
+        }
+        Text(kPmName[i], x + 18, y, cw - 200, rh, 16.6f, T.text);
+        const std::wstring src = PadMapSource(r, i);
+        if (!src.empty()) {
+            const float w = (std::max)(56.0f, TextWidth(src, 14.6f) + 26);
+            PadChip(src.c_str(), x + cw - 14 - w, y + (rh - 26) / 2, w, 26, false);
+        }
+        AddHit(x, y, cw, rh, [i] {
+            padMapUi.sel = i;
+            OnButtonImpl(Btn::A);
+        });
+    }
+    // Live: the pad as this mapping reads it, and its raw buttons.
+    const pads::State s = pads::ApplyMap(u.map, r.caps, r.in);
+    const float ly = 596, zone = u.map.deadzone / 100.0f;
+    PadStick(712, ly, 38, s.lx, s.ly, (s.buttons & pads::kLS) != 0, zone);
+    if (s.right) PadStick(804, ly, 38, s.rx, s.ry, (s.buttons & pads::kRS) != 0, zone);
+    const int nb = (std::min)(r.caps.buttons, pads::kMaxButtons);
+    for (int k = 0; k < nb; k++) {
+        const float bx = 868 + (k % 8) * 43.0f, by = 552 + (k / 8) * 23.0f;
+        PadChip(std::to_wstring(k + 1).c_str(), bx, by, 38, 20, (r.in.buttons & (1u << k)) != 0);
+    }
+
+    if (u.capture < 0) {
+        Footer({{L"Y", L"Restablecer", Btn::Y}, {L"+", L"Guardar", Btn::Plus}, {L"B", L"Atrás", Btn::B}, {L"A", L"Cambiar", Btn::A}});
+        return;
+    }
+    // Waiting: the pad is listened to and drives nothing.
+    pads::Hush();
+    Touch();
+    if (u.debugRelease > 0 && --u.debugRelease == 0) {
+        pads::GenericInput rest;
+        int index = 0;
+        for (const auto& o : pads::RawSnapshot()) {
+            if (o.id == u.id) break;
+            index++;
+        }
+        pads::DebugFeedGeneric(index, rest);
+    }
+    Footer({{L"B", L"Cancelar", Btn::B}});
+    hits.clear();
+    FullRect(0, H, rgb(0x000000, 0.6f));
+    const float bw = 660, bh = 196, bx = (W - bw) / 2, by = 230;
+    AddHit(bx, by + 144, bw, 44, [] { OnButtonImpl(Btn::B); });
+    RRect(bx, by, bw, bh, S2() ? 8.0f : 5.0f, T.dialog);
+    std::wstring line1, line2;
+    if (u.capture < kPmButtons) {
+        line1 = L"Pulsa en el mando el botón que quieres usar como";
+        line2 = std::wstring(L"«") + kPmName[u.capture] + L"»";
+    } else if (u.capture == kPmDpad) {
+        static const wchar_t* const dirs[4] = {L"Pulsa arriba en la cruceta del mando", L"Pulsa abajo en la cruceta del mando",
+                                               L"Pulsa a la izquierda en la cruceta del mando", L"Pulsa a la derecha en la cruceta del mando"};
+        line1 = dirs[u.phase];
+        line2 = std::wstring(L"«") + kPmName[kPmDpad] + L"»";
+    } else {
+        line1 = u.phase == 0 ? L"Mueve la palanca hasta el tope hacia la derecha" : L"Ahora muévela hasta el tope hacia arriba";
+        line2 = std::wstring(L"«") + kPmName[u.capture] + L"»";
+    }
+    Text(line1, bx, by + 30, bw, 36, 21.5f, T.text, Center);
+    Text(line2, bx, by + 70, bw, 44, 26.0f, T.accent, Center);
+    const float left = 1 - (std::min)(1.0f, static_cast<float>((now - u.captureAt) / kRemapWait));
+    RRect(bx + 110, by + 134, bw - 220, 6, 3, alpha(T.sub, 0.4f));
+    RRect(bx + 110, by + 134, (bw - 220) * left, 6, 3, T.accent);
+    Text(L"Esc: cancelar", bx, by + 150, bw, 30, 16.0f, T.sub, Center);
+    PadMapListen(r);
+    if (u.capture >= 0 && left <= 0) {
+        u.capture = -1;
+        PlaySfx(Sfx::Back);
+    }
+}
+
+void DrawPadMap() {
+    if (padMapUi.step == 0) DrawPadMapList();
+    else DrawPadMapPad();
+}
+
+void PadMapLeavePad() {
+    padMapUi.step = 0;
+    padMapUi.first = true;
+    padMapUi.held.clear();
+    padMapUi.capture = -1;
+    PlaySfx(Sfx::Back);
+}
+
+void PadMapButton(Btn b) {
+    PadMapUi& u = padMapUi;
+    const auto bump = [&](float dx, float dy) {
+        if (S2() && heldRepeat) return;
+        BumpCursor(dx, dy);
+        PlaySfx(Sfx::Bump);
+    };
+    if (u.step == 0) {
+        const int n = (std::min)(6, static_cast<int>(pads::RawSnapshot().size()));
+        if (b == Btn::B) {
+            PlaySfx(Sfx::Back);
+            Pop();
+        } else if (b == Btn::A && n) {
+            const std::vector<pads::RawPad> all = pads::RawSnapshot();
+            if (u.sel < static_cast<int>(all.size())) {
+                PlaySfx(Sfx::Ok);
+                PadMapOpenPad(all[u.sel]);
+            }
+        } else if (b == Btn::Up || b == Btn::Down) {
+            const int to = u.sel + (b == Btn::Down ? 1 : -1);
+            if (to < 0 || to >= n) bump(0, b == Btn::Down ? 1.0f : -1.0f);
+            else u.sel = to, PlaySfx(Sfx::Move);
+        }
+        return;
+    }
+    if (u.capture >= 0) {
+        // Only the keyboard gets here (the pads are hushed) and, in test
+        // states, the script, whose buttons stand for the made-up pad's.
+        if (b == Btn::B) {
+            u.capture = -1;
+            PlaySfx(Sfx::Back);
+        } else if (pads::DebugFaking()) {
+            pads::GenericInput in;
+            if (b == Btn::X) in.buttons = 1u << 3;
+            else if (b == Btn::Y) in.buttons = 1u << 0;
+            else if (b == Btn::L) in.buttons = 1u << 4;
+            else if (b == Btn::R) in.buttons = 1u << 5;
+            else if (b == Btn::Plus) in.buttons = 1u << 9;
+            else if (b == Btn::Minus) in.buttons = 1u << 8;
+            else if (b == Btn::Right) in.values[2] = 1.0f;  // the pad's third value pushed one way
+            else if (b == Btn::Up) in.values[3] = -1.0f;    // its fourth, the other way
+            else if (b == Btn::Left) in.hat = 2;
+            int index = 0;
+            for (const auto& o : pads::RawSnapshot()) {
+                if (o.id == u.id) break;
+                index++;
+            }
+            pads::DebugFeedGeneric(index, in);
+            u.debugRelease = 3;
+        }
+        return;
+    }
+    const bool second = u.sel >= kPmButtons;
+    const int inColumn = second ? u.sel - kPmButtons : u.sel, columnRows = second ? kPmRows - kPmButtons : kPmButtons;
+    switch (b) {
+    case Btn::B:
+        if (u.dirty) {
+            Ask(L"¿Quieres salir sin guardar los cambios?", {L"Cancelar", L"Salir"}, [](int choice) {
+                if (choice == 1) PadMapLeavePad();
+            });
+        } else {
+            PadMapLeavePad();
+        }
+        break;
+    case Btn::Up:
+        if (inColumn > 0) u.sel--, PlaySfx(Sfx::Move);
+        else bump(0, -1);
+        break;
+    case Btn::Down:
+        if (inColumn < columnRows - 1) u.sel++, PlaySfx(Sfx::Move);
+        else bump(0, 1);
+        break;
+    case Btn::Left:
+    case Btn::Right:
+        if (u.sel == kPmZone) {
+            const int to = u.map.deadzone + (b == Btn::Right ? 5 : -5);
+            if (to < 0 || to > 40) return bump(b == Btn::Right ? 1.0f : -1.0f, 0);
+            u.map.deadzone = to - to % 5;
+            u.dirty = true;
+            PlaySfx(Sfx::Move);
+        } else if (b == Btn::Right && !second) {
+            u.sel = kPmButtons + (std::min)(inColumn, kPmRows - kPmButtons - 1);
+            PlaySfx(Sfx::Move);
+        } else if (b == Btn::Left && second) {
+            u.sel = inColumn;
+            PlaySfx(Sfx::Move);
+        } else {
+            bump(b == Btn::Right ? 1.0f : -1.0f, 0);
+        }
+        break;
+    case Btn::Plus: PadMapSave(); break;
+    case Btn::Y:
+        Ask(L"¿Quieres restablecer la asignación predeterminada\nde este mando?", {L"Cancelar", L"Restablecer"}, [](int choice) {
+            if (choice == 1) PadMapReset();
+        });
+        break;
+    case Btn::A:
+        if (u.sel < kPmButtons || u.sel == kPmDpad || u.sel == kPmLeft || u.sel == kPmRight) {
+            PlaySfx(Sfx::Ok);
+            u.capture = u.sel;
+            u.phase = 0;
+            u.captureAt = now;
+            u.first = true;
+        } else if (u.sel >= kPmInvert && u.sel < kPmInvert + 4) {
+            static const int axes[4] = {pads::aLX, pads::aLY, pads::aRX, pads::aRY};
+            const int a = axes[u.sel - kPmInvert];
+            if (u.map.axis[a] < 0) return bump(0, 0);
+            u.map.invert[a] = !u.map.invert[a];
+            u.dirty = true;
+            PlaySfx(Sfx::Ok);
+        } else if (u.sel == kPmZone) {
+            u.map.deadzone = u.map.deadzone >= 40 ? 0 : u.map.deadzone + 5 - u.map.deadzone % 5;
+            u.dirty = true;
+            PlaySfx(Sfx::Ok);
+        } else if (u.sel == kPmLetters) {
+            u.map.nintendo = !u.map.nintendo;
+            u.dirty = true;
+            PlaySfx(Sfx::Ok);
+        } else if (u.sel == kPmActions) {
+            PlaySfx(Sfx::Ok);
+            OpenRemap();
+        } else if (u.sel == kPmIgnore) {
+            pads::RawPad r;
+            if (!PadMapFind(r)) return;
+            PadMapSaveIgnored(r.key, !r.ignored);
+            PlaySfx(Sfx::Ok);
+        }
+        break;
+    default: break;
+    }
+}
+
+// Test states of this page:
+//   padmap          with what is really connected
+//   padmap-list     made-up pads: a HORIPAD, an unknown pad, a pad with a hat, and an Xbox and a DualSense (not listed)
+//   padmap-none     only pads that need no configuring
+//   padmap-pad      the HORIPAD's page (its built-in mapping); in a script, after A on a row, X Y L R PLUS MINUS
+//                   are its buttons 4, 1, 5, 6, 10 and 9, RIGHT and UP move its right stick, LEFT its hat
+//   padmap-unknown  the unknown pad's page (a guessed mapping)
+//   padmap-capture  waiting for the HORIPAD's new A
+//   padmap-stick    waiting for the left stick to go up (it has gone right)
+//   padmap-reset    asked whether to restore the HORIPAD's mapping
+bool DebugPadMap(const std::wstring& name) {
+    if (name.compare(0, 6, L"padmap") != 0) return false;
+    if (name != L"padmap" && name != L"padmap-list" && name != L"padmap-none" && name != L"padmap-pad" && name != L"padmap-unknown" &&
+        name != L"padmap-capture" && name != L"padmap-stick" && name != L"padmap-reset")
+        return false;
+    if (name == L"padmap-none") pads::DebugFake("xbox ds5:85");
+    else if (name != L"padmap") pads::DebugFake("hori gen hat xbox ds5:85");
+    OpenPadMap();
+    const std::vector<pads::RawPad> all = pads::RawSnapshot();
+    if (name == L"padmap-list" && !all.empty()) {
+        pads::GenericInput in;
+        in.values[0] = 0.4f, in.values[1] = -0.7f;
+        pads::DebugFeedGeneric(0, in);
+    }
+    const bool hori = name == L"padmap-pad" || name == L"padmap-capture" || name == L"padmap-stick" || name == L"padmap-reset";
+    if ((hori || name == L"padmap-unknown") && all.size() >= 2) {
+        PadMapOpenPad(all[hori ? 0 : 1]);
+        pads::GenericInput in;
+        in.buttons = 1u << 2;
+        in.values[0] = 0.55f, in.values[1] = -0.35f, in.values[2] = -0.2f, in.values[3] = 0.6f;
+        pads::DebugFeedGeneric(hori ? 0 : 1, in);
+    }
+    if (name == L"padmap-capture") {
+        padMapUi.capture = 0;
+        padMapUi.captureAt = now;
+    } else if (name == L"padmap-stick") {
+        padMapUi.sel = padMapUi.capture = kPmLeft;
+        padMapUi.phase = 1;
+        padMapUi.captureAt = now;
+    } else if (name == L"padmap-reset") {
+        padMapUi.sel = 0;
+        PadMapButton(Btn::Y);
+    }
+    return true;
 }
 
 // -- "Desincronizar los mandos" --
@@ -13672,6 +14280,7 @@ const wchar_t* PadName(pads::Kind k) {
     case pads::Kind::JoyConR: return L"Joy-Con (R)";
     case pads::Kind::JoyConPair: return L"Joy-Con";
     case pads::Kind::Keyboard: return L"Teclado";
+    case pads::Kind::Generic: return L"Otro mando";
     default: return L"Mando Xbox";
     }
 }
@@ -13895,8 +14504,20 @@ const PadsRow kPadsRows[] = {{L"Cambiar el orden", L"o el modo de sujeción", 32
                              {L"Cómo usar los botones GL y GR", nullptr, 402},
                              {L"Cómo usar el modo ratón", nullptr, 375}};
 
+// Outside identical mode the second row is NSW-Home's own: the other pads' buttons
+// (where this build reads pads itself; the other front ends read theirs their own way).
+const PadsRow kPadsMapRow = {L"Configurar los mandos", nullptr, 300};
+
+bool PadsMapOffered() {
+    return pads::Reads() || pads::DebugFaking();
+}
+
 int PadsRowCount() {
-    return cfg.identical ? 5 : 1;
+    return cfg.identical ? 5 : PadsMapOffered() ? 2 : 1;
+}
+
+const PadsRow& PadsRowAt(int i) {
+    return !cfg.identical && i == 1 ? kPadsMapRow : kPadsRows[i];
 }
 
 // Which of the players' pads the emulator has no entry for (they have to be
@@ -13966,7 +14587,7 @@ void DrawPadsS2() {
     const int count = PadsRowCount();
     padsUi.sel = (std::min)(padsUi.sel, count - 1);
     for (int i = 0; i < count; i++) {
-        const PadsRow& r = kPadsRows[i];
+        const PadsRow& r = PadsRowAt(i);
         const float top = Px(225.0f + i * 129.0f), h = Px(129);
         if (i == padsUi.sel) {
             RRect(Px(1309), top - Px(2), Px(509), h + Px(4), 6, T.focusBg);
@@ -14029,7 +14650,8 @@ void DrawPads() {
          : OnAndroid() ? L"Conecta un mando. También puedes usar la pantalla táctil." // [android]
                        : L"Conecta un mando. También puedes usar el teclado y el ratón.",
          0, 500, W, 36, 21, T.sub, Center);
-    Footer({{L"B", L"Atrás", Btn::B}, {L"A", L"Cambiar el orden", Btn::A}});
+    if (PadsMapOffered()) Footer({{L"X", L"Configurar los mandos", Btn::X}, {L"B", L"Atrás", Btn::B}, {L"A", L"Cambiar el orden", Btn::A}});
+    else Footer({{L"B", L"Atrás", Btn::B}, {L"A", L"Cambiar el orden", Btn::A}});
 }
 
 void PadsButton(Btn b) {
@@ -14060,9 +14682,15 @@ void PadsButton(Btn b) {
         if (!S2() || padsUi.sel == 0) {
             PlaySfx(Sfx::Ok);
             PadsOpenOrder();
+        } else if (!cfg.identical && padsUi.sel == 1) {
+            PlaySfx(Sfx::Ok);
+            OpenPadMap();
         } else {
             ConsoleOnly();
         }
+    } else if (b == Btn::X && PadsMapOffered()) {
+        PlaySfx(Sfx::Ok);
+        OpenPadMap();
     } else if (b == Btn::Up || b == Btn::Down) {
         const int to = padsUi.sel + (b == Btn::Down ? 1 : -1);
         if (to < 0 || to >= count) {
@@ -18925,6 +19553,7 @@ void DrawScreen(Scr s, float dt) {
     case Scr::Web: DrawWeb(); break;
     case Scr::Amiibo: DrawAmiibo(dt); break;
     case Scr::Netplay: DrawList(netp, dt); break;
+    case Scr::PadMap: DrawPadMap(); break;
     }
 }
 
@@ -18969,6 +19598,7 @@ void OnButtonImpl(Btn b) {
     case Scr::Web: WebButton(b); break;
     case Scr::Amiibo: AmiiboButton(b); break;
     case Scr::Netplay: NetplayButton(b); break;
+    case Scr::PadMap: PadMapButton(b); break;
     }
 }
 
@@ -19552,7 +20182,7 @@ void DebugGoto(const std::wstring& name) {
         return;
     }
     if (DebugLang(name) || DebugMouse(name) || DebugSc(name) || DebugUser(name) || DebugFriends(name) || DebugBar(name) || DebugGame(name) || DebugLists(name) || DebugOverlays(name) ||
-        DebugSetup(name) || DebugCapture(name) || DebugPads(name) || DebugA11y(name) || DebugPc(name) || DebugPadRows(name) || DebugUpd(name) || DebugAvatarFrame(name) || DebugWeb(name) || DebugCard(name) || DebugIngame(name) || DebugAmiibo(name) || DebugContent(name) || DebugNetplay(name)) {
+        DebugSetup(name) || DebugCapture(name) || DebugPads(name) || DebugPadMap(name) || DebugA11y(name) || DebugPc(name) || DebugPadRows(name) || DebugUpd(name) || DebugAvatarFrame(name) || DebugWeb(name) || DebugCard(name) || DebugIngame(name) || DebugAmiibo(name) || DebugContent(name) || DebugNetplay(name)) {
         fade = 0;
         return;
     }

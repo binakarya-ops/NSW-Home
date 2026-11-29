@@ -19,6 +19,10 @@
 // told to (the two commands below). That is only done while the user has the
 // console's "Conexión por cable del mando Pro" switched on (pads::ProWired);
 // otherwise such a pad is left alone and not listed: it is read over Bluetooth.
+//
+// Every other joystick or game pad (not an XInput device: those are XInput's)
+// is a generic pad: its reports are read with Windows' own parser of the
+// pad's report description (HidP_*, hid.dll), and nothing is written to it.
 #include "pads.h"
 #include <windows.h>
 #include <algorithm>
@@ -26,6 +30,7 @@
 #include <thread>
 extern "C" {
 #include <hidsdi.h>
+#include <hidpi.h>
 }
 
 namespace pads {
@@ -125,6 +130,184 @@ bool Describe(HANDLE dev, DeviceInfo& info, std::wstring& name) {
     return true;
 }
 
+// ---- generic pads ----
+
+// One value a generic pad reports, as its report description gives it.
+struct Value {
+    USAGE page = 0, usage = 0;
+    LONG min = 0, max = 0;
+    USHORT bits = 0;
+};
+
+struct GenDev {
+    uint64_t handle = 0;
+    std::vector<uint8_t> parsed; // the preparsed report description
+    std::vector<Value> values;   // as GenericCaps::values, in the same order
+    Value hat;
+    bool hasHat = false;
+    int buttons = 0;
+    GenericInput last;
+};
+std::mutex genLock;
+std::vector<GenDev> gens;
+
+PHIDP_PREPARSED_DATA Parsed(GenDev& g) {
+    return reinterpret_cast<PHIDP_PREPARSED_DATA>(g.parsed.data());
+}
+
+// What the pad has, from its report description. False when it cannot be read.
+bool ReadCaps(HANDLE dev, GenDev& g, GenericCaps& caps) {
+    UINT size = 0;
+    if (GetRawInputDeviceInfoW(dev, RIDI_PREPARSEDDATA, nullptr, &size) != 0 || !size) return false;
+    g.parsed.resize(size);
+    if (GetRawInputDeviceInfoW(dev, RIDI_PREPARSEDDATA, g.parsed.data(), &size) == static_cast<UINT>(-1)) return false;
+    HIDP_CAPS hc = {};
+    if (HidP_GetCaps(Parsed(g), &hc) != HIDP_STATUS_SUCCESS) return false;
+    if (hc.NumberInputButtonCaps) {
+        std::vector<HIDP_BUTTON_CAPS> bc(hc.NumberInputButtonCaps);
+        USHORT n = hc.NumberInputButtonCaps;
+        if (HidP_GetButtonCaps(HidP_Input, bc.data(), &n, Parsed(g)) == HIDP_STATUS_SUCCESS)
+            for (USHORT i = 0; i < n; i++) {
+                if (bc[i].UsagePage != 9) continue;
+                const int top = bc[i].IsRange ? bc[i].Range.UsageMax : bc[i].NotRange.Usage;
+                g.buttons = (std::max)(g.buttons, (std::min)(top, kMaxButtons));
+            }
+    }
+    if (hc.NumberInputValueCaps) {
+        std::vector<HIDP_VALUE_CAPS> vc(hc.NumberInputValueCaps);
+        USHORT n = hc.NumberInputValueCaps;
+        if (HidP_GetValueCaps(HidP_Input, vc.data(), &n, Parsed(g)) == HIDP_STATUS_SUCCESS)
+            for (USHORT i = 0; i < n; i++) {
+                const HIDP_VALUE_CAPS& c = vc[i];
+                const USAGE first = c.IsRange ? c.Range.UsageMin : c.NotRange.Usage;
+                const USAGE last = c.IsRange ? c.Range.UsageMax : c.NotRange.Usage;
+                for (USAGE u = first; u <= last && u >= first; u++) {
+                    Value v;
+                    v.page = c.UsagePage, v.usage = u;
+                    v.min = c.LogicalMin, v.max = c.LogicalMax;
+                    v.bits = c.BitSize;
+                    // A logical maximum written as an unsigned number of BitSize bits.
+                    if (v.max < v.min && v.bits < 32) v.max = static_cast<LONG>((1ul << v.bits) - 1);
+                    const bool desktop = c.UsagePage == 1 && u >= uX && u <= uHat;
+                    const bool sim = c.UsagePage == 2 && (u == 0xC4 || u == 0xC5);
+                    if (!desktop && !sim) continue;
+                    if (desktop && u == uHat) {
+                        if (!g.hasHat) g.hat = v, g.hasHat = true;
+                        continue;
+                    }
+                    bool dup = false;
+                    for (const auto& x : g.values) dup = dup || (x.page == v.page && x.usage == v.usage);
+                    if (!dup) g.values.push_back(v);
+                }
+            }
+    }
+    const auto codeOf = [](const Value& v) { return static_cast<uint16_t>(v.page == 2 ? (0x200 | v.usage) : v.usage); };
+    std::sort(g.values.begin(), g.values.end(), [&](const Value& a, const Value& b) { return codeOf(a) < codeOf(b); });
+    if (g.values.size() > static_cast<size_t>(kMaxValues)) g.values.resize(kMaxValues);
+    caps.buttons = g.buttons;
+    caps.hat = g.hasHat;
+    caps.values.clear();
+    for (const auto& v : g.values) caps.values.push_back(codeOf(v));
+    return true;
+}
+
+// A value as the report has it, with the sign the logical range asks for.
+bool ReadValue(GenDev& g, const Value& v, const uint8_t* report, ULONG size, LONG& out) {
+    ULONG raw = 0;
+    if (HidP_GetUsageValue(HidP_Input, v.page, 0, v.usage, &raw, Parsed(g), reinterpret_cast<PCHAR>(const_cast<uint8_t*>(report)), size) !=
+        HIDP_STATUS_SUCCESS)
+        return false; // (also when the value is in another of the pad's reports)
+    LONG x = static_cast<LONG>(raw);
+    if (v.min < 0 && v.bits > 0 && v.bits < 32 && (raw & (1ul << (v.bits - 1)))) x = static_cast<LONG>(raw | ~((1ul << v.bits) - 1));
+    out = x;
+    return true;
+}
+
+void ParseGeneric(GenDev& g, const uint8_t* report, ULONG size, GenericInput& in) {
+    in = g.last;
+    USAGE usages[kMaxButtons * 2];
+    ULONG n = kMaxButtons * 2;
+    if (g.buttons && HidP_GetUsages(HidP_Input, 9, 0, usages, &n, Parsed(g), reinterpret_cast<PCHAR>(const_cast<uint8_t*>(report)), size) ==
+                         HIDP_STATUS_SUCCESS) {
+        in.buttons = 0;
+        for (ULONG i = 0; i < n; i++)
+            if (usages[i] >= 1 && usages[i] <= kMaxButtons) in.buttons |= 1u << (usages[i] - 1);
+    }
+    for (size_t i = 0; i < g.values.size(); i++) {
+        LONG x;
+        if (!ReadValue(g, g.values[i], report, size, x)) continue;
+        const Value& v = g.values[i];
+        const double span = static_cast<double>(v.max) - v.min;
+        in.values[i] = span > 0 ? static_cast<float>((std::max)(-1.0, (std::min)(1.0, (x - v.min) / span * 2 - 1))) : 0.0f;
+    }
+    if (g.hasHat) {
+        LONG x;
+        if (ReadValue(g, g.hat, report, size, x)) {
+            // Out of range is the hat's "null" state: centred. A hat of four
+            // positions (0..3) counts in quarters.
+            const LONG count = g.hat.max - g.hat.min + 1;
+            if (x < g.hat.min || x > g.hat.max || count <= 0) in.hat = -1;
+            else in.hat = static_cast<int>((x - g.hat.min) * 8 / (count >= 8 ? 8 : count) % 8);
+        }
+    }
+    g.last = in;
+}
+
+// Fed if `handle` is a generic pad; false otherwise.
+bool FeedIfGeneric(uint64_t handle, const uint8_t* report, ULONG size) {
+    GenericInput in;
+    {
+        std::lock_guard<std::mutex> lock(genLock);
+        auto it = std::find_if(gens.begin(), gens.end(), [&](const GenDev& g) { return g.handle == handle; });
+        if (it == gens.end()) return false;
+        ParseGeneric(*it, report, size, in);
+    }
+    FeedGeneric(handle, in);
+    return true;
+}
+
+std::string ProductName(const std::wstring& path) {
+    std::string out;
+    HANDLE h = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    wchar_t text[128] = {};
+    if (HidD_GetProductString(h, text, sizeof text - sizeof text[0])) {
+        const int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+        if (n > 1) {
+            out.resize(n - 1);
+            WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), n, nullptr, nullptr);
+        }
+    }
+    CloseHandle(h);
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\0')) out.pop_back();
+    return out;
+}
+
+// A device that is none of the known pads. Kept only when it looks like a pad.
+void AddGeneric(HANDLE dev, DeviceInfo info, const std::wstring& name) {
+    if (IsXInputPath(name)) return; // XInput's
+    const uint64_t handle = reinterpret_cast<uint64_t>(dev);
+    {
+        std::lock_guard<std::mutex> lock(genLock);
+        for (const auto& g : gens)
+            if (g.handle == handle) return;
+    }
+    GenDev g;
+    g.handle = handle;
+    GenericCaps caps;
+    if (!ReadCaps(dev, g, caps) || !LooksLikePad(caps)) return;
+    info.kind = Kind::Generic;
+    info.id = Identity(name, info.kind, info.link);
+    {
+        std::lock_guard<std::mutex> lock(genLock);
+        gens.push_back(std::move(g));
+    }
+    if (!ArriveGeneric(handle, info, caps, ProductName(name))) {
+        std::lock_guard<std::mutex> lock(genLock);
+        gens.erase(std::remove_if(gens.begin(), gens.end(), [&](const GenDev& x) { return x.handle == handle; }), gens.end());
+    }
+}
+
 // Pro Controllers on a cable, told to talk or not (the device thread adds and
 // removes them, the menu's thread flips the switch).
 struct Cabled {
@@ -153,7 +336,11 @@ void Follow(Cabled& c) {
 void Add(HANDLE dev) {
     DeviceInfo info;
     std::wstring name;
-    if (!Describe(dev, info, name) || !Known(info.vendor, info.product, info.kind)) return;
+    if (!Describe(dev, info, name)) return;
+    if (!Known(info.vendor, info.product, info.kind)) {
+        AddGeneric(dev, info, name);
+        return;
+    }
     info.id = Identity(name, info.kind, info.link);
     if (info.kind == Kind::SwitchPro && info.link == Link::Usb) {
         std::lock_guard<std::mutex> lock(cabledLock);
@@ -171,6 +358,10 @@ void Gone(uint64_t handle) {
         std::lock_guard<std::mutex> lock(cabledLock);
         cabled.erase(std::remove_if(cabled.begin(), cabled.end(), [&](const Cabled& c) { return c.handle == handle; }), cabled.end());
     }
+    {
+        std::lock_guard<std::mutex> lock(genLock);
+        gens.erase(std::remove_if(gens.begin(), gens.end(), [&](const GenDev& g) { return g.handle == handle; }), gens.end());
+    }
     Remove(handle);
 }
 
@@ -183,8 +374,10 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             const RAWINPUT* in = reinterpret_cast<const RAWINPUT*>(buf);
             if (in->header.dwType == RIM_TYPEHID)
                 for (DWORD i = 0; i < in->data.hid.dwCount; i++)
-                    Feed(reinterpret_cast<uint64_t>(in->header.hDevice), in->data.hid.bRawData + i * in->data.hid.dwSizeHid,
-                         in->data.hid.dwSizeHid);
+                    if (!FeedIfGeneric(reinterpret_cast<uint64_t>(in->header.hDevice), in->data.hid.bRawData + i * in->data.hid.dwSizeHid,
+                                       in->data.hid.dwSizeHid))
+                        Feed(reinterpret_cast<uint64_t>(in->header.hDevice), in->data.hid.bRawData + i * in->data.hid.dwSizeHid,
+                             in->data.hid.dwSizeHid);
         }
     } else if (msg == WM_INPUT_DEVICE_CHANGE) {
         if (wp == GIDC_ARRIVAL) Add(reinterpret_cast<HANDLE>(lp));
@@ -250,12 +443,36 @@ std::vector<std::string> Probe() {
         std::wstring name;
         if (list[i].dwType != RIM_TYPEHID || !Describe(list[i].hDevice, info, name)) continue;
         const bool known = Known(info.vendor, info.product, info.kind);
-        static const char* const kinds[] = {"Xbox", "DualSense", "DualShock 4", "Switch Pro", "Joy-Con (L)", "Joy-Con (R)", "", ""};
+        static const char* const kinds[] = {"Xbox", "DualSense", "DualShock 4", "Switch Pro", "Joy-Con (L)", "Joy-Con (R)", "", "", ""};
+        const bool xinput = !known && IsXInputPath(name);
+        GenDev g;
+        GenericCaps caps;
+        const bool generic = !known && !xinput && ReadCaps(list[i].hDevice, g, caps);
+        const char* what = known ? kinds[static_cast<int>(info.kind)] : xinput ? "(XInput device, read through XInput)"
+                           : !generic ? "(ignored: its report description could not be read)"
+                           : LooksLikePad(caps) ? "generic pad" : "(ignored: not a pad, too few buttons or axes)";
         char line[512];
         snprintf(line, sizeof line, "%04x:%04x version %04x %s  %s", info.vendor, info.product, info.version,
-                 info.link == Link::Bluetooth ? "Bluetooth" : "USB",
-                 known ? kinds[static_cast<int>(info.kind)] : Contains(name, L"IG_") ? "(XInput device, read through XInput)" : "(ignored)");
+                 info.link == Link::Bluetooth ? "Bluetooth" : "USB", what);
         std::string text = line;
+        if (generic) {
+            int from = 0;
+            DefaultMap(info.vendor, info.product, caps, from);
+            char more[256];
+            snprintf(more, sizeof more, "  \"%s\"  %d buttons%s  values", ProductName(name).c_str(), caps.buttons, caps.hat ? " + hat" : "");
+            text += more;
+            for (size_t k = 0; k < g.values.size(); k++) {
+                snprintf(more, sizeof more, " %x:%x[%ld..%ld/%u]", g.values[k].page, g.values[k].usage, g.values[k].min, g.values[k].max,
+                         g.values[k].bits);
+                text += more;
+            }
+            if (g.hasHat) {
+                snprintf(more, sizeof more, "  hat[%ld..%ld]", g.hat.min, g.hat.max);
+                text += more;
+            }
+            text += "  key " + ModelKey(info.vendor, info.product, info.version, caps) +
+                    (from == kMapBuiltIn ? "  map built in" : "  map guessed");
+        }
         if (known) {
             uint8_t guid[16];
             SdlGuid(info.vendor, info.product, info.version, SdlName(info.kind, info.product), guid);

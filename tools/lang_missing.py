@@ -36,7 +36,7 @@ FRIENDS = ["list", "sec", "empty", "profile", "profile:2", "profile:5", "add", "
            "home"]
 STATES = (["home", "sys", "settings", "all", "all-open", "album", "album-empty", "pads", "pads-none", "user", "user-rows",
            "user-icon", "user-new", "user-plus", "who", "dialog", "dlg-close", "dlg-power", "dlg-sleep", "dlg-upd",
-           "dlg-wait", "launch", "options", "options-cat", "options-open", "entry", "padcal", "padtest", "remap",
+           "dlg-wait", "launch", "options", "options-cat", "options-open", "entry", "padcal", "padtest", "remap", "padmap-list", "padmap-pad", "padmap-unknown", "padmap-capture", "padmap-stick", "padmap-reset", "padmap-none",
            "capture-notice", "capture-failed", "setup-lang+first", "setup-style", "setup-theme", "setup-emu",
            "setup-emu+noemu", "setup-keys", "setup-keys+nokeys+nofw", "setup-own+pc", "setup-games", "setup-games+nodirs",
            "setup-user", "setup-user+fresh", "setup-form", "setup-done", "setup-done+noemu+nodirs+nokeys"] +

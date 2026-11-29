@@ -1,0 +1,320 @@
+// Exercises the generic pads of src\pads.cpp (pads.h, "other pads"; issue #18)
+// without any device: made-up pads are announced and fed through the same
+// calls the device layer uses (ArriveGeneric, FeedGeneric, Remove), so real
+// pads plugged into this PC are neither read nor written, and no emulator's
+// files are touched. Built and run by tools\anypad_test.sh.
+//
+//   anypad_test.exe
+#include "../src/pads.h"
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+using namespace pads;
+
+namespace {
+
+int passed = 0, failed = 0;
+
+void Check(bool ok, const std::string& what) {
+    if (ok) passed++;
+    else {
+        failed++;
+        printf("  FAIL  %s\n", what.c_str());
+    }
+}
+
+bool Near(float a, float b) {
+    return fabsf(a - b) < 0.02f;
+}
+
+GenericCaps Caps(int buttons, std::vector<uint16_t> values, bool hat) {
+    GenericCaps c;
+    c.buttons = buttons, c.values = values, c.hat = hat;
+    return c;
+}
+
+DeviceInfo Info(uint16_t vendor, uint16_t product, const std::string& id) {
+    DeviceInfo i;
+    i.vendor = vendor, i.product = product, i.version = 0x0100;
+    i.link = Link::Usb;
+    i.id = id;
+    return i;
+}
+
+GenericInput Press(uint32_t buttons, int hat = -1) {
+    GenericInput in;
+    in.buttons = buttons, in.hat = hat;
+    return in;
+}
+
+// The connected pads, the keyboard left out.
+std::vector<Pad> Pads() {
+    std::vector<Pad> out;
+    for (const auto& p : List())
+        if (p.kind != Kind::Keyboard) out.push_back(p);
+    return out;
+}
+
+const Live* Find(const std::vector<Live>& all, const std::string& id) {
+    for (const auto& l : all)
+        if (l.pad.id == id) return &l;
+    return nullptr;
+}
+
+void Clear(std::initializer_list<uint64_t> handles) {
+    for (uint64_t h : handles) Remove(h);
+    for (int i = 0; i < 4; i++) SetXInput(i, false, 0, 0, 0);
+    Poll(false), Poll(false);
+}
+
+const GenericCaps kHori = Caps(14, {uX, uY, uZ, uRz}, true);
+
+} // namespace
+
+int main() {
+    // ---- the mapping's text --------------------------------------------------
+    printf("mapping text\n");
+    {
+        int from = 0;
+        const PadMap m = DefaultMap(0x0F0D, 0x00C1, kHori, from);
+        PadMap back;
+        Check(MapParse(MapText(m), back) && MapText(back) == MapText(m), "a mapping comes back from its text unchanged: " + MapText(m));
+        PadMap dup = m;
+        dup.button[5] = dup.button[4]; // E on S's button
+        Check(!MapValid(dup), "a button used twice is refused");
+        PadMap noA = m;
+        noA.button[5] = -1;
+        Check(!MapValid(noA), "a mapping without A (East) is refused");
+        PadMap axes = m;
+        axes.axis[aRX] = axes.axis[aLX];
+        Check(!MapValid(axes), "an axis used twice is refused");
+        PadMap tmp;
+        Check(!MapParse("junk", tmp) && !MapParse("", tmp), "junk is refused");
+        Check(!MapParse("v2" + MapText(m).substr(2), tmp), "another version is refused");
+        Check(!MapParse("v1;s=b1;;hat=1;dz=12;n=1", tmp), "a text without East is refused");
+        Check(!MapParse("v1;e=b0,s=b1,zz=b2;;hat=1;dz=12;n=1", tmp), "an unknown name is refused");
+        Check(!MapParse("v1;e=b0,s=b1;;hat=1;dz=99;n=1", tmp), "a dead zone over 40 is refused");
+        Check(MapParse("v1;e=b0,s=b1;lx=a0,ly=a1~;hat=0;dz=20;n=0", tmp) && tmp.invert[aLY] && !tmp.hatDpad && tmp.deadzone == 20,
+              "inversion, hat and dead zone are read");
+        const GenericCaps small = Caps(4, {uX, uY}, true);
+        Check(MapValid(m, &kHori) && !MapValid(m, &small), "a mapping naming buttons the pad does not have is not valid for it");
+    }
+
+    // ---- what is a pad ------------------------------------------------------------
+    printf("what is a pad\n");
+    {
+        Check(!ArriveGeneric(90, Info(0x1111, 0x2222, "port:phantom"), Caps(2, {}, false), "Keyboard"),
+              "a keyboard's two-button joystick part is not a pad");
+        Check(!ArriveGeneric(91, Info(0x1111, 0x2223, "port:phantom2"), Caps(8, {}, false), "Mouse"), "buttons without axes or hat: not a pad");
+        Check(Pads().empty(), "neither is listed");
+        Check(IsXInputPath(L"\\\\?\\HID#VID_045E&PID_02FF&IG_00#7&1a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"),
+              "an XInput device's path is told apart");
+        Check(!IsXInputPath(L"\\\\?\\HID#VID_0F0D&PID_00C1#7&2a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"),
+              "the HORIPAD's path is not an XInput one");
+        Kind k;
+        Check(Known(0x057E, 0x2009, k) && k == Kind::SwitchPro && Known(0x054C, 0x0CE6, k),
+              "the pads read by their own parser stay known (never generic)");
+        Check(!Known(0x0F0D, 0x00C1, k), "the HORIPAD is not one of them");
+    }
+
+    // ---- a HORIPAD for Nintendo Switch ----------------------------------------------
+    printf("HORIPAD for Nintendo Switch (0f0d:00c1)\n");
+    {
+        Check(ArriveGeneric(1, Info(0x0F0D, 0x00C1, "port:hori"), kHori, "HORIPAD S"), "it is a pad");
+        std::vector<Pad> p = Pads();
+        Check(p.size() == 1 && p[0].kind == Kind::Generic && p[0].player == 1 && p[0].name == "HORIPAD S", "listed as player 1, by its name");
+        Check(p.size() == 1 && p[0].mapFrom == kMapBuiltIn, "with its built-in mapping");
+        Check(p.size() == 1 && p[0].mapKey == ModelKey(0x0F0D, 0x00C1, 0x0100, kHori), "under its model's key");
+        FeedGeneric(1, Press(0)); // the first report: nothing held
+        GenericInput in = Press(1u << 2); // button 3: A
+        FeedGeneric(1, in);
+        std::vector<Live> s = Snapshot(false);
+        const Live* l = Find(s, "port:hori");
+        Check(l && (l->st.buttons & kEast) && !(l->st.buttons & kSouth), "button 3 is A (the right-hand one)");
+        Check(l && (l->menu & mA), "and confirms in the menu (Nintendo letters), whatever swapAB says");
+        Check(Active() == "port:hori", "it is the pad in hand");
+        Menu m = Poll(false);
+        Check((m.buttons & 0x1000) != 0, "the menu gets A");
+        FeedGeneric(1, Press(1u << 1));
+        m = Poll(false);
+        Check((m.buttons & 0x2000) != 0 && !(m.buttons & 0x1000), "button 2 is B");
+        FeedGeneric(1, Press(1u << 12));
+        Check((Poll(false).buttons & 0x0400) != 0, "button 13 is HOME");
+        FeedGeneric(1, Press(1u << 13));
+        Check(Poll(false).capture, "button 14 is capture");
+        FeedGeneric(1, Press(0, 0));
+        s = Snapshot(false);
+        l = Find(s, "port:hori");
+        Check(l && (l->st.buttons & kUp), "hat 0 is up");
+        FeedGeneric(1, Press(0, 3));
+        l = Find(s = Snapshot(false), "port:hori");
+        Check(l && (l->st.buttons & kRight) && (l->st.buttons & kDown), "hat 3 is down-right");
+        in = Press(0);
+        in.values[0] = 1.0f, in.values[1] = -1.0f, in.values[2] = -1.0f, in.values[3] = 1.0f; // raw 255, 0, 0, 255
+        FeedGeneric(1, in);
+        l = Find(s = Snapshot(false), "port:hori");
+        Check(l && Near(l->st.lx, 1) && Near(l->st.ly, 1), "the left stick: X right, Y up is positive");
+        Check(l && l->st.right && Near(l->st.rx, -1) && Near(l->st.ry, -1), "the right stick is on Z and Rz");
+        Clear({1});
+        Check(Pads().empty(), "unplugged: gone");
+    }
+
+    // ---- an unknown pad: the guess ---------------------------------------------
+    printf("unknown 12-button pad with two sticks\n");
+    {
+        const GenericCaps caps = Caps(12, {uX, uY, uZ, uRz}, false);
+        Check(ArriveGeneric(2, Info(0x1234, 0x5678, "port:gen"), caps, "USB Gamepad"), "it is a pad");
+        std::vector<Pad> p = Pads();
+        Check(p.size() == 1 && p[0].mapFrom == kMapGuess, "with a guessed mapping (the page offers to configure it)");
+        FeedGeneric(2, Press(0));
+        FeedGeneric(2, Press(1u << 0));
+        Check((Poll(false).buttons & 0x1000) != 0, "button 1 (the bottom one) confirms");
+        FeedGeneric(2, Press(1u << 1));
+        Check((Poll(false).buttons & 0x2000) != 0, "button 2 goes back");
+        FeedGeneric(2, Press(1u << 9));
+        Check((Poll(false).buttons & 0x0010) != 0, "button 10 is +");
+        GenericInput in = Press(0);
+        in.values[0] = 0.10f; // inside the dead zone (12 %)
+        in.values[1] = -0.56f;
+        FeedGeneric(2, in);
+        const Live* l = Find(Snapshot(false), "port:gen");
+        Check(l && Near(l->st.lx, 0) && Near(l->st.ly, 0.5f), "dead zone: 0.10 is nothing, 0.56 up is half way");
+        // The user's own mapping for the model: inverted X, a wider dead zone, A on button 4.
+        int from;
+        PadMap m = DefaultMap(0x1234, 0x5678, caps, from);
+        m.invert[aLX] = true;
+        m.deadzone = 30;
+        m.button[5] = 3, m.button[7] = 1; // East <- button 4, North <- button 2 (swapped)
+        m.nintendo = true;                // and East confirms
+        SetMap(p[0].mapKey, m);
+        in.values[0] = 0.65f, in.values[1] = 0;
+        FeedGeneric(2, in);
+        l = Find(Snapshot(false), "port:gen");
+        Check(l && Near(l->st.lx, -0.5f), "inverted, with the wider dead zone");
+        p = Pads();
+        Check(p.size() == 1 && p[0].mapFrom == kMapSaved, "the pad now goes by the user's mapping");
+        // Unplugged during a press, then plugged in again under another handle.
+        FeedGeneric(2, Press(1u << 3));
+        Remove(2);
+        Check(Poll(false).buttons == 0 && Pads().empty(), "unplugged while held: nothing stays down");
+        Check(ArriveGeneric(3, Info(0x1234, 0x5678, "port:gen"), caps, "USB Gamepad"), "plugged in again");
+        p = Pads();
+        Check(p.size() == 1 && p[0].mapFrom == kMapSaved && p[0].mapKey == ModelKey(0x1234, 0x5678, 0x0100, caps),
+              "same model key: the user's mapping applies again");
+        // A button held when it comes in counts only once let go.
+        FeedGeneric(3, Press(1u << 3));
+        Check(Poll(false).buttons == 0, "a button held when the pad came does not count");
+        FeedGeneric(3, Press(0));
+        Poll(false);
+        FeedGeneric(3, Press(1u << 3));
+        Check((Poll(false).buttons & 0x1000) != 0, "once let go it does (now A, by the user's mapping)");
+        ResetMap(p[0].mapKey);
+        p = Pads();
+        Check(p.size() == 1 && p[0].mapFrom == kMapGuess, "restored: the guess again");
+        Check(MapKeys().empty(), "and no mapping of the user's is left");
+        Clear({3});
+    }
+
+    // ---- a stick resting off centre when the pad comes ----------------------------
+    printf("phantom axis\n");
+    {
+        Check(ArriveGeneric(4, Info(0x3333, 0x0001, "port:drift"), Caps(6, {uX, uY}, false), "Drifty"), "a pad");
+        GenericInput in = Press(0);
+        in.values[0] = -1.0f; // stuck at one end
+        FeedGeneric(4, in);
+        FeedGeneric(4, in);
+        Check(Poll(false).lx == 0, "an axis off centre at arrival does not drive the menu");
+        in.values[0] = 0;
+        FeedGeneric(4, in);
+        in.values[0] = -1.0f;
+        FeedGeneric(4, in);
+        Check(Poll(false).lx < -0.9f, "after it came back once, it does");
+        Clear({4});
+    }
+
+    // ---- a pad with a hat ----------------------------------------------------------
+    printf("8-button pad with a hat and one stick\n");
+    {
+        Check(ArriveGeneric(5, Info(0x2345, 0x0001, "port:hat"), Caps(8, {uX, uY}, true), "Twin USB Joystick"), "it is a pad");
+        FeedGeneric(5, Press(0));
+        FeedGeneric(5, Press(0, 6));
+        const Live* l = Find(Snapshot(false), "port:hat");
+        Check(l && (l->st.buttons & kLeft) && !l->st.right, "hat 6 is left; no right stick");
+        Check((Poll(false).buttons & 0x0004) != 0, "the menu goes left");
+        Clear({5});
+    }
+
+    // ---- two identical pads ---------------------------------------------------------
+    printf("two identical pads\n");
+    {
+        ArriveGeneric(6, Info(0x0F0D, 0x00C1, "port:a"), kHori, "HORIPAD S");
+        ArriveGeneric(7, Info(0x0F0D, 0x00C1, "port:b"), kHori, "HORIPAD S");
+        std::vector<Pad> p = Pads();
+        Check(p.size() == 2 && p[0].id == "port:a" && p[1].id == "port:b" && p[0].player == 1 && p[1].player == 2, "both, players 1 and 2");
+        Check(p.size() == 2 && p[0].sameIndex == 0 && p[1].sameIndex == 1 && p[0].mapKey == p[1].mapKey, "one model, told apart");
+        FeedGeneric(6, Press(0));
+        FeedGeneric(7, Press(0));
+        FeedGeneric(7, Press(1u << 2));
+        Check(Active() == "port:b", "the second is in hand after pressing on it");
+        std::vector<Pad> game = ListForGame();
+        Check(!game.empty() && game[0].id == "port:b" && game[0].player == 1, "and is player 1 of the game started with it");
+        SetOrder({"port:b", "port:a"});
+        p = Pads();
+        Check(p.size() == 2 && p[0].id == "port:b", "the remembered order names generic pads too");
+        SetOrder({});
+        SetIgnored({p[0].mapKey});
+        Check(Pads().empty(), "ignored model: neither is listed");
+        std::vector<RawPad> raw = RawSnapshot();
+        Check(raw.size() == 2 && raw[0].ignored, "the configuration page still sees them, as ignored");
+        SetIgnored({});
+        Check(Pads().size() == 2, "no longer ignored: back");
+        Clear({6, 7});
+    }
+
+    // ---- wrapped as an XInput pad by another program ---------------------------------
+    printf("a generic pad that also shows up as an XInput slot\n");
+    {
+        ArriveGeneric(8, Info(0x1234, 0x5678, "port:wrapped"), Caps(12, {uX, uY, uZ, uRz}, false), "USB Gamepad");
+        SetXInput(0, true, 0, 0, 0);
+        FeedGeneric(8, Press(0));
+        Poll(false);
+        int presses = 0;
+        for (int round = 0; round < 3; round++) {
+            FeedGeneric(8, Press(1u << 0)); // A on the pad...
+            const Menu a = Poll(false);
+            SetXInput(0, true, 0x1000, 0, 0); // ... and its echo on the slot
+            const Menu b = Poll(false);
+            presses += (a.buttons & 0x1000) != 0;
+            FeedGeneric(8, Press(0));
+            SetXInput(0, true, 0, 0, 0);
+            const Menu c = Poll(false);
+            Check(!(c.buttons & 0x1000), "let go on both: nothing held");
+            (void)b;
+        }
+        Check(presses == 3, "each press counts");
+        std::vector<Pad> p = Pads();
+        Check(p.size() == 1 && p[0].id == "port:wrapped", "the slot is the pad's shadow: one pad, not two");
+        Clear({8});
+    }
+
+    // ---- the menu's remapping on top ---------------------------------------------------
+    printf("the menu's remapping applies on top\n");
+    {
+        ArriveGeneric(9, Info(0x0F0D, 0x00C1, "port:hori2"), kHori, "HORIPAD S");
+        FeedGeneric(9, Press(0));
+        int map[kActions];
+        GetRemap(map);
+        const int stock[kActions] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+        Check(RemapAssign(map, kConfirm, 6), "confirm put on X");
+        SetRemap(map);
+        FeedGeneric(9, Press(1u << 3)); // button 4: X
+        Check((Poll(false).buttons & 0x1000) != 0, "X on the HORIPAD confirms");
+        SetRemap(stock);
+        Clear({9});
+    }
+
+    printf("%d passed, %d failed\n", passed, failed);
+    return failed ? 1 : 0;
+}
