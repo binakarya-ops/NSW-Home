@@ -50,6 +50,7 @@ endif()
 add_library(nswhome_core STATIC
     src/data.cpp
     src/nsw.cpp
+    src/nupnx.cpp
     src/fwsound.cpp
     src/fwfont.cpp
     src/ryucfg.cpp
@@ -105,6 +106,15 @@ target_link_libraries(nswhome_gfxprobe PRIVATE nswhome_core)
 add_executable(nswhome_friends_test tools/friends_test.cpp src/friends.cpp src/fr_dht.cpp src/fr_net.cpp src/fr_crypto.cpp)
 target_link_libraries(nswhome_friends_test PRIVATE nswhome_warnings Threads::Threads)
 
+# The reader of NUP and NX containers (src/nupnx.cpp): the names taken for a
+# dump, its two checksums against published values, and the smallest file of
+# each kind written and read back. No other files needed (tools/nupnx_test.sh
+# has the full set, on Windows).
+add_executable(nswhome_nupnx_test tools/nupnx_test.cpp src/nupnx.cpp src/nsw.cpp)
+target_link_libraries(nswhome_nupnx_test PRIVATE nswhome_compat)
+
 enable_testing()
 add_test(NAME compat COMMAND nswhome_selftest)
 add_test(NAME friends COMMAND nswhome_friends_test)
+add_test(NAME nupnx_names COMMAND nswhome_nupnx_test names)
+add_test(NAME nupnx_self COMMAND nswhome_nupnx_test self ${CMAKE_CURRENT_BINARY_DIR})

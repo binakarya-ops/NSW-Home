@@ -3,6 +3,7 @@
 #include "content.h"
 #include "lang.h"
 #include "nsw.h"
+#include "nupnx.h"
 #include "padcfg.h"
 #include "padwish.h"
 #include "ryucfg.h"
@@ -66,6 +67,11 @@ const std::vector<EmuDef> kEmus = {
 // command line, settings file and account file (its src/common/fs/fs_paths.h,
 // src/core/launch_params.cpp). It is last so that the order in which a first
 // search prefers the others stays as it was.
+// Eglantine (github.com/Eglantine-Community/Eglantine), which Lichii builds on,
+// is Eden's tree as well: program "eglantine" (src/yuzu/CMakeLists.txt), data in
+// "user" beside it or in a folder called "eglantine", -f, -g <file> and -u <user>
+// (the same two files), qt-config.ini with external_content_dirs
+// (src/qt_common/config/qt_config.cpp). After Lichii, for the same reason.
 #define RYU_FORK L"--hide-updates --fullscreen %s", L"Ryujinx", L"system", L"--profile %s ", L"NativeWindow", 'r'
 #define YUZU(dir) L"-f -g %s", L##dir, L"keys", nullptr, L">Qt", 'y'
 const std::vector<EmuDef> kEmus = {
@@ -81,6 +87,7 @@ const std::vector<EmuDef> kEmus = {
     {"sudachi", L"Sudachi", {EXE("sudachi")}, YUZU("sudachi")},
     {"yuzu", L"yuzu", {EXE("yuzu")}, YUZU("yuzu")},
     {"lichii", L"Lichii", {EXE("lichii")}, YUZU("lichii")},
+    {"eglantine", L"Eglantine", {EXE("eglantine")}, YUZU("eglantine")},
 };
 #undef RYU_FORK
 #undef YUZU
@@ -280,16 +287,31 @@ std::string FallbackEmu() {
 //            "<id>.nca" only.
 //   Citron, Sudachi   not listed: their own trees could not be read (copies of
 //            them have no such loader, users report that Citron opens block ones).
+//   Eglantine   block ones only (its crypto/ncz_decompressor.h, the same words as Eden's).
 // An emulator not listed, a program added by hand and every Android app: not
 // known. A wrong "no" keeps a game from starting, a wrong "yes" or "not known"
 // only lets the emulator fail by itself: when in doubt, leave it out.
+//
+// The same table says who opens the two containers of decrypted dumps (nupnx.h;
+// Game::packed 3 and 4). `nup`: a .nup file; `nx`: an .nx one. Read from the
+// sources on 2026-11-29:
+//   Lichii      both (src/core/loader/loader.cpp: FileType::NUP and FileType::NX,
+//               told by the file's content; nup.cpp, nx.cpp).
+//   Eglantine   .nup only (its loader.cpp has FileType::NUP and no NX; there is no
+//               nx.cpp in its tree).
+//   Eden        neither (loader.cpp on master: nro, nso, nca, xci, xcz, nsp, nsz, kip).
+//   Ryujinx, Ryubing, Kenji-NX, Suyu, yuzu   neither, for the reasons above: a
+//               start by extension, and a fixed list of loaders in projects older
+//               than both formats. (Their sources could not be fetched again that
+//               day: this rests on what was read for the compressed dumps.)
+//   Citron, Sudachi   not listed: not known.
 namespace {
 const struct {
     const char* kind;
-    int blocks, solid;
+    int blocks, solid, nup, nx;
 } kPackedSupport[] = {
-    {"lichii", 1, 1}, {"eden", -1, 0}, {"ryujinx", 0, 0}, {"ryubing", 0, 0},
-    {"kenjinx", 0, 0}, {"suyu", 0, 0},  {"yuzu", 0, 0},
+    {"lichii", 1, 1, 1, 1},  {"eglantine", 1, 0, 1, 0}, {"eden", -1, 0, 0, 0}, {"ryujinx", 0, 0, 0, 0},
+    {"ryubing", 0, 0, 0, 0}, {"kenjinx", 0, 0, 0, 0},   {"suyu", 0, 0, 0, 0},  {"yuzu", 0, 0, 0, 0},
 };
 } // namespace
 
@@ -299,7 +321,7 @@ int EmuOpensPacked(const std::string& id, int packed) {
     if (!e || e->family == 'a' || EmuIsCustom(id)) return -1;
     const std::string kind = EmuKind(id);
     for (const auto& p : kPackedSupport)
-        if (kind == p.kind) return packed == 2 ? p.solid : p.blocks;
+        if (kind == p.kind) return packed == nupnx::kNx ? p.nx : packed == nupnx::kNup ? p.nup : packed == 2 ? p.solid : p.blocks;
     return -1;
 }
 
@@ -780,7 +802,7 @@ void FindExes(const std::wstring& root, int depth, std::vector<std::wstring>& ou
         if (e.name[0] == L'.' || e.name == L"node_modules") continue;
         int d = depth - 1;
         const std::wstring low = Lower(e.name);
-        for (const wchar_t* hint : {L"ryu", L"kenji", L"eden", L"suyu", L"citron", L"sudachi", L"yuzu", L"torzu", L"lichii", L"emul"})
+        for (const wchar_t* hint : {L"ryu", L"kenji", L"eden", L"suyu", L"citron", L"sudachi", L"yuzu", L"torzu", L"lichii", L"eglantine", L"emul"})
             if (low.find(hint) != std::wstring::npos) d = (std::max)(d, 2);
         if (d >= 0) FindExes(root + L"\\" + e.name, d, out);
     }
@@ -2343,7 +2365,8 @@ void PrepareEmulator(const std::string& emuId, int screenX, int screenY, const s
         wanted.push_back({"UI.Screenshots\\enable_screenshot_save_as", "false"});
         std::vector<std::string> shortcuts = {"Continue\\Pause%20Emulation", "Fullscreen", "Load\\Remove%20Amiibo", "Restart%20Emulation",
                                               "Stop%20Emulation", "Exit%20Eden", "Exit%20eden", "Exit%20suyu", "Exit%20citron",
-                                              "Exit%20sudachi", "Exit%20yuzu", "Exit%20Lichii", "Exit%20lichii"};
+                                              "Exit%20sudachi", "Exit%20yuzu", "Exit%20Lichii", "Exit%20lichii",
+                                              "Exit%20Eglantine", "Exit%20eglantine"};
         // A fork added by hand calls that one after itself: under the name of
         // its folder and under its program's (only what its file holds is changed).
         if (const EmuInstall* in = InstallOf(emuId))
@@ -2798,10 +2821,17 @@ std::vector<Game> ScanLibrary() {
         }
     };
     for (const auto& d : dirs) walk(d, 2);
-    // A game there both plain and compressed (.nsz, .xcz) is one game, and the
-    // first file of a title is the one that counts: the plain one, which every
-    // emulator opens.
-    std::stable_partition(files.begin(), files.end(), [](const Found& f) { return !nsw::IsPackedName(f.file); });
+    // A game there in several forms is one game, and the first file of a title
+    // is the one that counts. The order goes by how many emulators open each:
+    // the plain dump (.nsp, .xci), which all of them do; then the compressed
+    // one (.nsz, .xcz); then the two containers of decrypted dumps, .nup before
+    // .nx.
+    std::stable_sort(files.begin(), files.end(), [](const Found& a, const Found& b) {
+        auto rank = [](const std::wstring& f) {
+            return EndsWithI(f, L".nx") ? 3 : EndsWithI(f, L".nup") ? 2 : nsw::IsPackedName(f) ? 1 : 0;
+        };
+        return rank(a.file) < rank(b.file);
+    });
 
     // Cache of what was read from each dump, keyed by path; an entry is reused
     // while the file's size and modification time are unchanged. An entry
@@ -2827,9 +2857,12 @@ std::vector<Game> ScanLibrary() {
         g.file = f.file;
         g.size = f.size;
         size_t slash = f.file.find_last_of(L'\\');
-        const std::wstring fileName = f.file.substr(slash + 1, f.file.size() - slash - 5);
+        const std::wstring fileName = f.file.substr(slash + 1, f.file.find_last_of(L'.') - slash - 1); // (.nx is a letter shorter)
         g.name = fileName;
 
+        // A NUP or NX container (nupnx.h): 0, or which. Told by the file's
+        // first bytes, never by its name; such a file needs no keys.
+        int box = 0;
         std::vector<int> icons; // the languages the dump has an icon in
         int iconLanguage = -1;  // the one icons\<title id>.jpg was written from
         bool marked = false;    // the entry holds every language ("v": 2)
@@ -2839,7 +2872,9 @@ std::vector<Game> ScanLibrary() {
         auto read = [&]() -> std::string {
             nsw::Title t;
             std::string err;
-            if (!nsw::ReadTitle(f.file, keys, order, t, err)) return err.empty() ? "READ_FAILED" : err;
+            nupnx::Info info;
+            if (!(box ? nupnx::Read(f.file, order, t, info, err) : nsw::ReadTitle(f.file, keys, order, t, err)))
+                return err.empty() ? "READ_FAILED" : err;
             g.titleId = t.titleId;
             g.name = t.name.empty() ? fileName : t.name;
             g.publisher = t.publisher;
@@ -2852,13 +2887,25 @@ std::vector<Game> ScanLibrary() {
             // The icon file may be open (the menu is drawing it) and then cannot
             // be replaced: the language it is in stays the one written down, so
             // that the next search asks for it again.
-            if (t.icon.empty() || WriteAll(DataDir() + L"\\icons\\" + Widen(t.titleId) + L".jpg", t.icon.data(), t.icon.size()))
+            // (A dump with no title id has no icon file: icons\.jpg would be every such game's.)
+            if (t.icon.empty() || t.titleId.empty() || WriteAll(DataDir() + L"\\icons\\" + Widen(t.titleId) + L".jpg", t.icon.data(), t.icon.size()))
                 iconLanguage = t.iconLang;
             return {};
         };
 
         const Json* hit = cache.get(key.c_str());
-        const bool cached = hit && static_cast<uint64_t>(hit->number("size", 0)) == f.size && hit->s("mtime") == std::to_string(f.mtime);
+        bool cached = hit && static_cast<uint64_t>(hit->number("size", 0)) == f.size && hit->s("mtime") == std::to_string(f.mtime);
+        if (cached) {
+            // What the entry says; an entry that is an error from before these
+            // containers were read is looked at again.
+            const int kept = static_cast<int>(hit->number("packed", 0));
+            if (kept == nupnx::kNup || kept == nupnx::kNx) box = kept;
+            else if (!hit->s("error").empty() && (box = nupnx::Sniff(f.file)) != 0) cached = false;
+        } else {
+            box = nupnx::Sniff(f.file);
+        }
+        // A file called .nup or .nx that is neither is something else's file.
+        if (!box && nupnx::IsName(f.file)) continue;
         if (cached) {
             g.titleId = hit->s("titleId");
             if (!hit->s("name").empty()) g.name = Widen(hit->s("name"));
@@ -2882,14 +2929,14 @@ std::vector<Game> ScanLibrary() {
                 // The icon is in another language than the one this menu
                 // would get: only the dump has the right one. If it cannot be
                 // read now the old icon stays, and is asked for again next time.
-                if (!keys.empty() && nsw::PickLanguage(order, icons) != iconLanguage) read();
+                if ((box || !keys.empty()) && nsw::PickLanguage(order, icons) != iconLanguage) read();
             } else if (!keys.empty()) {
                 // Written before titles followed the menu's language. Without
                 // keys, or if the dump cannot be read now, the entry is kept
                 // as it is (and unmarked) rather than lost.
                 read();
             }
-        } else if (keys.empty()) {
+        } else if (keys.empty() && !box) {
             g.error = "NO_KEYS";
         } else {
             g.error = read();
@@ -2899,6 +2946,7 @@ std::vector<Game> ScanLibrary() {
         if (!cached && !g.error.empty() && nsw::IsPackedName(f.file)) g.packed = nsw::PackedKind(f.file);
         if (g.packed < 0 || g.packed > 2) g.packed = 0;
         if (g.packed == 0 && nsw::IsPackedName(f.file)) g.packed = 1;
+        if (box) g.packed = box;
         // A missing-keys failure is retried next time; everything else is cached.
         if (g.error != "NO_KEYS") {
             newCache += "  " + Quote(key) + ": {\"size\": " + std::to_string(f.size) + ", \"mtime\": " +
@@ -2921,13 +2969,14 @@ std::vector<Game> ScanLibrary() {
         // A dump of updates or DLC alone is not a game, whatever its name; an
         // update even carries its game's id, and would stand in for the game
         // when its file comes first ("X UPDATE.nsp" sorts before "X.nsp").
-        if (!keys.empty()) {
+        if (box || !keys.empty()) {
             content::Dump d;
             if (content::Probe(f.file, keys, d) && content::AddOnOnly(d)) continue;
         }
         // Updates and DLC dumped as separate files carry other title IDs and
-        // would show up as bogus tiles; base games end in 000.
-        if (!g.titleId.empty() && g.titleId.compare(g.titleId.size() - 3, 3, "000") != 0) continue;
+        // would show up as bogus tiles; base games end in 000. (A container
+        // says itself what it holds: asked just above.)
+        if (!box && !g.titleId.empty() && g.titleId.compare(g.titleId.size() - 3, 3, "000") != 0) continue;
         g.id = g.titleId.empty() ? "file:" + key : g.titleId;
         if (!seen.insert(g.id).second) continue;
 

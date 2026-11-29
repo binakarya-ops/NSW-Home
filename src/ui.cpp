@@ -11,6 +11,7 @@
 #include "lang.h"
 #include "netplay.h"
 #include "nsw.h"
+#include "nupnx.h"
 #include "padcfg.h"
 #include "padsys.h"
 #include "padwish.h"
@@ -1878,8 +1879,17 @@ void BeginPress(const std::string& id) {
 // in data.cpp has the table; GameEmulator: the emulator a start chooses).
 void StartLaunch(const std::string& id);
 
-// Why that emulator does not open a compressed dump of that kind.
+// The game's file is a NUP or an NX container (nupnx.h): the game with its
+// updates and DLC inside, and nothing compressed about it as far as the user
+// is concerned.
+bool BoxKind(int packed) {
+    return packed == nupnx::kNup || packed == nupnx::kNx;
+}
+
+// Why that emulator does not open a compressed dump of that kind, or a container.
 std::wstring PackedWhy(const std::string& emu, int packed) {
+    if (packed == nupnx::kNup) return EmuLabel(emu) + L" no abre archivos NUP (.nup).";
+    if (packed == nupnx::kNx) return EmuLabel(emu) + L" no abre archivos NX (.nx).";
     // (One that opens those compressed by blocks, or may: it is the single stream it cannot read.)
     if (packed == 2 && EmuOpensPacked(emu, 1) != 0)
         return L"Este archivo está comprimido en un solo bloque y " + EmuLabel(emu) + L" solo abre los comprimidos por bloques.";
@@ -1912,8 +1922,9 @@ bool PackedHolds(const std::string& id) {
     const std::wstring why = PackedWhy(emu, g->packed);
     if (other.empty()) {
         const std::wstring names = PackedOpeners(g->packed);
+        // (A container is not a compressed dump: there is nothing to decompress.)
         Info(why + (names.empty() ? L"" : L"\nEmuladores que sí los abren: " + names + L".") +
-             L"\nTambién puedes descomprimir el archivo.");
+             (BoxKind(g->packed) ? L"" : L"\nTambién puedes descomprimir el archivo."));
         return true;
     }
     Ask(why + L"\n¿Quieres iniciar este juego con " + EmuLabel(other) + L" a partir de ahora?", {L"Cancelar", L"Aceptar"},
@@ -11831,7 +11842,8 @@ void AddOptionRow(std::vector<Row>& out, const console::Row& cr) {
         r.value = cr.value;
     }
     if (id == "info.type") {
-        r.value = L"Programa de Switch"; // the emulators here run the first console's programs
+        // The second console's programs have ids from 04... (a .nup or .nx can hold one).
+        r.value = g && g->titleId.size() == 16 && g->titleId.compare(0, 2, "04") == 0 ? L"Programa de Switch 2" : L"Programa de Switch";
         r.act = nullptr;
         r.kind = RK::Panel;
         r.icon = 3;
@@ -11914,6 +11926,11 @@ struct CtModel {
     std::vector<std::string> disabled;
     // Updates / DLC left out because they are compressed dumps (.nsz, .xcz) of a kind this emulator does not open.
     std::vector<CtPacked> updPacked, dlcPacked;
+    // The game's own file is a NUP or NX container (nupnx.h): its updates and
+    // DLC are inside it and the emulator loads them by itself, so there is
+    // nothing to choose and nothing is written; how many it holds.
+    bool box = false;
+    int boxUpd = 0, boxDlc = 0;
 };
 CtModel ct;
 std::vector<content::Dump> ctDumps; // what the folders hold
@@ -11934,10 +11951,10 @@ const EmuDef* CtEmu(const std::string& gameId) {
 }
 
 bool CtExtDirs(const std::string& emu) {
-    // The ones whose source has external_content_dirs (Lichii is Eden's tree);
-    // any install of them, but not a program only said to be based on yuzu.
+    // The ones whose source has external_content_dirs (Lichii and Eglantine are
+    // Eden's tree); any install of them, but not a program only said to be based on yuzu.
     const std::string kind = EmuKind(emu);
-    return kind == "eden" || kind == "suyu" || kind == "lichii";
+    return kind == "eden" || kind == "suyu" || kind == "lichii" || kind == "eglantine";
 }
 
 std::wstring CtIni(const EmuDef& e) {
@@ -12026,7 +12043,24 @@ CtModel CtBuild(const std::string& gameId) {
     // emulator is known not to open (each file by its own kind: Eden reads those
     // compressed by blocks and skips the others without a word): it would be
     // handed a file it cannot read.
+    //
+    // Containers (.nup, .nx) are a thing apart. What is inside one belongs to
+    // that file alone: nothing in it is offered to a game started from another
+    // file, since an emulator's lists take whole dumps, not parts of a
+    // container. And a game that is a container gets no offers at all: the
+    // updates and DLC of loose dumps are patches of the encrypted game, which
+    // a container does not hold. Its own are counted for the rows to say so.
+    m.box = BoxKind(g->packed);
     for (const content::Dump& d : ctDumps) {
+        if (BoxKind(d.packed)) {
+            if (m.box && !_wcsicmp(d.file.c_str(), g->file.c_str()))
+                for (const content::Meta& x : d.metas) {
+                    m.boxUpd += x.type == content::kUpdate ? 1 : 0;
+                    m.boxDlc += x.type == content::kDlc ? 1 : 0;
+                }
+            continue;
+        }
+        if (m.box) continue;
         const bool closed = d.packed && EmuOpensPacked(e->id, d.packed) == 0;
         for (const content::Meta& x : d.metas) {
             if (x.app != m.tid) continue;
@@ -12160,7 +12194,7 @@ std::vector<std::wstring> CtNeededDirs() {
         const std::string rest = k.substr(25);
         for (const content::Dump& d : ctDumps)
             for (const content::Meta& x : d.metas) {
-                if (x.app != tid) continue;
+                if (x.app != tid || BoxKind(d.packed)) continue; // (a container's own are not chosen here)
                 if (rest == "update" && x.type == content::kUpdate && std::to_string(x.version) == kv.second) folder(d.file);
                 if (rest == "dlc." + content::Hex16(x.id) && x.type == content::kDlc && kv.second == "on") folder(d.file);
             }
@@ -12175,7 +12209,9 @@ bool CtWrite(const std::string& gameId) {
     CtModel m = CtBuild(gameId);
     if (m.emu.empty() || !m.have) return true;
     const std::string base = "content." + content::Hex16(m.tid) + ".";
-    const std::string up = CtWant(base + "update");
+    // A container's updates and DLC are not the emulator's lists' affair: a
+    // choice kept from when the game was a loose dump is not written for it.
+    const std::string up = m.box ? std::string() : CtWant(base + "update");
     bool ok = true;
     if (m.family == 'r') {
         if (up == "base") ok = content::ryu::SelectUpdate(m.dir, m.tid, L"") && ok;
@@ -12336,9 +12372,26 @@ void CtPackedRows(std::vector<Row>& rows, const std::vector<CtPacked>& left) {
     }
 }
 
+// The one thing the two pages say of a game that is a NUP or NX container.
+std::vector<Row> CtBoxRows() {
+    Game* g = FindGame(ct.game);
+    std::vector<Row> rows;
+    rows.push_back(PcText(L"Este archivo lleva dentro el juego, sus actualizaciones y su contenido descargable. El emulador los carga "
+                          L"por sí mismo: aquí no hay nada que elegir."));
+    if (g && !g->version.empty()) {
+        Row v = ValRow(L"Versión", g->version);
+        v.act = nullptr;
+        v.note = CtFileName(g->file);
+        lang::Ignore(v.note);
+        rows.push_back(v);
+    }
+    return rows;
+}
+
 std::vector<Row> CtUpdateRows() {
     CtPoll();
     if (ctBuilding) Touch(); // keep drawing until the search is in
+    if (ct.box) return CtBoxRows();
     std::vector<Row> rows;
     Game* g = FindGame(ct.game);
     const std::string key = "content." + content::Hex16(ct.tid) + ".update";
@@ -12390,6 +12443,7 @@ std::vector<Row> CtUpdateRows() {
 std::vector<Row> CtDlcRows() {
     CtPoll();
     if (ctBuilding) Touch();
+    if (ct.box) return CtBoxRows();
     std::vector<Row> rows;
     const std::string base = "content." + content::Hex16(ct.tid) + ".dlc.";
     if (ct.family != 'r') {
@@ -12515,13 +12569,17 @@ std::vector<Row> CtRows() {
     for (const content::Mod& x : ct.mods) mOn += x.on ? 1 : 0;
     for (const content::Cheat& c : ct.cheats) cOn += c.on ? 1 : 0;
     Row updRow = ValRow(L"Datos de actualización",
-                     busy ? L"Buscando…" : ct.sel >= 0 ? L"Versión " + ct.upd[static_cast<size_t>(ct.sel)].text : L"Sin actualizar",
+                     busy ? L"Buscando…"
+                     : ct.box ? (ct.boxUpd ? std::wstring(L"En el archivo") : std::wstring(L"Sin actualizar"))
+                     : ct.sel >= 0 ? L"Versión " + ct.upd[static_cast<size_t>(ct.sel)].text : L"Sin actualizar",
                      open(L"Datos de actualización", CtUpdateRows));
     updRow.note = L"Las actualizaciones, el contenido descargable, los mods y los trucos que usará " + CtEmuName() + L".";
     rows.push_back(updRow);
     rows.push_back(ValRow(L"Gestionar contenido descargable",
-                          busy ? L"Buscando…" : ct.family != 'r' && !ct.dlc.empty() ? (ct.dlcAll ? L"Activado" : L"Desactivado")
-                                                                                   : CtCount(dOn, static_cast<int>(ct.dlc.size())),
+                          busy ? L"Buscando…"
+                          : ct.box ? (ct.boxDlc ? std::wstring(L"En el archivo") : std::wstring(L"Ninguno"))
+                          : ct.family != 'r' && !ct.dlc.empty() ? (ct.dlcAll ? L"Activado" : L"Desactivado")
+                                                                : CtCount(dOn, static_cast<int>(ct.dlc.size())),
                           open(L"Gestionar contenido descargable", CtDlcRows)));
     rows.push_back(ValRow(L"Mods", CtCount(mOn, static_cast<int>(ct.mods.size())), open(L"Mods", CtModRows)));
     rows.push_back(ValRow(L"Trucos", CtCount(cOn, static_cast<int>(ct.cheats.size())), open(L"Trucos", CtCheatRows)));
@@ -18800,7 +18858,10 @@ void OnGameExit(const std::string& id, bool quick) {
         Info(L"El programa se ha cerrado nada más empezar.\n" + (g ? g->name : L"") +
              (g && g->pc ? L"" : L"\n\nComprueba el emulador en Configuración de la consola.") +
              // (an emulator the table does not say "no" for: it was let try)
-             (g && !g->pc && g->packed ? L"\nPuede que " + EmuLabel(GameEmulator(id)) + L" no abra archivos comprimidos (.nsz, .xcz)." : L""));
+             (!g || g->pc || !g->packed ? L""
+              : g->packed == nupnx::kNup ? L"\nPuede que " + EmuLabel(GameEmulator(id)) + L" no abra archivos NUP (.nup)."
+              : g->packed == nupnx::kNx ? L"\nPuede que " + EmuLabel(GameEmulator(id)) + L" no abra archivos NX (.nx)."
+                                        : L"\nPuede que " + EmuLabel(GameEmulator(id)) + L" no abra archivos comprimidos (.nsz, .xcz)."));
     }
     // Closed in order to change user: ask who plays and start it again.
     if (!quick && !relaunchId.empty() && relaunchId == id) {

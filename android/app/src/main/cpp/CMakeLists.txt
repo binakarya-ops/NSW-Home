@@ -152,6 +152,7 @@ add_library(main SHARED
     ${ROOT}/src/console_menus.cpp
     ${ROOT}/src/data.cpp
     ${ROOT}/src/nsw.cpp
+    ${ROOT}/src/nupnx.cpp
     ${ROOT}/src/fwsound.cpp
     ${ROOT}/src/fwfont.cpp
     ${ROOT}/src/ryucfg.cpp
