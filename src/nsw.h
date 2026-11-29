@@ -25,12 +25,14 @@ struct Title {
     std::vector<Names> all;
     std::vector<int> iconLangs;
     int iconLang = -1;
-    // What PackedKind says of the dump.
+    // What PackedKind says of the dump; 3 and 4 for the two containers of decrypted dumps, which
+    // nupnx.h reads (nupnx::kNup, nupnx::kNx).
     int packed = 0;
 };
 
-// A file name that is a dump's: .nsp, .xci, .nsz, .xcz, in any case. The one list of the file
-// types NSW-Home looks for.
+// A file name that is a dump's: .nsp, .xci, .nsz, .xcz, .nup, .nx, in any case. The one list of
+// the file types NSW-Home looks for. The last two are read by nupnx.h, not here, and only count
+// when the file's first bytes say so (nupnx::Sniff): ".nx" is other things' extension too.
 bool IsDumpName(const std::wstring& name);
 // The compressed ones of those: .nsz and .xcz.
 bool IsPackedName(const std::wstring& name);

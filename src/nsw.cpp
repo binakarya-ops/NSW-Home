@@ -862,7 +862,8 @@ bool IsPackedName(const std::wstring& name) {
 }
 
 bool IsDumpName(const std::wstring& name) {
-    return endsWithNoCase(name, L".nsp") || endsWithNoCase(name, L".xci") || IsPackedName(name);
+    return endsWithNoCase(name, L".nsp") || endsWithNoCase(name, L".xci") || IsPackedName(name) ||
+           endsWithNoCase(name, L".nup") || endsWithNoCase(name, L".nx");
 }
 
 int PackedKind(const std::wstring& file) {
