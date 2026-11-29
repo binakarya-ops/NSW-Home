@@ -2355,6 +2355,8 @@ bool ImageSize(Img& img, float& w, float& h) {
     return true;
 }
 
+bool PreloadReady(const Img&) { return true; } // (no decoding ahead here: decoded where drawn)
+
 bool Decoded(const Img& img) {
     return img.empty() || (img.generation == generation && (img.bmp || img.failed));
 }
@@ -2451,6 +2453,102 @@ bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t
     if (cut) cairo_surface_destroy(cut);
     if (!ok) out.clear();
     if (!ok && pixels) pixels->clear();
+    return ok;
+}
+
+// Pictures of their own again, as MakeThumbJpeg (any thread). PNG and JPEG.
+bool LoadPixels(const std::wstring& file, int maxSide, int& w, int& h, std::vector<uint8_t>& rgba) {
+    w = h = 0;
+    rgba.clear();
+    std::vector<uint8_t> bytes;
+    if (file.empty() || !ReadFileBytes(file, bytes, 48u << 20)) return false;
+    const uint8_t* d = bytes.data();
+    const size_t n = bytes.size();
+    cairo_surface_t* raw = nullptr;
+    if (n >= 8 && !memcmp(d, "\x89PNG\r\n\x1a\n", 8)) {
+        PngSource src{d, n, 0};
+        raw = cairo_image_surface_create_from_png_stream(PngRead, &src);
+    } else if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8) {
+        raw = DecodeJpeg(d, n);
+    }
+    if (!raw) return false;
+    int sw = cairo_image_surface_get_width(raw), sh = cairo_image_surface_get_height(raw);
+    if (cairo_surface_status(raw) != CAIRO_STATUS_SUCCESS || sw <= 0 || sh <= 0 || sw > 16384 || sh > 16384) {
+        cairo_surface_destroy(raw);
+        return false;
+    }
+    // As premultiplied 32-bit pixels, the form Shrink works on.
+    cairo_surface_t* argb = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, sw, sh);
+    bool ok = cairo_surface_status(argb) == CAIRO_STATUS_SUCCESS;
+    if (ok) {
+        cairo_t* c = cairo_create(argb);
+        cairo_set_source_surface(c, raw, 0, 0);
+        cairo_set_operator(c, CAIRO_OPERATOR_SOURCE);
+        cairo_paint(c);
+        ok = cairo_status(c) == CAIRO_STATUS_SUCCESS;
+        cairo_destroy(c);
+    }
+    cairo_surface_destroy(raw);
+    if (ok && maxSide > 0 && (sw > maxSide || sh > maxSide)) {
+        const double k = static_cast<double>(maxSide) / (std::max)(sw, sh);
+        const int tw = (std::max)(1, static_cast<int>(sw * k + 0.5)), th = (std::max)(1, static_cast<int>(sh * k + 0.5));
+        cairo_surface_t* small = Shrink(argb, tw, th);
+        cairo_surface_destroy(argb);
+        argb = small;
+        ok = argb != nullptr;
+    }
+    if (ok) {
+        cairo_surface_flush(argb);
+        w = cairo_image_surface_get_width(argb);
+        h = cairo_image_surface_get_height(argb);
+        const unsigned char* data = cairo_image_surface_get_data(argb);
+        const int stride = cairo_image_surface_get_stride(argb);
+        ok = data != nullptr;
+        if (ok) rgba.resize(static_cast<size_t>(w) * h * 4);
+        uint8_t* to = ok ? rgba.data() : nullptr;
+        for (int y = 0; ok && y < h; y++) {
+            const uint32_t* in = reinterpret_cast<const uint32_t*>(data + static_cast<size_t>(y) * stride);
+            for (int x = 0; x < w; x++, to += 4) {
+                const uint32_t a = in[x] >> 24;
+                for (int k = 0; k < 3; k++) {
+                    const uint32_t v = (in[x] >> (16 - 8 * k)) & 255;
+                    to[k] = static_cast<uint8_t>(a ? (std::min)(255u, (v * 255 + a / 2) / a) : 0);
+                }
+                to[3] = static_cast<uint8_t>(a);
+            }
+        }
+    }
+    if (argb) cairo_surface_destroy(argb);
+    if (!ok) {
+        w = h = 0;
+        rgba.clear();
+    }
+    return ok;
+}
+
+bool SavePixelsPng(const std::wstring& file, int w, int h, const std::vector<uint8_t>& rgba) {
+    if (w < 1 || h < 1 || rgba.size() != static_cast<size_t>(w) * h * 4) return false;
+    cairo_surface_t* s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    bool ok = cairo_surface_status(s) == CAIRO_STATUS_SUCCESS;
+    if (ok) {
+        cairo_surface_flush(s);
+        unsigned char* data = cairo_image_surface_get_data(s);
+        const int stride = cairo_image_surface_get_stride(s);
+        const uint8_t* in = rgba.data();
+        for (int y = 0; y < h; y++) {
+            uint32_t* to = reinterpret_cast<uint32_t*>(data + static_cast<size_t>(y) * stride);
+            for (int x = 0; x < w; x++, in += 4) {
+                const uint32_t a = in[3];
+                uint32_t px = a << 24;
+                for (int k = 0; k < 3; k++) px |= ((in[k] * a + 127) / 255) << (16 - 8 * k);
+                to[x] = px;
+            }
+        }
+        cairo_surface_mark_dirty(s);
+        ok = cairo_surface_write_to_png(s, port::NativePath(file).c_str()) == CAIRO_STATUS_SUCCESS;
+    }
+    cairo_surface_destroy(s);
+    if (!ok) remove(port::NativePath(file).c_str());
     return ok;
 }
 

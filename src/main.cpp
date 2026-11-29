@@ -2,10 +2,12 @@
 #include "app.h"
 #include "a11y.h"
 #include "amiibo.h"
+#include "pchost.h"
 #include "pcsys.h"
 #include "friends.h"
 #include "fwfont.h"
 #include "fwsound.h"
+#include "gameart.h"
 #include "mixqueue.h"
 #include "wincap.h"
 #include "ryucfg.h"
@@ -3681,7 +3683,7 @@ std::wstring PickWithDialog(bool folder, bool image = false, bool keys = false) 
     dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | (folder ? FOS_PICKFOLDERS : 0));
     if (!folder) {
         COMDLG_FILTERSPEC spec = {L"Programas", L"*.exe"};
-        if (image) spec = {L"Imágenes", L"*.png;*.jpg;*.jpeg;*.bmp;*.gif"};
+        if (image) spec = {L"Imágenes", L"*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp"};
         if (keys) spec = {L"Claves de la consola", L"*.keys"};
         dlg->SetFileTypes(1, &spec);
     }
@@ -3761,12 +3763,117 @@ std::string StoreStartWay(bool com, HRESULT hr) {
     return text;
 }
 
+// From its start on, the game's process is the one followed: its window, its end,
+// its time. (LaunchGame, and a game a launcher started for us: AdoptLauncherGame.)
+static void FollowGame(HANDLE proc, DWORD pid, const Game* game, const EmuDef* def, const std::string& id) {
+    gameProc = proc;
+    gamePid = pid;
+    pcsys::GameStarted(gamePid); // the headphone rows of Settings > Sonido act on this game's sound
+    showHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, OnEmulatorShow, gamePid, 0,
+                               WINEVENT_OUTOFCONTEXT);
+    gameStart = GetTickCount64();
+    gameWindowSeen = 0;
+    gameReadyAt = 0;
+    renderSince = 0;
+    menuHiddenForGame = false;
+    gameReadyChild = def ? def->readyChild : nullptr;
+    revealedBlind = launchDropAsked = false;
+    noSignalFrom = 0;
+    gameMainHwnd = nullptr;
+    gamePc = game->pc;
+    pcCloseAt = pcSince = 0;
+    pcSeen = nullptr;
+    gameGoneSince = 0;
+    closeAsked = false;
+    if (!relaunching) launchTries = 0;
+    runningId = id;
+    if (def) ViewerGameStarted(def->family); // an emulator: its window is never shown, only its picture (see "game viewer")
+    // Stay above the emulator until the game is ready.
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    RegisterHotKey(hwnd, HOTKEY_HOME, MOD_NOREPEAT, VK_HOME);
+}
+
+// ---- games an Epic Games Launcher has to start -----------------------------------
+// A program of an Epic game started on its own may refuse to run (it wants the
+// launcher's sign-in): such a game is started through the launcher's address
+// (art::EpicLaunchUrl) when its options say so or, by default, when its manifest
+// says it needs the launcher. The launcher then starts the program; that process
+// is found by its file and followed from then on, as if started here. A program
+// that does not show up within kLauncherWaitMs is given up on.
+constexpr ULONGLONG kLauncherWaitMs = 120000;
+std::wstring launcherExe; // the program the launcher is to start ("" = none awaited)
+std::string launcherId;
+ULONGLONG launcherUntil = 0, launcherLooked = 0;
+
+std::wstring EpicStartUrl(const Game& g) {
+    if (!g.pc || !g.aumid.empty()) return {};
+    std::string how;
+    for (const PcGame& p : cfg.pcGames)
+        if (p.id == g.id) how = p.launcher;
+    art::EpicApp app;
+    if (how == "direct" || !art::EpicAppOf(g.file, app)) return {};
+    return how == "epic" || app.requiresAuth ? art::EpicLaunchUrl(app) : std::wstring();
+}
+
+// The process running that file, or 0.
+DWORD ProcessOfFile(const std::wstring& file) {
+    DWORD found = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W pe = {sizeof pe};
+    const std::wstring name = file.substr(file.find_last_of(L"\\/") + 1);
+    for (BOOL more = Process32FirstW(snap, &pe); more && !found; more = Process32NextW(snap, &pe)) {
+        if (_wcsicmp(pe.szExeFile, name.c_str())) continue;
+        HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+        wchar_t path[MAX_PATH * 2];
+        DWORD len = ARRAYSIZE(path);
+        if (p && QueryFullProcessImageNameW(p, 0, path, &len) && !_wcsicmp(path, file.c_str())) found = pe.th32ProcessID;
+        if (p) CloseHandle(p);
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+// Once a pass of the main loop, while a launcher is starting a game.
+void AdoptLauncherGame() {
+    if (launcherExe.empty() || gameProc) return;
+    const ULONGLONG t = GetTickCount64();
+    if (t - launcherLooked < 500) return;
+    launcherLooked = t;
+    const Game* game = nullptr;
+    for (const auto& g : games)
+        if (g.id == launcherId) game = &g;
+    const DWORD pid = game && runningId == launcherId ? ProcessOfFile(launcherExe) : 0;
+    HANDLE proc = pid ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid) : nullptr;
+    if (proc) {
+        Log(L"the launcher started %s as %lu: followed", launcherExe.c_str(), pid);
+        launcherExe.clear();
+        FollowGame(proc, pid, game, nullptr, launcherId);
+        return;
+    }
+    if (t < launcherUntil && game && runningId == launcherId) return;
+    Log(L"the launcher did not start %s: given up", launcherExe.c_str());
+    launcherExe.clear();
+    if (runningId != launcherId) return; // something else since
+    const std::string id = runningId;
+    runningId.clear();
+    ShowMenu();
+    ui::OnGameExit(id, true);
+}
+
 std::string LaunchGame(const std::string& id) {
     const Game* game = nullptr;
     for (const auto& g : games)
         if (g.id == id) game = &g;
     const EmuDef* def = nullptr;
     std::wstring exe, cmd, cwd;
+    const std::wstring epicUrl = game ? EpicStartUrl(*game) : std::wstring();
+    if (simulate && !epicUrl.empty()) {
+        if (GetFileAttributesW(game->file.c_str()) == INVALID_FILE_ATTRIBUTES) return "PROGRAM_MISSING";
+        Log(L"would launch: %s", epicUrl.c_str());
+        runningId = id;
+        return {};
+    }
     if (simulate) { // offscreen test run: pretend it started
         if (game && game->pc && !game->aumid.empty()) {
             // A Store app: the same checks and choice of way as a real start, with
@@ -3791,9 +3898,22 @@ std::string LaunchGame(const std::string& id) {
         return {};
     }
     if (gameProc) return "RUNNING";
+    launcherExe.clear(); // a start a launcher never made: given up for this one
     if (!game) return "NO_GAME";
     const std::string err = GameCommand(*game, false, def, exe, cmd, cwd);
     if (!err.empty()) return err;
+    if (!epicUrl.empty()) {
+        Log(L"launch through the Epic Games Launcher: %s", epicUrl.c_str());
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", epicUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            return "SPAWN";
+        launcherExe = game->file;
+        launcherId = id;
+        launcherUntil = GetTickCount64() + kLauncherWaitMs;
+        launcherLooked = 0;
+        if (!relaunching) launchTries = 0;
+        runningId = id;
+        return {};
+    }
     Log(L"launch %hs: %s", def ? def->id : "pc", cmd.c_str());
 
     STARTUPINFOW si = {sizeof(si)};
@@ -3862,31 +3982,7 @@ std::string LaunchGame(const std::string& id) {
         CloseHandle(pi.hThread);
     }
 
-    gameProc = pi.hProcess;
-    gamePid = pi.dwProcessId;
-    pcsys::GameStarted(gamePid); // the headphone rows of Settings > Sonido act on this game's sound
-    showHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, OnEmulatorShow, gamePid, 0,
-                               WINEVENT_OUTOFCONTEXT);
-    gameStart = GetTickCount64();
-    gameWindowSeen = 0;
-    gameReadyAt = 0;
-    renderSince = 0;
-    menuHiddenForGame = false;
-    gameReadyChild = def ? def->readyChild : nullptr;
-    revealedBlind = launchDropAsked = false;
-    noSignalFrom = 0;
-    gameMainHwnd = nullptr;
-    gamePc = game->pc;
-    pcCloseAt = pcSince = 0;
-    pcSeen = nullptr;
-    gameGoneSince = 0;
-    closeAsked = false;
-    if (!relaunching) launchTries = 0;
-    runningId = id;
-    if (def) ViewerGameStarted(def->family); // an emulator: its window is never shown, only its picture (see "game viewer")
-    // Stay above the emulator until the game is ready.
-    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    RegisterHotKey(hwnd, HOTKEY_HOME, MOD_NOREPEAT, VK_HOME);
+    FollowGame(pi.hProcess, pi.dwProcessId, game, def, id);
     return {};
 }
 
@@ -4170,16 +4266,6 @@ bool RequestCapture() {
     return true;
 }
 
-// The first name the icon groups of a program are listed under: the icon
-// Windows itself shows for the file.
-static BOOL CALLBACK FirstIconGroup(HMODULE, LPCWSTR, LPWSTR name, LONG_PTR lp) {
-    auto* out = reinterpret_cast<std::pair<bool, std::wstring>*>(lp);
-    // (A number is carried as "#<number>", which FindResource reads back.)
-    out->second = IS_INTRESOURCE(name) ? L"#" + std::to_wstring(reinterpret_cast<ULONG_PTR>(name)) : std::wstring(name);
-    out->first = true;
-    return FALSE;
-}
-
 bool ProgramInfo(const std::wstring& exe, std::wstring& name, const std::wstring& iconPng) {
     bool found = false;
     // The name: from the version block, in the first language it lists.
@@ -4208,78 +4294,12 @@ bool ProgramInfo(const std::wstring& exe, std::wstring& name, const std::wstring
         }
     }
     if (iconPng.empty()) return found;
-
-    // The picture: the program's own icon at the largest size it carries, read
-    // from the file as data (nothing of the program runs).
-    HICON icon = nullptr;
+    // The picture: the program's own icon, on a ground of its own colours (art::ExeIcon).
     int side = 0;
-    if (HMODULE mod = LoadLibraryExW(exe.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)) {
-        std::pair<bool, std::wstring> group;
-        EnumResourceNamesW(mod, RT_GROUP_ICON, FirstIconGroup, reinterpret_cast<LONG_PTR>(&group));
-        HRSRC dir = group.first ? FindResourceW(mod, group.second.c_str(), RT_GROUP_ICON) : nullptr;
-        const BYTE* d = dir ? static_cast<const BYTE*>(LockResource(LoadResource(mod, dir))) : nullptr;
-        const DWORD dirSize = dir ? SizeofResource(mod, dir) : 0;
-        // An icon group: a 6-byte header (the count in its last two bytes),
-        // then 14 bytes per picture: width and height (0 means 256), colours,
-        // a spare byte, planes, bits per pixel, the size, and the picture's id.
-        int best = -1, bestBits = 0;
-        const int count = d && dirSize >= 6 ? d[4] | d[5] << 8 : 0;
-        for (int i = 0; i < count && 6 + (i + 1) * 14 <= static_cast<int>(dirSize); i++) {
-            const BYTE* e = d + 6 + i * 14;
-            const int w = e[0] ? e[0] : 256, bits = e[6] | e[7] << 8;
-            if (w > side || (w == side && bits > bestBits)) {
-                side = w;
-                bestBits = bits;
-                best = e[12] | e[13] << 8;
-            }
-        }
-        HRSRC res = best >= 0 ? FindResourceW(mod, MAKEINTRESOURCEW(best), RT_ICON) : nullptr;
-        if (res)
-            icon = CreateIconFromResourceEx(static_cast<PBYTE>(LockResource(LoadResource(mod, res))), SizeofResource(mod, res),
-                                            TRUE, 0x00030000, side, side, LR_DEFAULTCOLOR);
-        FreeLibrary(mod);
-    }
-    if (!icon) return found;
-    // Painted on a plain dark ground: most icons are a shape on nothing, and a
-    // tile is a full square. At its own size; the tile scales it when drawn.
-    BITMAPINFO bi = {};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = side;
-    bi.bmiHeader.biHeight = -side;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    DWORD* px = nullptr;
-    HDC dc = CreateCompatibleDC(nullptr);
-    HBITMAP dib = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&px), nullptr, 0);
-    bool ok = dc && dib && px;
-    if (ok) {
-        HGDIOBJ old = SelectObject(dc, dib);
-        for (int i = 0; i < side * side; i++) px[i] = 0xFF33363B;
-        ok = DrawIconEx(dc, 0, 0, icon, side, side, 0, nullptr, DI_NORMAL) != 0;
-        GdiFlush();
-        for (int i = 0; i < side * side; i++) px[i] |= 0xFF000000; // GDI leaves the alpha of what it paints at zero
-        SelectObject(dc, old);
-    }
-    IWICImagingFactory* wic = nullptr;
-    IWICStream* stream = nullptr;
-    IWICBitmapEncoder* encoder = nullptr;
-    IWICBitmapFrameEncode* frame = nullptr;
-    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
-    const UINT n = static_cast<UINT>(side);
-    ok = ok && SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) &&
-         SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(iconPng.c_str(), GENERIC_WRITE)) &&
-         SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
-         SUCCEEDED(encoder->Initialize(stream, WICBitmapEncoderNoCache)) && SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&
-         SUCCEEDED(frame->Initialize(nullptr)) && SUCCEEDED(frame->SetSize(n, n)) && SUCCEEDED(frame->SetPixelFormat(&format)) &&
-         SUCCEEDED(frame->WritePixels(n, n * 4, n * n * 4, reinterpret_cast<BYTE*>(px))) && SUCCEEDED(frame->Commit()) &&
-         SUCCEEDED(encoder->Commit());
-    if (frame) frame->Release();
-    if (encoder) encoder->Release();
-    if (stream) stream->Release();
-    if (wic) wic->Release();
-    if (dib) DeleteObject(dib);
-    if (dc) DeleteDC(dc);
-    DestroyIcon(icon);
+    std::vector<uint8_t> rgba, tile;
+    const bool ok = art::ExeIcon(exe, side, rgba) &&
+                    art::ComposeTilePixels(side, side, rgba, art::Kind::Icon, art::kTileSide, tile) &&
+                    gfx::SavePixelsPng(iconPng, art::kTileSide, art::kTileSide, tile);
     if (!ok) DeleteFileW(iconPng.c_str());
     return found || ok;
 }
@@ -4717,7 +4737,23 @@ static void RunStep(std::wstring what) {
             return;
         }
     float x = 0, y = 0, d = 0;
-    if (swscanf_s(what.c_str(), L"MDOWN:%f:%f", &x, &y) == 2) {
+    int pad = 0, button = 0;
+    if (swscanf_s(what.c_str(), L"PAD:%d:%d", &pad, &button) == 2) {
+        // A made-up pad's own button (0-based; -1 lets go) held down, read as
+        // the window's pad loop reads the pads: the pages see it at once, the
+        // menu gets the press of the A B X Y it turns into.
+        static WORD prev = 0;
+        pads::GenericInput in;
+        if (button >= 0) in.buttons = 1u << button;
+        pads::DebugFeedGeneric(pad, in);
+        const WORD held = pads::Poll(cfg.swapAB).buttons, pressed = held & ~prev;
+        prev = held;
+        const bool swap = cfg.swapAB;
+        if (pressed & XINPUT_GAMEPAD_A) ui::OnButton(swap ? Btn::B : Btn::A);
+        if (pressed & XINPUT_GAMEPAD_B) ui::OnButton(swap ? Btn::A : Btn::B);
+        if (pressed & XINPUT_GAMEPAD_X) ui::OnButton(swap ? Btn::Y : Btn::X);
+        if (pressed & XINPUT_GAMEPAD_Y) ui::OnButton(swap ? Btn::X : Btn::Y);
+    } else if (swscanf_s(what.c_str(), L"MDOWN:%f:%f", &x, &y) == 2) {
         ui::OnMouse(x, y, false); // the pointer gets there first, as a real press
         ui::OnMouse(x, y, true);
     } else if (swscanf_s(what.c_str(), L"MMOVE:%f:%f", &x, &y) == 2) {
@@ -4769,6 +4805,7 @@ static void RunStep(std::wstring what) {
 // `script` is a comma-separated list of <step>@<frame>, e.g. "A@0,RIGHT@40,A@90,B@200".
 // Steps: A B X Y UP DOWN LEFT RIGHT PLUS MINUS L R, plus HOME, RUN and EXIT (see RunStep),
 // STATE (--log: the menu's state, ui::DebugState) and NOCLOSE (the game ignores a close).
+// PAD:<pad>:<button> holds a made-up pad's own button (pads::DebugFake; -1 lets go).
 // A direction followed by '+' (LEFT+@24) arrives as a repeat of a held key.
 // While something takes text: TYPE (the letter x), ENTER, ESC, CHAR:<c> (that
 // character, e.g. CHAR:7 on a number pad), BKSP (the erase key) and
@@ -5083,6 +5120,7 @@ const wchar_t* const kHelp =
     L"Environment:\n"
     L"  NSWHOME_LOG=1      write how the window is drawn to nswhome.log in the data folder\n"
     L"  NSWHOME_LOG=<file> the same, to that file\n"
+    L"                     (either also writes scan.log in the data folder: each file the library search found, and why it was skipped)\n"
     L"  NSWHOME_RENDERER=hw|warp|software   force one way of drawing the window\n";
 
 std::wstring OsText() {
@@ -5192,6 +5230,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             fclose(f);
             return 0;
         } else if (!wcscmp(argv[i], L"--storepackage")) return 64;
+        else if (!wcscmp(argv[i], L"--pcart") && i + 3 < argc) {
+            // (tests) The picture a program added as a PC game gets (art::MakeProgramTile),
+            // its store folders only read: <out.png>, and into <report>
+            // how<TAB>steam app id<TAB>Epic launch address. NSWHOME_OFFLINE=1: no network.
+            wchar_t offline[4] = L"";
+            GetEnvironmentVariableW(L"NSWHOME_OFFLINE", offline, ARRAYSIZE(offline));
+            if (!wcscmp(offline, L"1")) pchost::SetOffscreen(true);
+            std::string how;
+            art::MakeProgramTile(argv[i + 1], argv[i + 2], DataDir() + L"\\icons\\fetch", how);
+            art::SteamApp steam;
+            art::EpicApp epic;
+            art::SteamAppOf(argv[i + 1], steam);
+            const std::wstring url = art::EpicAppOf(argv[i + 1], epic) ? art::EpicLaunchUrl(epic) : L"";
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, argv[i + 3], L"w, ccs=UTF-8") || !f) return 1;
+            fwprintf(f, L"%hs\t%hs\t%s\t%d\n", how.c_str(), steam.appid.c_str(), url.c_str(), epic.requiresAuth ? 1 : 0);
+            fclose(f);
+            return 0;
+        } else if (!wcscmp(argv[i], L"--pcart")) return 64;
         else if (!wcscmp(argv[i], L"--windowed")) windowed = true;
         else if (!wcscmp(argv[i], L"--background")) background = true;
         else if (!wcscmp(argv[i], L"--log")) logging = true;
@@ -5396,6 +5453,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             quit = true;
         }
         ULONGLONG t2 = GetTickCount64();
+        AdoptLauncherGame();
         TrackGameWindow();
         SyncCaptureKey();
         ULONGLONG t3 = GetTickCount64();

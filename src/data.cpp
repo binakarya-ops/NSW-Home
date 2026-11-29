@@ -1635,6 +1635,14 @@ std::vector<FreeProfile> FreeProfiles() {
     return out;
 }
 
+std::vector<FreeProfile> EmuProfileList(const std::string& emuId) {
+    std::vector<FreeProfile> out;
+    const EmuDef* e = FindEmu(emuId);
+    if (!e || NoFiles(*e)) return out;
+    for (const EmuProfile& p : ReadProfiles(*e, EmuFiles(*e))) out.push_back({p.id, p.name, {}});
+    return out;
+}
+
 std::string AdoptProfile(const std::string& profileId) {
     // The profile's id becomes the user's: play time recorded under it by an
     // earlier version is theirs again. Unless a user already has that id, as
@@ -1829,7 +1837,7 @@ std::string AddPcGame(const std::wstring& exe, const std::wstring& name) {
 #endif
     }
     if (missing) return "PC_MISSING";
-    PcGame g{PcGameId(exe), exe, name, {}, {}};
+    PcGame g{PcGameId(exe), exe, name, {}, {}, {}, {}};
     for (const PcGame& o : cfg.pcGames)
         if (o.id == g.id) return "PC_EXISTS";
     if (g.name.empty()) {
@@ -1850,7 +1858,7 @@ std::string AddStoreGame(const std::wstring& aumid, const std::wstring& name) {
 #else
     return "PC_MISSING"; // (no Store apps elsewhere)
 #endif
-    PcGame g{PcGameId(L"shell:AppsFolder\\" + aumid), L"shell:AppsFolder\\" + aumid, name.empty() ? aumid : name, {}, aumid};
+    PcGame g{PcGameId(L"shell:AppsFolder\\" + aumid), L"shell:AppsFolder\\" + aumid, name.empty() ? aumid : name, {}, aumid, "store", {}};
     for (const PcGame& o : cfg.pcGames)
         if (o.id == g.id) return "PC_EXISTS";
     cfg.pcGames.push_back(g);
@@ -1870,17 +1878,100 @@ void RenamePcGame(const std::string& id, const std::wstring& name) {
     SaveConfig();
 }
 
-std::string SetPcGameImage(const std::string& id, const std::wstring& imageFile) {
-    // Kept as it is under the picture's usual name: images are told apart by
-    // their contents when decoded, not by the ending.
-    return CopyFileW(imageFile.c_str(), PcIconFile(id).c_str(), FALSE) ? "" : "IO";
+void SetPcGameArt(const std::string& id, const std::string& how) {
+    for (PcGame& g : cfg.pcGames)
+        if (g.id == id) g.art = how;
+    SaveConfig();
+}
+
+void SetPcGameLauncher(const std::string& id, const std::string& launcher) {
+    for (PcGame& g : cfg.pcGames)
+        if (g.id == id) g.launcher = launcher;
+    SaveConfig();
 }
 
 void RemovePcGame(const std::string& id) {
     for (size_t i = 0; i < cfg.pcGames.size(); i++)
         if (cfg.pcGames[i].id == id) cfg.pcGames.erase(cfg.pcGames.begin() + i--);
     DeleteFileW(PcIconFile(id).c_str());
+    DeleteFileW(UserIconFile(id).c_str());
     SaveConfig();
+}
+
+// ---- a picture of the user's own for any game ---------------------------------
+
+std::wstring UserIconFile(const std::string& id) {
+    // A title ID as it is, a PC game's number after "pc_", anything else (a
+    // dump that could not be read: "file:<path>") by a number made from it.
+    std::string key;
+    if (id.size() == 16 && id.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos) {
+        key = id;
+    } else if (id.rfind("pc:", 0) == 0) {
+        key = "pc_" + id.substr(3);
+    } else {
+        uint64_t h = 1469598103934665603ull;
+        for (unsigned char c : id) h = (h ^ c) * 1099511628211ull;
+        char hex[24];
+        snprintf(hex, sizeof hex, "f_%016llx", static_cast<unsigned long long>(h));
+        key = hex;
+    }
+    return DataDir() + L"\\icons\\user_" + Widen(key) + L".jpg";
+}
+
+bool HasUserImage(const std::string& id) {
+    return Exists(UserIconFile(id));
+}
+
+std::string SetGameImageFramed(const std::string& id, const std::wstring& imageFile, const gfx::PicFrame& frame) {
+    if (id.empty() || imageFile.empty()) return "IO";
+    // Made beside it first: the picture on show stays whole if this fails.
+    const std::wstring file = UserIconFile(id), made = file + L".new.jpg";
+    if (!gfx::MakeAvatarFramed(imageFile, frame, made)) {
+        DeleteFileW(made.c_str());
+        return "IO";
+    }
+    if (!MoveFileExW(made.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(made.c_str());
+        return "IO";
+    }
+    return {};
+}
+
+void RestoreGameImage(const std::string& id) {
+    DeleteFileW(UserIconFile(id).c_str());
+}
+
+std::wstring NormGameTitle(const std::wstring& title) {
+    std::wstring out;
+    for (wchar_t c : title)
+        if (iswalnum(c) && c < 0x2100) out += static_cast<wchar_t>(towlower(c)); // (not ™ and its kind)
+    return out;
+}
+
+std::wstring DumpIconFile(const Game& g) {
+    if (g.pc || g.titleId.empty()) return {};
+    const std::wstring icon = DataDir() + L"\\icons\\" + Widen(g.titleId) + L".jpg";
+    return Exists(icon) ? icon : std::wstring();
+}
+
+std::wstring GameIconFile(const Game& g, const std::vector<Game>& all) {
+    if (HasUserImage(g.id)) return UserIconFile(g.id);
+    if (!g.pc) return DumpIconFile(g);
+    // A program with the title of a console game in the library: that game's
+    // picture (the same game, as the console shows it).
+    if (const Game* same = ConsoleTwin(g, all)) {
+        const std::wstring icon = GameIconFile(*same, all);
+        if (!icon.empty()) return icon;
+    }
+    return Exists(PcIconFile(g.id)) ? PcIconFile(g.id) : std::wstring();
+}
+
+const Game* ConsoleTwin(const Game& pc, const std::vector<Game>& all) {
+    const std::wstring title = NormGameTitle(pc.name);
+    if (!pc.pc || title.empty()) return nullptr;
+    for (const Game& o : all)
+        if (!o.pc && NormGameTitle(o.name) == title) return &o;
+    return nullptr;
 }
 
 // ---- several emulators ----------------------------------------------------
@@ -2726,10 +2817,46 @@ void LoadConfig() {
     if (const Json* a = j.get("pcGames"))
         for (const auto& g : a->arr)
             if (!g.s("id").empty() && !g.s("exe").empty())
-                cfg.pcGames.push_back({g.s("id"), Widen(g.s("exe")), Widen(g.s("name")), Widen(g.s("args")), Widen(g.s("aumid"))});
+                cfg.pcGames.push_back({g.s("id"), Widen(g.s("exe")), Widen(g.s("name")), Widen(g.s("args")), Widen(g.s("aumid")),
+                                       g.s("art"), g.s("launcher")});
     cfg.ownFirmware = Widen(j.s("ownFirmware"));
     cfg.ownKeys = Widen(j.s("ownKeys"));
     cfg.title = Widen(j.s("title"));
+    {
+        const int sort = static_cast<int>(j.number("allSort", 0));
+        cfg.allSort = sort >= 0 && sort <= 3 ? sort : 0;
+    }
+    cfg.groups.clear();
+    {
+        const double seq = j.number("groupSeq", 1);
+        cfg.groupSeq = seq >= 1 && seq < kGroupSeqMax ? static_cast<int>(seq) : 1;
+    }
+    if (const Json* a = j.get("groups"))
+        for (const Json& g : a->arr) {
+            if (g.s("id").empty() || static_cast<int>(cfg.groups.size()) >= kMaxGroups) continue;
+            // (A second group with the same id, from a config edited by hand, is dropped.)
+            const std::string gid = g.s("id");
+            if (std::any_of(cfg.groups.begin(), cfg.groups.end(), [&](const Group& o) { return o.id == gid; })) continue;
+            Group gr{gid, g.s("created"), Widen(g.s("name")), {}};
+            // The name as the keyboard would give it: trimmed, at most kGroupNameMax
+            // characters, and never empty.
+            while (!gr.name.empty() && gr.name.back() == L' ') gr.name.pop_back();
+            while (!gr.name.empty() && gr.name.front() == L' ') gr.name.erase(gr.name.begin());
+            if (gr.name.size() > static_cast<size_t>(kGroupNameMax)) gr.name.resize(kGroupNameMax);
+            if (gr.name.empty()) gr.name = L"Grupo";
+            if (const Json* m = g.get("members"))
+                for (const Json& id : m->arr)
+                    if (id.type == Json::Str && !id.str.empty() && static_cast<int>(gr.members.size()) < kMaxGroupTitles &&
+                        std::find(gr.members.begin(), gr.members.end(), id.str) == gr.members.end())
+                        gr.members.push_back(id.str);
+            // (An id number at or above the next one is moved past.)
+            if (gr.id.size() > 1 && gr.id.size() <= 10 && gr.id[0] == 'g' &&
+                std::all_of(gr.id.begin() + 1, gr.id.end(), [](char ch) { return ch >= '0' && ch <= '9'; })) {
+                const long long n = atoll(gr.id.c_str() + 1);
+                if (n + 1 < kGroupSeqMax) cfg.groupSeq = (std::max)(cfg.groupSeq, static_cast<int>(n + 1));
+            }
+            cfg.groups.push_back(std::move(gr));
+        }
     if (const Json* a = j.get("gameDirs"))
         for (const auto& d : a->arr) cfg.gameDirs.push_back(Widen(d.str));
     if (const Json* o = j.get("emulators"))
@@ -2855,12 +2982,24 @@ void SaveConfig() {
     }
     o += "],\n";
     o += "  \"title\": " + Quote(cfg.title) + ",\n";
+    o += "  \"allSort\": " + std::to_string(cfg.allSort) + ",\n  \"groupSeq\": " + std::to_string(cfg.groupSeq) + ",\n";
+    o += "  \"groups\": [";
+    for (size_t i = 0; i < cfg.groups.size(); i++) {
+        const Group& g = cfg.groups[i];
+        o += std::string(i ? ",\n    " : "\n    ") + "{\"id\": " + Quote(g.id) + ", \"name\": " + Quote(g.name) +
+             ", \"created\": " + Quote(g.created) + ", \"members\": [";
+        for (size_t k = 0; k < g.members.size(); k++) o += (k ? ", " : "") + Quote(g.members[k]);
+        o += "]}";
+    }
+    o += cfg.groups.empty() ? "],\n" : "\n  ],\n";
     o += "  \"ownFirmware\": " + Quote(cfg.ownFirmware) + ",\n  \"ownKeys\": " + Quote(cfg.ownKeys) + ",\n";
     o += "  \"pcGames\": [";
     for (size_t i = 0; i < cfg.pcGames.size(); i++)
         o += std::string(i ? ", " : "") + "{\"id\": " + Quote(cfg.pcGames[i].id) + ", \"exe\": " + Quote(cfg.pcGames[i].exe) +
              ", \"name\": " + Quote(cfg.pcGames[i].name) + ", \"args\": " + Quote(cfg.pcGames[i].args) +
-             (cfg.pcGames[i].aumid.empty() ? std::string() : ", \"aumid\": " + Quote(cfg.pcGames[i].aumid)) + "}";
+             (cfg.pcGames[i].aumid.empty() ? std::string() : ", \"aumid\": " + Quote(cfg.pcGames[i].aumid)) +
+             (cfg.pcGames[i].art.empty() ? std::string() : ", \"art\": " + Quote(cfg.pcGames[i].art)) +
+             (cfg.pcGames[i].launcher.empty() ? std::string() : ", \"launcher\": " + Quote(cfg.pcGames[i].launcher)) + "}";
     o += "],\n";
     o += "  \"gameDirs\": [";
     for (size_t i = 0; i < cfg.gameDirs.size(); i++) o += (i ? ", " : "") + Quote(cfg.gameDirs[i]);
@@ -3205,6 +3344,7 @@ std::vector<Game> ScanLibrary() {
         std::wstring file;
         uint64_t size, mtime;
         Loose loose; // an unpacked game: a folder (loose.kind != 0)
+        bool late = false; // a container of a standalone update and no base: comes after every base
     };
     std::vector<Found> files;
     std::function<void(const std::wstring&, int)> walk = [&](const std::wstring& dir, int depth) {
@@ -3226,14 +3366,63 @@ std::vector<Game> ScanLibrary() {
         }
     };
     for (const auto& d : dirs) walk(d, 2);
+
+    // NSWHOME_LOG (any value): scan.log in the data folder says, for every file found in the
+    // game folders, what it was taken for and whether it became a game, and why not (issue
+    // #27). Rewritten on every search, at most kScanLogMax bytes. Paths, title ids, versions
+    // and names only: never anything of the keys.
+    constexpr size_t kScanLogMax = 1u << 20;
+    const bool scanLog = !Env(L"NSWHOME_LOG").empty();
+    std::string slog;
+    size_t added = 0, skipped = 0, unreadable = 0, dropped = 0;
+    auto note = [&](const std::wstring& file, const char* kind, const std::string& outcome) {
+        if (!scanLog) return;
+        std::string line = Narrow(file) + " | " + kind + " | " + outcome + "\n";
+        if (slog.size() + line.size() > kScanLogMax - 256) {
+            dropped++;
+            return;
+        }
+        slog += line;
+    };
+    auto kindOf = [](const std::wstring& file, int box) -> const char* {
+        if (box == nupnx::kNup) return "nup";
+        if (box == nupnx::kNx) return "nx";
+        if (EndsWithI(file, L".nup")) return "nup?";
+        if (EndsWithI(file, L".nx")) return "nx?";
+        if (EndsWithI(file, L".nsz")) return "nsz";
+        if (EndsWithI(file, L".xcz")) return "xcz";
+        if (EndsWithI(file, L".xci")) return "xci";
+        return "nsp";
+    };
+    std::map<std::string, std::wstring> firstOf; // game id -> the file that gave it
+    if (scanLog) {
+        slog = "NSW-Home library search: " + std::to_string(dirs.size()) + " game folder(s), " + std::to_string(files.size()) +
+               " file(s) found\n";
+        for (const auto& d : dirs) slog += "folder | " + Narrow(d) + (Exists(d) ? "" : " | missing") + "\n";
+    }
     // A game there in several forms is one game, and the first file of a title
     // is the one that counts. The order goes by how many emulators open each:
     // the plain dump (.nsp, .xci), which all of them do; then the compressed
     // one (.nsz, .xcz); then the two containers of decrypted dumps, .nup before
     // .nx; last the unpacked games, which fewer emulators start.
+    // A container of a standalone update and no base starts the game too, but
+    // only stands in for it: the real base of the same id, in any form, comes
+    // first ("X + Update.nup" sorts before "X.nup" in a folder).
+    content::SetCache(DataDir() + L"\\content.json");
+    for (Found& f : files) {
+        if (f.loose.kind || !nupnx::IsName(f.file)) continue;
+        content::Dump d;
+        if (!content::Probe(f.file, keys, d) || d.metas.empty()) continue;
+        bool base = false, alone = false;
+        for (const content::Meta& m : d.metas) {
+            base = base || m.type == content::kGame;
+            alone = alone || (m.type == content::kUpdate && m.standalone);
+        }
+        f.late = alone && !base;
+    }
     std::stable_sort(files.begin(), files.end(), [](const Found& a, const Found& b) {
         auto rank = [](const Found& f) {
-            return f.loose.kind ? 4 : EndsWithI(f.file, L".nx") ? 3 : EndsWithI(f.file, L".nup") ? 2 : nsw::IsPackedName(f.file) ? 1 : 0;
+            return f.late ? 5 : f.loose.kind ? 4 : EndsWithI(f.file, L".nx") ? 3 : EndsWithI(f.file, L".nup") ? 2 : nsw::IsPackedName(f.file) ? 1 : 0;
         };
         return rank(a) < rank(b);
     });
@@ -3255,7 +3444,6 @@ std::vector<Game> ScanLibrary() {
     std::vector<Game> out;
     std::set<std::string> seen;
     std::string newCache = "{\n";
-    content::SetCache(DataDir() + L"\\content.json");
     // What every game gets once it is known to be one: its icon file, its play time.
     auto finish = [&](Game& g) {
         if (!g.titleId.empty()) {
@@ -3282,11 +3470,27 @@ std::vector<Game> ScanLibrary() {
             // small and in the clear, or a few NCA headers), never cached.
             Game g;
             nsw::Title t;
-            if (!ReadLoose(f.loose, keys, order, g, t)) continue;
+            if (!ReadLoose(f.loose, keys, order, g, t)) {
+                note(f.loose.dir, "folder", "skipped: an unpacked folder that is no game (no program or control data read)");
+                skipped++;
+                continue;
+            }
             // Its updates and DLC, unpacked too, are folders of their own: not games.
-            if (!g.titleId.empty() && g.titleId.compare(g.titleId.size() - 3, 3, "000") != 0) continue;
+            if (!g.titleId.empty() && g.titleId.compare(g.titleId.size() - 3, 3, "000") != 0) {
+                note(f.loose.dir, "folder", "skipped: title id " + g.titleId + " is an update or DLC, not a game");
+                skipped++;
+                continue;
+            }
             g.id = g.titleId.empty() ? "file:" + Narrow(Lower(f.loose.dir)) : g.titleId;
-            if (!seen.insert(g.id).second) continue;
+            if (!seen.insert(g.id).second) {
+                note(f.loose.dir, "folder", "skipped: duplicate of " + Narrow(firstOf[g.id]) + " (" + g.id + ")");
+                skipped++;
+                continue;
+            }
+            if (scanLog) firstOf[g.id] = f.loose.dir;
+            note(f.loose.dir, "folder", "added: " + (g.titleId.empty() ? std::string("no title id") : g.titleId) + ", version " +
+                                            (g.version.empty() ? std::string("-") : Narrow(g.version)) + ", \"" + Narrow(g.name) + "\"");
+            added++;
             // The icon file is written only when it changes (it may be open: the menu draws it).
             if (!t.icon.empty() && !g.titleId.empty()) {
                 const std::wstring icon = DataDir() + L"\\icons\\" + Widen(g.titleId) + L".jpg";
@@ -3350,7 +3554,11 @@ std::vector<Game> ScanLibrary() {
             box = nupnx::Sniff(f.file);
         }
         // A file called .nup or .nx that is neither is something else's file.
-        if (!box && nupnx::IsName(f.file)) continue;
+        if (!box && nupnx::IsName(f.file)) {
+            note(f.file, kindOf(f.file, 0), "skipped: not a NUP or NX container (no \"NUP\" at 0, no \"NXAR\" at 0 or 4096, or unreadable)");
+            skipped++;
+            continue;
+        }
         if (cached) {
             g.titleId = hit->s("titleId");
             if (!hit->s("name").empty()) g.name = Widen(hit->s("name"));
@@ -3416,15 +3624,47 @@ std::vector<Game> ScanLibrary() {
         // when its file comes first ("X UPDATE.nsp" sorts before "X.nsp").
         if (box || !keys.empty()) {
             content::Dump d;
-            if (content::Probe(f.file, keys, d) && content::AddOnOnly(d)) continue;
+            if (content::Probe(f.file, keys, d) && content::AddOnOnly(d)) {
+                int upd = 0, dlc = 0;
+                for (const content::Meta& m : d.metas) (m.type == content::kDlc ? dlc : upd)++;
+                note(f.file, kindOf(f.file, box),
+                     "skipped: updates/DLC only, no game that starts on its own (" + std::to_string(upd) + " update(s), " +
+                         std::to_string(dlc) + " DLC; id " + g.titleId + ")");
+                skipped++;
+                continue;
+            }
         }
         // Updates and DLC dumped as separate files carry other title IDs and
         // would show up as bogus tiles; base games end in 000. (A container
         // says itself what it holds: asked just above.)
-        if (!box && !g.titleId.empty() && g.titleId.compare(g.titleId.size() - 3, 3, "000") != 0) continue;
+        if (!box && !g.titleId.empty() && g.titleId.compare(g.titleId.size() - 3, 3, "000") != 0) {
+            note(f.file, kindOf(f.file, box), "skipped: title id " + g.titleId + " is an update or DLC, not a game");
+            skipped++;
+            continue;
+        }
         g.id = g.titleId.empty() ? "file:" + key : g.titleId;
-        if (!seen.insert(g.id).second) continue;
+        if (!seen.insert(g.id).second) {
+            note(f.file, kindOf(f.file, box), "skipped: duplicate of " + Narrow(firstOf[g.id]) + " (" + g.id + ")");
+            skipped++;
+            continue;
+        }
+        if (scanLog) firstOf[g.id] = f.file;
+        if (scanLog) {
+            std::string o = g.error.empty() ? "added: " : "added, unreadable (" + g.error + "): ";
+            o += (g.titleId.empty() ? std::string("no title id") : "title id " + g.titleId) + ", version " +
+                 (g.version.empty() ? std::string("-") : Narrow(g.version)) + ", \"" + Narrow(g.name) + "\" (name from " +
+                 (g.name == fileName ? "the file name" : "the dump") + (cached ? ", cached)" : ")");
+            note(f.file, kindOf(f.file, box), o);
+        }
+        if (g.error.empty()) added++;
+        else unreadable++;
         finish(g);
+    }
+    if (scanLog) {
+        if (dropped) slog += "(" + std::to_string(dropped) + " more line(s) not written: the log is full)\n";
+        slog += "summary | " + std::to_string(files.size()) + " found, " + std::to_string(added) + " added, " +
+                std::to_string(unreadable) + " added but unreadable, " + std::to_string(skipped) + " skipped\n";
+        WriteAll(DataDir() + L"\\scan.log", slog.data(), slog.size());
     }
     // The PC games: nothing to read from them here (name and picture were
     // taken when each was added), and their play time is all NSW-Home's own.
@@ -3436,7 +3676,6 @@ std::vector<Game> ScanLibrary() {
         g.file = p.exe;
         g.args = p.args;
         g.aumid = p.aumid;
-        if (Exists(PcIconFile(p.id))) g.icon.path = PcIconFile(p.id);
         const std::string suffix = "/" + g.id;
         for (const auto& pl : played) {
             const std::string& k = pl.first;
@@ -3451,6 +3690,11 @@ std::vector<Game> ScanLibrary() {
     WriteAll(cachePath, newCache.data(), newCache.size());
     content::SaveCache();
 
+    // The pictures: the user's own where there is one, a program's console twin's...
+    for (Game& g : out) {
+        const std::wstring icon = GameIconFile(g, out);
+        if (!icon.empty()) g.icon.path = icon;
+    }
     SortGames(out);
     scanLanguage = titleLanguage;
     return out;

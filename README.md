@@ -83,6 +83,19 @@ Change Program… to point it at the new file, keeping its name and the games th
 Native PC programs (for example recompiled games) can be added as games too; no emulator is
 needed for them.
 
+Each one gets a square picture of its own, made in the background once it is listed. If a console
+game in the library has the same title, it uses that game's icon. Otherwise the picture comes from
+Steam (its own library cache, or Steam's public image server when the cache does not have it), from
+the Epic Games Launcher (its catalog's box art), or, as a last resort, from the program's own icon.
+NSW-Home only reads the stores' folders, uses no accounts or keys, and asks nothing of any server
+other than those image servers. When it is offline, it tries again at the next start. An Epic game
+that needs its launcher starts through it ("Start With" in the program's options).
+
+Any game, console or PC, can show a picture of your choosing: its options > Change Image takes an
+image file and frames it into the square. The picture is kept in NSW-Home's data folder, and
+neither the dump nor the emulator is touched. Restore Original Image goes back. Friends are
+never sent these pictures, only the dumps' own icons.
+
 ### Launch options
 
 Extra command-line words can be typed with the on-screen keyboard (or a real one) in three places:
@@ -313,6 +326,17 @@ also written by itself whenever a step of the drawing setup fails. `NSWHOME_REND
 or `software` forces one way of drawing, which helps on PCs with several graphics adapters or a
 virtual display (Moonlight, Parsec, virtual display drivers). `NSW-Home.exe --version` prints the
 version.
+
+**A game is missing from the library.** With `NSWHOME_LOG` set (any value) every search of the
+game folders also writes `scan.log` in the data folder: one line per file found (path, kind,
+outcome), then a summary. A file is either `added` (title id, version, name and whether the name
+came from the dump or the file name; `added, unreadable (<code>)` when the dump could not be
+read, still listed by its file name) or `skipped` with the reason: not a NUP or NX container,
+updates/DLC only, a title id that is an update or DLC, or a duplicate of an earlier file of the
+same game (named). The log is rewritten on each search, stays under 1 MiB, and holds paths,
+title ids, versions and names only, nothing of your keys. The paths include your folder names (often your Windows user name): look the log over before you attach it to an issue. A NUP or NX file of a game's updates
+without its base (a dump whose base was empty) is listed as a game when the update starts on its
+own, as Lichii does: a NUP update with its own ExeFS or marked standalone, an NX update snapshot.
 
 ## Privacy
 

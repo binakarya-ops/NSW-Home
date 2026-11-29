@@ -186,6 +186,15 @@ bool MakeAvatar(const std::wstring& srcImage, Color bg, const std::wstring& init
 bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t matte, std::vector<uint8_t>& out,
                    std::vector<uint8_t>* pixels = nullptr);
 
+// A picture file's pixels, for work done on them away from the drawing: four
+// bytes each (red, green, blue, alpha; not premultiplied), the top row first,
+// reduced to fit `maxSide` pixels both ways (0: as it is). Like MakeThumbJpeg,
+// callable from any thread at any time. False, and nothing, when it cannot be
+// read (on Windows whatever WIC reads: PNG, JPEG, BMP, GIF, WebP with its codec).
+bool LoadPixels(const std::wstring& file, int maxSide, int& w, int& h, std::vector<uint8_t>& rgba);
+// Such pixels written as a PNG file (replaced when there). Any thread.
+bool SavePixelsPng(const std::wstring& file, int w, int h, const std::vector<uint8_t>& rgba);
+
 // ---- framing a picture into a square (the profile picture's "Ajustar imagen") ----
 // The picture's size as decoded (pixels after maxSize; on Windows in the
 // bitmap's own units, which keep its proportions). False if it cannot be read.
@@ -197,6 +206,9 @@ bool ImageSize(Img& img, float& w, float& h);
 // picture themselves otherwise: what is drawn is the same either way. Does
 // nothing where decoding ahead is not available.
 void Preload(Img& img);
+// True once a decode Preload started on has finished (Image will then not wait
+// for it). Where nothing is decoded ahead: always true.
+bool PreloadReady(const Img& img);
 // How a picture sits in a square: turned `quarter` quarter turns clockwise,
 // scaled to cover the square and then `zoom` times more, its centre `panX`,
 // `panY` widths of the square right of / below the square's centre. Measured

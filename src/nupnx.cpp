@@ -571,6 +571,10 @@ void ReadNup(Src& s, Raw& raw, Info& info) {
         uint64_t id = 0, metaOff = 0;
         uint32_t version = 0, metaSize = 0;
         int kind = 0;
+        // Marked standalone_update (flags bit 0): the packer's mark for updates packed
+        // from a dump whose base/ was empty. An ExeFS alone is not enough: nearly every
+        // update has one, and its RomFS is still a patch of a base found elsewhere.
+        bool program = false;
     };
     std::vector<Pkg> pkgs;
     for (uint32_t i = 0; i < count; i++) {
@@ -581,6 +585,7 @@ void ReadNup(Src& s, Raw& raw, Info& info) {
         p.kind = r[0x18];
         p.metaOff = rd64(r + 0x20);
         p.metaSize = rd32(r + 0x28);
+        p.program = (r[0x19] & 1) != 0;
         pkgs.push_back(p);
     }
 
@@ -601,6 +606,7 @@ void ReadNup(Src& s, Raw& raw, Info& info) {
             out.kind = p.kind;
             out.id = p.id;
             out.version = p.version;
+            out.standalone = p.kind == 1 && p.program;
             info.packages.push_back(out);
         }
     }
@@ -831,6 +837,9 @@ void ReadNx(Src& s, Raw& raw, Info& info) {
     const uint8_t* appT = table(48, apps, 80);
     const uint8_t* snapT = table(64, snaps, 120);
     const uint8_t* locT = table(72, locs, 24);
+    const uint32_t progs = rd32(c + 24);
+    if (progs > 16384) fail("BAD_FORMAT");
+    const uint8_t* progT = table(56, progs, 64);
     const uint64_t poolOff = rd64(c + 96), poolSize = rd64(c + 104);
     if (poolOff > n || poolSize > n - poolOff) fail("BAD_FORMAT");
     // A string: an offset into the pool and a length; absent is 0xffffffff, 0.
@@ -873,6 +882,9 @@ void ReadNx(Src& s, Raw& raw, Info& info) {
         p.display = Wide(display);
         // (A DLC made from a NUP or a folder carries its own title id where others have a content id.)
         p.id = p.kind != 2 ? info.id : (sn[5] & 2) ? rd64(sn + 32) : 0;
+        // (Lichii boots any snapshot but a DLC's whose program is the primary one, kind 0.)
+        const uint32_t prog = rd32(sn);
+        p.standalone = p.kind == 1 && prog < progs && progT[static_cast<size_t>(prog) * 64 + 12] == 0;
         info.base = info.base || p.kind == 0;
         info.updates = info.updates || p.kind == 1;
         info.dlc = info.dlc || p.kind == 2;

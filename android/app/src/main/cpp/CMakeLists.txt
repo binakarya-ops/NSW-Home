@@ -172,6 +172,7 @@ add_library(main SHARED
     ${ROOT}/src/fwtext.cpp
     ${ROOT}/src/lang.cpp
     ${ROOT}/src/netplay.cpp
+    ${ROOT}/src/gameart.cpp
     ${ROOT}/src/friends.cpp
     ${ROOT}/src/fr_dht.cpp
     ${ROOT}/src/fr_net.cpp

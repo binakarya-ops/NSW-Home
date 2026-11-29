@@ -203,7 +203,7 @@ class Nup:
         pool_off = toc_size - len(pool)
         toc += struct.pack('<4sIQQQQQ', b'TOC\x01', count, dir_count, file_count, pool_off, len(pool), 0)
         for i, p in enumerate(packages):
-            toc += struct.pack('<QIIIIBBHIQI20s', p['tid'], i * 2, 0xffffffff, i * 2 + 1, p['version'], p['kind'],
+            toc += struct.pack('<QIIIIBBHIQI20s', p['tid'], i * 2, i * 2 + 1 if p.get('exefs') else 0xffffffff, i * 2 + 1, p['version'], p['kind'],
                                p.get('flags', 0), 0, 0, self.metas[i][0], self.metas[i][1], b'')
         first = 0
         for (off, ln), kids in dirs:
@@ -536,7 +536,26 @@ def main():
                   dict(kind=ADDON, tid=N[8] + 0x1001, version=0, meta=None), dict(kind=ADDON, tid=N[8] + 0x1002, version=0, meta=None)])
     add('good', 'bundle.nup', bundle.data, 3, expect_ok(N[8], 'Bundle', 'Pub B', '1.2.0', holds='bud', icon='jpeg:BUN', pkgs=5))
     add('good', 'update-only.nup', Nup([dict(kind=UPDATE, tid=N[9], version=0x10000, flags=1, meta=[(VERSION_T, text('1.0.1')), (NAME_T, text('Only Update'))])]).data,
-        3, expect_ok(N[9], 'Only Update', '', '1.0.1', holds='-u-'))
+        3, expect_ok(N[9], 'Only Update', '', '1.0.1', holds='-U-'))
+    # Issue #27: dumps whose base/ was empty are packed as updates alone, which Lichii boots.
+    # A big Switch 2 game, update and DLC, the name with characters off ASCII: the update has
+    # its own ExeFS and the packer's standalone mark.
+    add('good', 'Pokémon Pokopia + Update 2.0.1a + DLC.nup',
+        Nup([dict(kind=UPDATE, tid=N[17], version=0x20001, exefs=True, flags=1, meta=[(VERSION_T, text('2.0.1a')), (NAME_T, text('Pokémon Pokopia'))]),
+             dict(kind=ADDON, tid=N[17] + 0x1001, version=0, meta=None)]).data,
+        3, expect_ok(N[17], 'Pokémon Pokopia', '', '2.0.1a', holds='-Ud', pkgs=2))
+    # An update with neither (a patch of a base found elsewhere): still no game.
+    add('good', 'patch-only.nup', Nup([dict(kind=UPDATE, tid=N[18], version=0x10000, meta=[(VERSION_T, text('1.0.1')), (NAME_T, text('Patch Only'))])]).data,
+        3, expect_ok(N[18], 'Patch Only', '', '1.0.1', holds='-u-'))
+    # An update with its own ExeFS but no standalone mark: an ordinary update (nearly all have
+    # an ExeFS), its RomFS a patch. No game.
+    add('good', 'exefs-patch.nup', Nup([dict(kind=UPDATE, tid=N[19], version=0x10000, exefs=True, meta=[(VERSION_T, text('1.0.2')), (NAME_T, text('Exefs Patch'))])]).data,
+        3, expect_ok(N[19], 'Exefs Patch', '', '1.0.2', holds='-u-'))
+    # A base and a standalone update of the same game side by side: the base wins, though
+    # "Twin + Update 1.0.1.nup" comes first in the folder.
+    add('good', 'Twin + Update 1.0.1.nup', Nup([dict(kind=UPDATE, tid=N[20], version=0x10000, flags=1, meta=[(VERSION_T, text('1.0.1')), (NAME_T, text('Twin Update'))])]).data,
+        3, expect_ok(N[20], 'Twin Update', '', '1.0.1', holds='-U-'))
+    add('good', 'Twin.nup', Nup([base(N[20], [(VERSION_T, text('1.0.0')), (NAME_T, text('Twin Base'))])]).data, 3, expect_ok(N[20], 'Twin Base', '', '1.0.0'))
     add('good', 'source-name.nup', Nup([base(N[10], [(SOURCE_T, text('Dumped Name [v0].nsp'))])]).data, 3, expect_ok(N[10], 'Dumped Name [v0]'))
     add('good', 'loc-only.nup',
         Nup([base(N[11], [(TITLES_T, localized([('en-us', 'Loc EN'), ('ja', 'ロック')])),
@@ -604,6 +623,14 @@ def main():
                          snaps=[dict(type=NX_BASE, version=0, display='1.0.0'), dict(type=NX_UPDATE, version=0x10000, display='1.1.0'),
                                 dict(type=NX_DLC, version=0, tid=X[2] + 0x1001), dict(type=NX_DLC, version=0, tid=X[2] + 0x1002)], shown=1)])
     add('good', 'bundle.nx', xbundle.data, 4, expect_ok(X[2], 'Bundle NX', 'Pub XB', '1.1.0', plat=2, holds='bud', icon='jpeg:XBUN', pkgs=4))
+    # Issue #27: an NX of updates alone (every snapshot is a complete view, its §8), as Lichii boots it.
+    add('good', 'Mario Kart World + Update 1.8.0.nx', Nx([nx_app(X[13], title='Mario Kart World', snaps=[dict(type=NX_UPDATE, version=0x80000, display='1.8.0')])]).data,
+        4, expect_ok(X[13], 'Mario Kart World', '', '1.8.0', plat=2, holds='-U-'))
+    add('good', 'Twin NX + Update 1.0.1.nx', Nx([nx_app(X[15], title='Twin NX Update', snaps=[dict(type=NX_UPDATE, version=0x10000, display='1.0.1')])]).data,
+        4, expect_ok(X[15], 'Twin NX Update', '', '1.0.1', plat=2, holds='-U-'))
+    add('good', 'Twin NX.nx', Nx([nx_app(X[15], title='Twin NX Base')]).data, 4, expect_ok(X[15], 'Twin NX Base', '', '1.0.0', plat=2))
+    add('good', 'standalone.nx', Nx([nx_app(X[14], title='Standalone NX', snaps=[dict(type=3, version=0x10000, display='1.0.1'), dict(type=NX_DLC, version=0, tid=X[14] + 0x1001)])]).data,
+        4, expect_ok(X[14], 'Standalone NX', '', '1.0.1', plat=2, holds='-Ud', pkgs=2))
     add('good', 'bare.nx', Nx([nx_app(X[3], snaps=[dict(type=NX_BASE, version=0)], shown=None)]).data, 4, expect_ok(X[3], plat=2))
     add('good', 'nacp-only.nx', Nx([nx_app(X[4], nacp=nacp(nacp_titles, '4.5.6'), snaps=[dict(type=NX_BASE, version=0)])]).data, 4,
         per(X[4], dict(ver='4.5.6', plat=2, langs=4), es=dict(name='Nacp ES', pub='Pub ES'), ja=dict(name='ナカプ', pub='Pub JA'),

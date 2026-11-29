@@ -787,11 +787,13 @@ std::vector<FIcons::One> FriendsIconGames(int u, std::vector<std::wstring>* pass
             if (passed) passed->push_back(g.name);
             return;
         }
-        if (g.icon.path.empty() || out.size() >= kFIconGames) return;
+        // The dump's own icon: a picture the user chose for the game is theirs, not sent.
+        const std::wstring file = DumpIconFile(g);
+        if (file.empty() || out.size() >= kFIconGames) return;
         const std::string id = FriendLowerId(g.titleId);
         for (const auto& have : out)
             if (have.id == id) return;
-        out.push_back({id, g.icon.path, std::string()});
+        out.push_back({id, file, std::string()});
     };
     if (u == cfg.currentUser && !runningId.empty())
         if (const Game* g = FindGame(runningId)) take(*g);
