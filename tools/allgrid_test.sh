@@ -19,14 +19,15 @@ N=48
 python tools/allgrid_check.py setup "$(W "$T")" $N || exit 1
 fails=0
 # Down a row at a time, then held down (a repeat every 4 frames: the next move comes while the grid
-# still glides), all the way up the same way, and a step to the side and down again.
-WALK="DOWN@5,DOWN@20,DOWN@40,DOWN+@44,DOWN+@48,DOWN+@52,DOWN+@56,UP@80,UP+@84,UP+@88,UP+@92,UP+@96,UP+@100,UP@115,RIGHT@130,DOWN@140,DOWN@146,UP@150"
+# still glides), all the way up the same way, a step to the side and down again, and two more single
+# moves down, each left time to settle (the first style's glide is checked on those).
+WALK="DOWN@5,DOWN@20,DOWN@40,DOWN+@44,DOWN+@48,DOWN+@52,DOWN+@56,UP@80,UP+@84,UP+@88,UP+@92,UP+@96,UP+@100,UP@115,RIGHT@130,DOWN@140,DOWN@146,UP@150,DOWN@175,DOWN@195"
 for st in "2 1" "2 0" "1 1" "1 0"; do
   set -- $st
   name="style $1, $([ $2 = 1 ] && echo dark || echo light)"
   python tools/allgrid_check.py style "$(W "$T")" $1 $2
   out="$T/s$1d$2"; mkdir -p "$out"
-  nsw "$EXE" --shotseq all "$(W "$out")" 175 "$WALK" >/dev/null 2>&1 || { echo "  FAIL $name: the run ended badly"; fails=$((fails+1)); continue; }
+  nsw "$EXE" --shotseq all "$(W "$out")" 230 "$WALK" >/dev/null 2>&1 || { echo "  FAIL $name: the run ended badly"; fails=$((fails+1)); continue; }
   echo "$name"
   if python tools/allgrid_check.py check "$(W "$out")" $1 $2 $N "$WALK"; then echo "  ok   $name"; else echo "  FAIL $name"; fails=$((fails+1)); fi
   [ -n "$KEEP" ] || rm -rf "$out"
