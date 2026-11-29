@@ -5,6 +5,8 @@ completely out of sight. NSW-Home starts the game in the emulator of your choice
 inside its own window, and handles everything around the game itself: users, settings, controllers,
 screenshots, friends, updates and add-ons. The emulator only emulates.
 
+![NSW-Home in use: the game row, all software, System Settings and starting a game](docs/screenshots/demo.gif)
+
 ![Home, second-generation style](docs/screenshots/home-2.jpg)
 
 | | |
