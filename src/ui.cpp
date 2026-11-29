@@ -6376,11 +6376,13 @@ void ScTransfer() {
     }
     const emudata::Root r = roots[0];
     const User u = cfg.users[cfg.currentUser];
+    // The emulator keeps them under the profile the user is there, which need not have the user's id.
+    const std::string profile = UserProfileId(u, r.emu);
     std::string err;
-    const auto saves = emudata::UserSaves(r, u.id, err);
+    const auto saves = emudata::UserSaves(r, profile, err);
     uint64_t bytes = 0;
     for (const auto& s : saves) bytes += emudata::TreeSize(s.second);
-    const std::wstring own = emudata::UserSaveFolder(r, u.id);
+    const std::wstring own = emudata::UserSaveFolder(r, profile);
     const std::wstring folder = !own.empty() && emudata::IsDir(own) ? own : r.dir + L"\\" + emudata::SaveParts(r)[0];
     std::wstring text = L"Datos de guardado de " + ScUserName(u) + L" (" + EmuLabel(r.emu) + L")\n\n" + folder + L"\n";
     const bool canExport = err.empty() && !saves.empty();
@@ -6394,14 +6396,14 @@ void ScTransfer() {
                                  : L". Este emulador guarda una carpeta por usuario.");
     std::vector<std::wstring> buttons = {L"Cerrar", L"Abrir carpeta"};
     if (canExport) buttons.push_back(L"Exportar una copia");
-    Ask(text, buttons, [r, u, folder](int b) {
+    Ask(text, buttons, [r, u, profile, folder](int b) {
         if (b == 1) RevealFile(folder);
         if (b != 2) return;
         const std::wstring dir = ScChooseFolder();
         if (dir.empty()) return;
         const std::wstring dest = dir + L"\\NSW-Home " + ScUserName(u) + L" " + emudata::Stamp();
         auto out = std::make_shared<emudata::Outcome>();
-        ScRun(L"Copiando los datos de guardado…", [r, u, dest, out] { *out = emudata::ExportUserSaves(r, u.id, dest); },
+        ScRun(L"Copiando los datos de guardado…", [r, profile, dest, out] { *out = emudata::ExportUserSaves(r, profile, dest); },
               [out, dest] {
                   ScReport(*out, L"Copia terminada: " + ScSize(out->bytes) + L".\n\n" + dest +
                                      L"\nUna carpeta por programa, con su identificador como nombre.");

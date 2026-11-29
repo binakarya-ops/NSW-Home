@@ -246,6 +246,9 @@ struct FreeProfile {
 std::vector<FreeProfile> FreeProfiles();
 // Makes one of them a user (with its name and picture). "" or an error code.
 std::string AdoptProfile(const std::string& profileId);
+// The id of the profile the user is in that emulator: the one the user stands
+// for there, or the one with the user's own id. Its saves are the user's.
+std::string UserProfileId(const User& u, const std::string& emuId);
 // The name of the emulator's own profile user `idx` stands for there; empty
 // when the user has none of the emulator's (NSW-Home keeps one for them).
 std::wstring AdoptedProfileName(int idx, const std::string& emuId);
