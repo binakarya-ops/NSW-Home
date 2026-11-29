@@ -510,6 +510,8 @@ bool Animating();
 const wchar_t* Version();
 void OnLibraryChanged();
 void OnGameExit(const std::string& id, bool quick);
+// Tests (--shotseq STATE): the screen, the focused tile, the running game and the game order.
+std::string DebugState();
 void OnHomePressed();
 // The running game has started to draw: the loading mark fades out (12 frames)
 // before the game's window is shown.

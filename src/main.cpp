@@ -3494,7 +3494,10 @@ void RevealGame() {
     if (LaunchCovering()) Reveal(GameWindow());
 }
 
+static bool simNoClose = false; // --shotseq NOCLOSE: the simulated game ignores being closed
+
 void CloseGame() {
+    if (simulate && simNoClose) return;
     if (simulate && !runningId.empty()) {
         std::string id = runningId;
         runningId.clear();
@@ -3899,6 +3902,10 @@ static void RunStep(std::wstring what) {
         std::string id = runningId; // the running game ended
         runningId.clear();
         ui::OnGameExit(id, false);
+    } else if (what == L"NOCLOSE") {
+        simNoClose = true;
+    } else if (what == L"STATE") {
+        Log(L"state: %hs", ui::DebugState().c_str()); // (--log) for the tests
     } else if (what.size() == 6 && what.compare(0, 5, L"CHAR:") == 0) {
         if (ui::WantsText()) ui::OnChar(what[5]); // that key on the keyboard, as WM_CHAR brings it
     } else if (what == L"BKSP") {
@@ -3917,7 +3924,8 @@ static void RunStep(std::wstring what) {
 // Debug: render an animation offscreen, one PNG per frame at 60 frames a
 // second, to lay the menu's motion next to a capture of the console's.
 // `script` is a comma-separated list of <step>@<frame>, e.g. "A@0,RIGHT@40,A@90,B@200".
-// Steps: A B X Y UP DOWN LEFT RIGHT PLUS MINUS L R, plus HOME, RUN and EXIT (see RunStep).
+// Steps: A B X Y UP DOWN LEFT RIGHT PLUS MINUS L R, plus HOME, RUN and EXIT (see RunStep),
+// STATE (--log: the menu's state, ui::DebugState) and NOCLOSE (the game ignores a close).
 // A direction followed by '+' (LEFT+@24) arrives as a repeat of a held key.
 // While something takes text: TYPE (the letter x), ENTER, ESC, CHAR:<c> (that
 // character, e.g. CHAR:7 on a number pad), BKSP (the erase key) and
