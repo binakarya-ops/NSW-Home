@@ -2224,6 +2224,8 @@ float GearTurn(float age) {
 std::string Cos(const std::string& id, const std::string& def);
 void SetCos(const std::string& id, const std::string& v);
 void Pick(const std::wstring& title, std::vector<std::wstring> items, int cur, std::function<void(int)> done);
+bool PickerShown();
+void PickerButton(Btn b);
 
 // ---- the web page: the shop and the news inside NSW-Home ---------------------
 // The bar's "Nintendo eShop" (the address the user chose) and "Noticias" open
@@ -2822,11 +2824,31 @@ void GameFolderMenu() {
         });
         return;
     }
-    Ask(L"Carpeta de juegos:\n" + cfg.gameDirs[0], {L"Cancelar", L"Cambiar carpeta", L"Abrir carpeta"}, [change](int i) {
+    // Every folder is listed (#24); with several, "Abrir carpeta" asks which
+    // one, in a list of choices over the page.
+    // A long path keeps its start and its end (the folders' own names), so
+    // that folders under the same long path stay told apart.
+    auto shortDir = [](const std::wstring& d) {
+        constexpr size_t kMax = 40, kTail = 34;
+        return d.size() <= kMax ? d : d.substr(0, 3) + L"…" + d.substr(d.size() - kTail);
+    };
+    const size_t n = cfg.gameDirs.size();
+    std::wstring msg = n > 1 ? L"Carpetas de juegos:" : L"Carpeta de juegos:";
+    for (size_t k = 0; k < n && k < 4; k++) msg += L"\n" + shortDir(cfg.gameDirs[k]);
+    if (n > 4) msg += L"\n…";
+    Ask(msg, {L"Cancelar", L"Cambiar carpeta", L"Abrir carpeta"}, [change, shortDir](int i) {
         if (i == 1) change();
         if (i == 2) {
             if (cfg.gameDirs.empty()) Info(L"No se ha podido abrir la carpeta de juegos.");
-            else ShowFolder(cfg.gameDirs[0]);
+            else if (cfg.gameDirs.size() == 1) ShowFolder(cfg.gameDirs[0]);
+            else {
+                const std::vector<std::wstring> dirs = cfg.gameDirs;
+                std::vector<std::wstring> items;
+                for (const auto& d : dirs) items.push_back(shortDir(d));
+                Pick(L"Abrir carpeta", items, -1, [dirs](int k) {
+                    if (k >= 0 && k < static_cast<int>(dirs.size())) ShowFolder(dirs[k]);
+                });
+            }
         }
     });
 }
@@ -4148,6 +4170,10 @@ void DrawAll(float dt) {
 }
 
 void AllButton(Btn b) {
+    if (PickerShown()) { // the game folder to open (GameFolderMenu)
+        PickerButton(b);
+        return;
+    }
     int n = static_cast<int>(games.size());
     const int cols = AllCols();
     auto go = [&](int d) {
@@ -4415,6 +4441,8 @@ struct Picker {
     std::function<void(int)> done;
     double at = 0;
 } picker;
+
+bool PickerShown() { return picker.open; }
 
 void Pick(const std::wstring& title, std::vector<std::wstring> items, int cur, std::function<void(int)> done) {
     picker.open = true;
@@ -7502,7 +7530,7 @@ void A11yRead() {
     } else if (entry.open) {
         overlay = entry.title;
         item = entry.text;
-    } else if (picker.open && (top == Scr::Settings || top == Scr::Options || top == Scr::Setup || top == Scr::User)) {
+    } else if (picker.open && (top == Scr::Settings || top == Scr::Options || top == Scr::Setup || top == Scr::User || top == Scr::All)) {
         overlay = picker.title;
         if (picker.sel >= 0 && picker.sel < static_cast<int>(picker.items.size()))
             item = A11yJoin(picker.items[picker.sel], picker.sel == picker.cur ? L"seleccionado" : L"", L", ");
@@ -19721,7 +19749,18 @@ bool DebugNetplay(const std::wstring& name) {
 void DrawScreen(Scr s, float dt) {
     switch (s) {
     case Scr::Home: DrawHome(dt); break;
-    case Scr::All: DrawAll(dt); break;
+    case Scr::All: {
+        // The game folder to open (GameFolderMenu): the list blocks the page.
+        const bool was = suppressCursor;
+        suppressCursor = was || picker.open;
+        DrawAll(dt);
+        suppressCursor = was;
+        if (picker.open) {
+            hits.clear();
+            DrawPicker();
+        }
+        break;
+    }
     case Scr::Settings: DrawList(settings, dt); break;
     case Scr::Options: DrawList(options, dt); break;
     case Scr::Album: DrawAlbum(dt); break;
