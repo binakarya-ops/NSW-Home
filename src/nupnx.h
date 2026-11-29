@@ -8,8 +8,10 @@
 // Tried with made-up files only (tools/nupnx_test.sh), never with a real dump.
 //
 // Portable C++17: the standard library, plus nsw.h for the numbering of languages. Every offset
-// and size comes from the file and is checked against its length before it is used; nothing
-// larger than kMaxMeta is ever held. A file that cannot be read gives false, never an exception.
+// and size comes from the file and is checked against its length before it is used; at most two
+// NUP metadata blocks of 16 MiB, or the NX Catalog (16 MiB), plus one icon are held at once,
+// whatever the file says, and a NUP table of contents over 128 MiB is not read through. A file
+// that cannot be read gives false, never an exception.
 #pragma once
 
 #include <cstdint>

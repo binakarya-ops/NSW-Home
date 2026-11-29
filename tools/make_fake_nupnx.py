@@ -551,6 +551,9 @@ def main():
     # A record that says it is longer than what is left: what came before it is kept.
     over = Nup([base(N[13], None)], raw_meta={0: tlv(NAME_T, text('Kept Name')) + struct.pack('<HHI', PUBLISHER_T, 0, 0xffff) + b'cut'})
     add('good', 'overrun.nup', over.data, 3, expect_ok(N[13], 'Kept Name'))
+    # No title id at all (0): read, but there is no icon file to write it to.
+    add('good', 'id-zero.nup', Nup([base(0, [(ICON_T, pic('ZERO', lines=['NUP', 'id 0'])), (NAME_T, text('Zero Id'))])]).data, 3,
+        expect_ok(0, 'Zero Id', icon='jpeg:ZERO'))
 
     # ---- NUP, damaged
     b = full.data
@@ -681,6 +684,44 @@ def main():
 
     with open(os.path.join(out, 'expect.txt'), 'w', encoding='utf-8', newline='\n') as f:
         f.write('\n'.join(sorted(expect)) + '\n')
+
+    # ---- big/: valid files whose fields ask for a lot (nupnx_test big reads each in a process
+    # of its own and says how long it took and how much memory it held). big/expect.txt:
+    # "<file> | <what Read gives in Spanish>".
+    big = []
+    # Metadata blocks of 15 MiB, each nearly two million empty records of a type no one reads
+    # after the ones that count; three packages, two blocks read.
+    junk = struct.pack('<HHI', 0x0100, 0, 0) * ((15 << 20) // 8)
+
+    def block(*recs):
+        return b''.join(tlv(k, v) for k, v in recs) + junk
+
+    many = Nup([base(N[21], None), dict(kind=UPDATE, tid=N[21], version=0x10000, meta=None), dict(kind=UPDATE, tid=N[21], version=0x20000, meta=None)],
+               raw_meta={0: block((NAME_T, text('Many Records')), (VERSION_T, text('1.0.0'))), 1: block((VERSION_T, text('1.1.0'))),
+                         2: block((VERSION_T, text('1.2.0')))})
+    put('big', 'many-records.nup', many.data)
+    big.append('many-records.nup | ' + expect_ok(N[21], 'Many Records', '', '1.2.0', holds='bu-', pkgs=3))
+    # A game and six updates whose records all name the game's one block (regions must not
+    # overlap, its §6.1.2): read once; the version is the game's.
+    shared = Nup([base(N[22], None)] + [dict(kind=UPDATE, tid=N[22], version=(k + 1) << 16, meta=None) for k in range(6)],
+                 raw_meta={0: block((NAME_T, text('Shared Meta')), (VERSION_T, text('1.0.0')))})
+    sb = bytearray(shared.data)
+    for k in range(1, 7):
+        struct.pack_into('<QI', sb, shared.toc[0] + 0x30 + k * 0x40 + 0x20, shared.metas[0][0], shared.metas[0][1])
+    put('big', 'shared-meta.nup', nup_fix(bytes(sb)))
+    big.append('shared-meta.nup | ' + expect_ok(N[22], 'Shared Meta', '', '1.0.0', holds='bu-', pkgs=7))
+    # A table of contents of half a gigabyte (the file is that long, all zeros past its head):
+    # refused without being read through.
+    size = 512 << 20
+    head = bytearray(0x80 + 0x70)
+    struct.pack_into('<4sHHQQ32sQQII', head, 0, b'NUP\x01', 0x80, 1, 0x80, size - 0x80, bytes(32), size, size, 1, 0)
+    struct.pack_into('<4sI', head, 0x80, b'TOC\x01', 1)
+    with open(os.path.join(out, 'big', 'huge-toc.nup'), 'wb') as f:
+        f.write(head)
+        f.truncate(size)
+    big.append('huge-toc.nup | UNSUPPORTED')
+    with open(os.path.join(out, 'big', 'expect.txt'), 'w', encoding='utf-8', newline='\n') as f:
+        f.write('\n'.join(big) + '\n')
 
     # ---- fuzz: good files with small pictures, a few places changed, cut or grown
     small = lambda label, kind='jpeg': picture(label, kind, side=40)  # noqa: E731

@@ -52,7 +52,7 @@ for f in full.nup full.nx bundle.nup bundle.nx; do d="$T/one/${f/./_}"; mkdir -p
 mkdir -p "$T/one/all3" "$T/one/boxes" "$T/one/plain_upd_box" "$T/one/box_upd" "$T/show"
 cp "$T/nsz/good/plain.nsp" "$T/set/dup/boxed.nup" "$T/set/dup/boxed.nx" "$T/one/all3/"
 cp "$T/set/dup/boxed.nup" "$T/set/dup/boxed.nx" "$T/one/boxes/"
-cp "$T/nsz/good/plain.nsp" "$T/nsz/good/plain [UPD].nsz" "$T/set/dup/boxed.nup" "$T/one/plain_upd_box/"
+cp "$T/nsz/good/plain.nsp" "$T/nsz/good/plain [UPD].nsz" "$T/set/dup/boxed.nup" "$T/set/names/notes.nx" "$T/one/plain_upd_box/"
 cp "$T/nsz/good/plain [UPD].nsz" "$T/set/dup/boxed.nup" "$T/one/box_upd/"
 # A handful for the pictures of the library.
 for f in full.nup png.nup bundle.nup id-only.nup full.nx png.nx bundle.nx; do cp "$T/set/good/$f" "$T/show/"; done
@@ -172,6 +172,15 @@ if [ -x build/nupnx_test.exe ]; then
   if diff "$T/read.txt" "$T/set/expect.txt" > "$T/read.diff"; then ok "$(wc -l < "$T/read.txt" | tr -d ' ') readings ($(ls "$T/set/good" "$T/set/bad" "$T/set/names" | grep -c '\.') files, in Spanish, Japanese and Italian) give what make_fake_nupnx.py says the files hold"; else bad "the reader differs:"; cat "$T/read.diff"; fi
   out="$(./build/nupnx_test.exe fuzz "$(W "$T/set/fuzz")" | tr -d '\r')"
   if [ $? = 0 ] && echo "$out" | grep -q "^$FUZZ files"; then ok "randomly damaged: $out"; else bad "randomly damaged: $out"; fi
+  # Valid files whose fields ask for a lot: each read soon (under half a second) and with no
+  # more held than two metadata blocks of 15 MiB (under 48 MB), each in a process of its own.
+  while IFS='|' read -r name want; do
+    name="${name% }"; want="${want# }"
+    got="$(./build/nupnx_test.exe big "$(W "$T/set/big/$name")" | tr -d '\r')"
+    line="${got% | * | *}"; rest="${got#"$line | "}"; secs="${rest% | *}"; mb="${rest#* | }"
+    if [ "$line" = "$want" ] && awk "BEGIN{exit !($secs < 0.5 && $mb < 48)}"; then ok "$name: $line, $secs s, $mb MB"
+    else bad "$name: wanted [$want] in under 0.5 s and 48 MB, got [$got]"; fi
+  done < "$T/set/big/expect.txt"
 else
   bad "build/nupnx_test.exe is missing (tools\\build_nupnx.bat builds it)"
 fi
@@ -181,6 +190,7 @@ conf set/good ryujinx
 scan scan_good all
 expect "full.nup" "$(lib full.nup titleId) | $(lib full.nup name) | $(lib full.nup publisher) | $(lib full.nup version) | $(lib full.nup packed) | $(lib full.nup error)" "$N1 | Juego Completo | Pub Full | 1.0.0 | 3 | "
 expect "full.nx" "$(lib full.nx titleId) | $(lib full.nx name) | $(lib full.nx publisher) | $(lib full.nx version) | $(lib full.nx packed) | $(lib full.nx error)" "$X1 | NX Completo | Pub NX | 1.0.0 | 4 | "
+expect "id-zero.nup: listed by its title, and no icon file written under an empty id" "$(lib id-zero.nup name) | $(lib id-zero.nup titleId) | $(ls -a "$T/data/icons" | grep -c '^\.jpg$')" "Zero Id |  | 0"
 expect "shifted.nup (the packer's numbering, one too low)" "$(lib shifted.nup name) | $(lib shifted.nup publisher) | $(lib shifted.nup version)" "Juego Completo | Pub Full | 1.0.0"
 expect "nacp-only.nup, nacp-only.nx" "$(lib nacp-only.nup name) | $(lib nacp-only.nup version) | $(lib nacp-only.nx name) | $(lib nacp-only.nx publisher)" "Nacp ES | 4.5.6 | Nacp ES | Pub ES"
 expect "id-only.nup, bare.nx: the file's name (.nx is a letter shorter than the others)" "$(lib id-only.nup titleId) | $(lib id-only.nup name) | $(lib bare.nx titleId) | $(lib bare.nx name)" "$N6 | id-only | $X3 | bare"
@@ -309,6 +319,7 @@ expect "a .nup: Ryujinx's row" "$(note "*" Ryujinx)" "Ryujinx $NUPNO"
 expect "... Eden's" "$(note "*" Eden)" "Eden $NUPNO"
 expect "... Lichii's, Eglantine's" "$(note "*" Lichii) | $(note "*" Eglantine)" "(none) | (none)"
 expect "its information: version, publisher, id (of the second console)" "$(field "*" Versión value) | $(field "*" Editor value) | $(field "*" "Id. del programa" value)" "1.0.0 | Pub Full | $N1"
+expect "... a program of the second console (its id is 04...)" "$(field "*" "Tipo de programa" value)" "Programa de Switch 2"
 conf one/full_nx ryujinx,lichii,eglantine
 rows $X1 lichii
 expect "an .nx: Ryujinx's row, Eglantine's row, Lichii's row" "$(note "*" Ryujinx) | $(note "*" Eglantine) | $(note "*" Lichii)" "Ryujinx $NXNO | Eglantine $NXNO | (none)"
@@ -341,6 +352,30 @@ rows $PLAIN lichii
 expect "a plain dump beside a container: the loose update is on offer" "$(note "Datos de actualización" "Versión 1.0.0")" "plain [UPD].nsz"
 expect "... the container's own update is not" "$(field "Datos de actualización" "Versión 9.0.0" value)" "(no such row)"
 hasnot "... and the page is the usual one" "$(cat "$T/rows.txt")" "$INSIDE"
+expect "... its information: a program of the first console" "$(field "*" "Tipo de programa" value)" "Programa de Switch"
+# The same after a version that knows no containers (0.2.0) has rewritten content.json: it
+# drops their kind ("packed") from the entries. They are read again, not taken for dumps.
+python - "$(W "$T/data/content.json")" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+n = 0
+for v in d.values():
+    if v.get("packed", 0) > 2:
+        del v["packed"]
+        n += 1
+assert n, "no container in content.json"
+json.dump(d, open(sys.argv[1], "w", encoding="utf-8"), indent=1)
+PY
+rows $PLAIN lichii
+expect "content.json rewritten by 0.2.0: the container's own update is still not offered" "$(field "Datos de actualización" "Versión 9.0.0" value) | $(note "Datos de actualización" "Versión 1.0.0")" "(no such row) | plain [UPD].nsz"
+kinds() {
+python - "$(W "$T/data/content.json")" "$1" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print(sorted(v.get("packed", 0) for k, v in d.items() if k.lower().replace('/', '\\').split('\\')[-1] == sys.argv[2]))
+PY
+}
+expect "... the entry is a container's again; a file called .nx that is none has no entry" "$(kinds boxed.nup) | $(kinds notes.nx)" "[3] | []"
 # The game as a container only, with the loose update of the plain dump beside it: not on offer
 # (it is a patch of the encrypted game, which a container does not hold).
 rm -f "$LIB" "$T/data/content.json"
