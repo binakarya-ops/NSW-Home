@@ -7,7 +7,9 @@
 //   anypad_test.exe
 #include "../src/pads.h"
 #include <cmath>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -153,7 +155,7 @@ int main() {
         FeedGeneric(1, Press(0));
         Check(Pads().empty(), "not listed before a button goes down on it");
         FeedGeneric(1, Press(1u << 2));
-        Check(Poll(false).buttons == 0, "the first press makes it a pad, and is not handed to the menu");
+        Check((Poll(false).buttons & 0x1000) != 0, "the first press makes it a pad, and already counts in the menu (A)");
         FeedGeneric(1, Press(0));
         Poll(false);
         std::vector<Pad> p = Pads();
@@ -239,7 +241,7 @@ int main() {
         Check(Poll(false).buttons == 0 && Pads().empty(), "a button held when the pad came does not count (nor make it a pad)");
         FeedGeneric(3, Press(0));
         FeedGeneric(3, Press(1u << 3));
-        Check(Poll(false).buttons == 0, "pressed again: now a pad");
+        Check((Poll(false).buttons & 0x1000) != 0, "pressed again: now a pad, and the press counts");
         p = Pads();
         Check(p.size() == 1 && p[0].mapFrom == kMapSaved && p[0].mapKey == ModelKey(0x1234, 0x5678, 0x0100, caps),
               "same model key: the user's mapping applies again");
@@ -313,6 +315,108 @@ int main() {
         SetIgnored({});
         Check(Pads().size() == 2, "no longer ignored: back");
         Clear({6, 7});
+    }
+
+    // ---- beside an XInput pad (issue #18 again) ------------------------------------
+    // An Xbox pad on XInput is player 1; a HORIPAD that sends nothing until it is pressed
+    // (Windows gives no report at arrival) is pressed once: that press acts in the menu
+    // at once, and the pad is player 2, without the order screen.
+    printf("a generic pad beside an XInput pad\n");
+    {
+        SetXInput(0, true, 0, 0, 0);
+        Poll(false);
+        ArriveGeneric(10, Info(0x0F0D, 0x00C1, "port:hori3"), kHori, "HORIPAD S");
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        FeedGeneric(10, Press(1u << 2)); // its first report: A going down
+        Poll(false);
+        FeedGeneric(10, Press(0)); // let go: the press counts (a bit that never clears would not)
+        const Menu a = Poll(false);
+        Check((a.buttons & 0x1000) != 0, "its very first press confirms in the menu");
+        std::vector<Pad> p = Pads();
+        Check(p.size() == 2 && p[0].id == "xinput:0" && p[0].player == 1 && p[1].id == "port:hori3" && p[1].player == 2,
+              "listed as player 2, after the XInput pad");
+        Check(Active() == "port:hori3", "and is the pad in hand");
+        Check(!(Poll(false).buttons & 0x1000), "once: A is not held after that");
+        FeedGeneric(10, Press(0, 4)); // the hat: down
+        Check((Poll(false).buttons & 0x0002) != 0, "its arrows move the menu");
+        FeedGeneric(10, Press(0));
+        // (Not within a tenth of a second of the HORIPAD's press: that would be taken for its echo.)
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        SetXInput(0, true, 0x1000, 0, 0); // the Xbox pad's own press (no HID press before it)
+        Check((Poll(false).buttons & 0x1000) != 0, "the Xbox pad still drives the menu too");
+        SetXInput(0, true, 0, 0, 0);
+        Poll(false);
+        p = Pads();
+        Check(p.size() == 2, "and stays a pad of its own (not taken for an echo)");
+        Clear({10});
+    }
+
+    // ---- late first reports that are not presses (review of #18) ----------------------
+    printf("late first reports: phantoms, sticks, shadows\n");
+    {
+        // A receiver whose first report comes late with a bit that never clears.
+        ArriveGeneric(20, Info(0x3434, 0xD031, "port:stuck"), Caps(16, {uX, uY, uZ, uRx, uRy, uRz}, false), "Keychron Link");
+        // A pad whose stick rests off centre, first heard from late.
+        ArriveGeneric(21, Info(0x3333, 0x0002, "port:drift2"), Caps(6, {uX, uY}, false), "Drifty");
+        // A pad first used by its stick.
+        ArriveGeneric(22, Info(0x2345, 0x0002, "port:stick"), Caps(8, {uX, uY}, true), "Twin USB Joystick");
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        int any = 0;
+        for (int i = 0; i < 5; i++) {
+            FeedGeneric(20, Press(1u << 5));
+            any |= Poll(false).buttons;
+        }
+        GenericInput d = Press(0);
+        d.values[0] = -1.0f;
+        for (int i = 0; i < 5; i++) {
+            FeedGeneric(21, d);
+            const Menu m = Poll(false);
+            any |= m.buttons | (m.lx != 0);
+        }
+        Check(any == 0, "a late stuck bit or resting stick sends nothing to the menu");
+        Check(Pads().empty() && Active() != "port:stuck" && Active() != "port:drift2", "nor lists the device");
+        GenericInput st = Press(0);
+        st.values[0] = -1.0f; // its first report: the stick pushed left
+        FeedGeneric(22, st);
+        Poll(false);
+        st.values[0] = 0;
+        FeedGeneric(22, st);
+        Check((Poll(false).buttons & 0x0004) != 0, "a first stick push moves the menu (left)");
+        std::vector<Pad> p = Pads();
+        Check(p.size() == 1 && p[0].id == "port:stick" && Active() == "port:stick", "and lists the pad, in hand");
+        st.values[0] = -1.0f;
+        FeedGeneric(22, st);
+        Check(Poll(false).lx < -0.9f, "the next push drives the menu at once");
+        Clear({20, 21, 22});
+
+        // An Xbox pad's HID side, first heard from just after the XInput press, then
+        // held longer than the echo window: one press, not two.
+        SetXInput(0, true, 0, 0, 0);
+        Poll(false);
+        ArriveGeneric(23, Info(0x045E, 0x0B12, "port:shadow"), Caps(16, {uX, uY, uRx, uRy}, true), "Controller");
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        int edges = 0;
+        bool was = false;
+        const auto count = [&](const Menu& m) {
+            const bool a = (m.buttons & 0x1000) != 0;
+            edges += a && !was;
+            was = a;
+        };
+        for (int round = 0; round < 2; round++) {
+            SetXInput(0, true, 0x1000, 0, 0); // A on the slot first...
+            count(Poll(false));
+            FeedGeneric(23, Press(1u << 0)); // ... its HID side a frame later
+            count(Poll(false));
+            SetXInput(0, true, 0, 0, 0); // the slot lets go first
+            count(Poll(false));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            FeedGeneric(23, Press(0));
+            count(Poll(false));
+            count(Poll(false));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+        Check(edges == 2, "XInput first, its HID side later: each A press confirms once (" + std::to_string(edges) + ")");
+        Clear({23});
     }
 
     // ---- wrapped as an XInput pad by another program ---------------------------------
