@@ -7,7 +7,9 @@
 //   anypad_test.exe
 #include "../src/pads.h"
 #include <cmath>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -153,7 +155,7 @@ int main() {
         FeedGeneric(1, Press(0));
         Check(Pads().empty(), "not listed before a button goes down on it");
         FeedGeneric(1, Press(1u << 2));
-        Check(Poll(false).buttons == 0, "the first press makes it a pad, and is not handed to the menu");
+        Check((Poll(false).buttons & 0x1000) != 0, "the first press makes it a pad, and already counts in the menu (A)");
         FeedGeneric(1, Press(0));
         Poll(false);
         std::vector<Pad> p = Pads();
@@ -239,7 +241,7 @@ int main() {
         Check(Poll(false).buttons == 0 && Pads().empty(), "a button held when the pad came does not count (nor make it a pad)");
         FeedGeneric(3, Press(0));
         FeedGeneric(3, Press(1u << 3));
-        Check(Poll(false).buttons == 0, "pressed again: now a pad");
+        Check((Poll(false).buttons & 0x1000) != 0, "pressed again: now a pad, and the press counts");
         p = Pads();
         Check(p.size() == 1 && p[0].mapFrom == kMapSaved && p[0].mapKey == ModelKey(0x1234, 0x5678, 0x0100, caps),
               "same model key: the user's mapping applies again");
@@ -313,6 +315,39 @@ int main() {
         SetIgnored({});
         Check(Pads().size() == 2, "no longer ignored: back");
         Clear({6, 7});
+    }
+
+    // ---- beside an XInput pad (issue #18 again) ------------------------------------
+    // An Xbox pad on XInput is player 1; a HORIPAD that sends nothing until it is pressed
+    // (Windows gives no report at arrival) is pressed once: that press acts in the menu
+    // at once, and the pad is player 2, without the order screen.
+    printf("a generic pad beside an XInput pad\n");
+    {
+        SetXInput(0, true, 0, 0, 0);
+        Poll(false);
+        ArriveGeneric(10, Info(0x0F0D, 0x00C1, "port:hori3"), kHori, "HORIPAD S");
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        FeedGeneric(10, Press(1u << 2)); // its first report: A going down
+        const Menu a = Poll(false);
+        Check((a.buttons & 0x1000) != 0, "its very first press confirms in the menu");
+        std::vector<Pad> p = Pads();
+        Check(p.size() == 2 && p[0].id == "xinput:0" && p[0].player == 1 && p[1].id == "port:hori3" && p[1].player == 2,
+              "listed as player 2, after the XInput pad");
+        Check(Active() == "port:hori3", "and is the pad in hand");
+        FeedGeneric(10, Press(0));
+        Poll(false);
+        FeedGeneric(10, Press(0, 4)); // the hat: down
+        Check((Poll(false).buttons & 0x0002) != 0, "its arrows move the menu");
+        FeedGeneric(10, Press(0));
+        // (Not within a tenth of a second of the HORIPAD's press: that would be taken for its echo.)
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        SetXInput(0, true, 0x1000, 0, 0); // the Xbox pad's own press (no HID press before it)
+        Check((Poll(false).buttons & 0x1000) != 0, "the Xbox pad still drives the menu too");
+        SetXInput(0, true, 0, 0, 0);
+        Poll(false);
+        p = Pads();
+        Check(p.size() == 2, "and stays a pad of its own (not taken for an echo)");
+        Clear({10});
     }
 
     // ---- wrapped as an XInput pad by another program ---------------------------------

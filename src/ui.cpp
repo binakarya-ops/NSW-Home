@@ -14655,6 +14655,48 @@ void PadsEmuNote(const std::vector<pads::Pad>& all) {
     PadsUnknown(padsUi.unknown, padsUi.emuName);
 }
 
+// A row's label in a language other than Spanish. The console's rows are set to its
+// Spanish widths (kPadsRows), which used to be applied to the translated text: a short
+// translation came out huge ("or Grip", the first row's Spanish second line, at four
+// times the size), a long one small. Here every row takes one size, the one "Buscar
+// mandos" has on the console, the first row is the whole label (its two Spanish lines
+// are no translation's lines), and a label too long for the row is broken over two lines.
+const wchar_t* const kPadsGripLabel = L"Cambiar el orden o modo de sujeción de los mandos";
+
+float PadsRowSize() {
+    gfx::SetTextFilter(nullptr); // measured as the console's own Spanish
+    const float size = 23.4f * Px(kPadsRows[1].width) / TextWidth(kPadsRows[1].line1, 23.4f);
+    gfx::SetTextFilter(LangText);
+    return size;
+}
+
+// Where a label too wide for `avail` is broken: after the last space that leaves the first
+// line short enough, or (a language written without spaces) after the last character that does.
+size_t PadsRowBreak(const std::wstring& s, float size, float avail) {
+    size_t best = 0;
+    const bool spaces = s.find(L' ') != std::wstring::npos;
+    for (size_t i = 1; i < s.size(); i++) {
+        if (spaces && s[i] != L' ') continue;
+        if (TextWidth(s.substr(0, i), size) > avail) break;
+        best = i;
+    }
+    return best ? best : 1;
+}
+
+void PadsRowLabel(const PadsRow& r, float top, float h, Color c) {
+    const std::wstring label = LangText(r.line2 ? kPadsGripLabel : r.line1);
+    const float size = PadsRowSize(), avail = Px(1808) - Px(1344);
+    if (TextWidth(label, size) <= avail) {
+        Text(label, Px(1344), top + h / 2 - 20, avail, 40, size, c);
+        return;
+    }
+    const size_t cut = PadsRowBreak(label, size, avail);
+    std::wstring a = label.substr(0, cut), b = label.substr(cut);
+    while (!b.empty() && b[0] == L' ') b.erase(0, 1);
+    Text(a, Px(1344), top + h / 2 - Px(23.5f) - 20, avail, 40, size, c); // lines 47 px apart, as the console's
+    Text(b, Px(1344), top + h / 2 + Px(23.5f) - 20, avail, 40, size, c);
+}
+
 void DrawPadsS2() {
     Theme T = Th();
     Header(4, L"Mandos");
@@ -14720,13 +14762,17 @@ void DrawPadsS2() {
         } else if (i + 1 != padsUi.sel) {
             HRule(Px(1320), Px(1808), top + h, rule);
         }
-        // The size that gives the label the width it has on the console.
-        const wchar_t* longest = r.line2 ? r.line2 : r.line1;
-        const float size = 23.4f * Px(r.width) / TextWidth(longest, 23.4f);
-        if (r.line2) {
+        if (!lang::Spanish()) {
+            // Another language: the console's one size for every row, the label on one line,
+            // or on two where it is too long (the second ends in "..." if that is not enough).
+            PadsRowLabel(r, top, h, T.text);
+        } else if (r.line2) {
+            // The size that gives the label the width it has on the console.
+            const float size = 23.4f * Px(r.width) / TextWidth(r.line2, 23.4f);
             Text(r.line1, Px(1344), top + h / 2 - Px(23.5f) - 20, 340, 40, size, T.text); // lines 47 px apart
             Text(r.line2, Px(1344), top + h / 2 + Px(23.5f) - 20, 340, 40, size, T.text);
         } else {
+            const float size = 23.4f * Px(r.width) / TextWidth(r.line1, 23.4f);
             Text(r.line1, Px(1344), top + h / 2 - 20, 340, 40, size, T.text);
         }
         AddHit(Px(1311), top, Px(506), h, [i] {

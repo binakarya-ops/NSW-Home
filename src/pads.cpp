@@ -601,6 +601,7 @@ struct Dev {
     GenericCaps caps;
     GenericInput in;
     bool seen = false;       // a report has come since it arrived
+    double came = 0;         // when it arrived (NowMs)
     // Listed only once a button has gone down on it: some keyboards' receivers
     // (a Keychron Link, for one) also call part of themselves a game pad with
     // plenty of buttons and axes, and never press any of them.
@@ -644,6 +645,10 @@ double NowMs() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
+
+// A generic pad's first report within this long of its arrival is its state at rest
+// (what is held then is left out until let go); a later one is somebody pressing.
+constexpr double kSettleMs = 500.0;
 
 struct Logical {
     Pad pad;
@@ -899,6 +904,7 @@ bool ArriveGeneric(uint64_t handle, const DeviceInfo& info, const GenericCaps& c
     d.info.kind = Kind::Generic;
     d.seq = nextSeq++;
     d.generic = true;
+    d.came = NowMs();
     d.caps = caps;
     if (d.caps.values.size() > static_cast<size_t>(kMaxValues)) d.caps.values.resize(kMaxValues);
     d.caps.buttons = (std::min)(d.caps.buttons, kMaxButtons);
@@ -916,8 +922,11 @@ void FeedGenericDev(Dev& d, const GenericInput& in) {
         // What is held or off centre in the first report is left out until let
         // go. (Triggers rest at one end: only the values the mapping makes a
         // stick are looked at.)
+        // Many pads send nothing until something changes on them (Windows hands
+        // over no report of the state at arrival): a first report that comes well
+        // after the pad did is a press, and counts like any other.
         d.seen = true;
-        d.mask = in.buttons;
+        d.mask = NowMs() - d.came < kSettleMs ? in.buttons : 0;
         int from;
         const PadMap map = MapOf(d, from);
         for (int a = aLX; a <= aRY; a++) {
@@ -935,14 +944,12 @@ void FeedGenericDev(Dev& d, const GenericInput& in) {
     if (ignored.count(d.key)) return;
     const uint32_t fresh = d.st.buttons & ~was.buttons;
     if (!d.active) {
-        // The press that makes it a pad is not one for the menu: it is left
-        // out until let go, like what was held when the pad came.
-        if (in.buttons & ~d.mask) {
-            d.active = true;
-            d.mask |= in.buttons;
-            d.st = GenericState(d, MapOf(d, from));
-        }
-        return;
+        // Listed from its first press, and that press already counts (issue #18:
+        // swallowing it, with the first report masked as well, took two or three
+        // presses before a pad did anything in the menu). It joins after the pads
+        // that are there, with the next free player number (Build, Numbered).
+        if (!fresh) return;
+        d.active = true;
     }
     d.latch |= fresh;
     d.shown |= fresh;
