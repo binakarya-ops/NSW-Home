@@ -1604,6 +1604,11 @@ std::string AdoptProfile(const std::string& profileId) {
     return SyncProfiles() ? "" : "IO";
 }
 
+std::string UserProfileId(const User& u, const std::string& emuId) {
+    const EmuDef* e = FindEmu(emuId);
+    return e ? ProfileOf(u, *e) : u.id;
+}
+
 std::wstring AdoptedProfileName(int idx, const std::string& emuId) {
     const EmuDef* e = FindEmu(emuId);
     if (!e || idx < 0 || idx >= static_cast<int>(cfg.users.size()) || !Adopted(cfg.users[idx], *e)) return {};
