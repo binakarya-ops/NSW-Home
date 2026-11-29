@@ -5,17 +5,21 @@
 #   installer/package_macos.sh [version] [build_dir] [out_dir]
 #
 # Defaults:
-#   version   = 0.1.0
+#   version   = the one in src/ui.cpp (kNSWHomeVersion)
 #   build_dir = build/unix
 #   out_dir   = build
 set -euo pipefail
 
-VERSION="${1:-0.1.0}"
+VERSION="${1:-}"
 BUILD_DIR="${2:-build/unix}"
 OUT_DIR="${3:-build}"
 ARCH="$(uname -m)"
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -z "$VERSION" ]; then
+    VERSION="$(sed -n 's/.*kNSWHomeVersion = L"\([0-9][0-9.]*\)".*/\1/p' "$REPO_ROOT/src/ui.cpp" | head -n 1)"
+    [ -n "$VERSION" ] || { echo "No version given and none found in src/ui.cpp (kNSWHomeVersion)" >&2; exit 1; }
+fi
 BINARY="$REPO_ROOT/$BUILD_DIR/nsw-home"
 OUT_PATH="$REPO_ROOT/$OUT_DIR"
 APP_BUNDLE="$OUT_PATH/NSW-Home.app"
