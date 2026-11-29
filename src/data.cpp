@@ -2761,7 +2761,8 @@ std::vector<Game> ScanLibrary() {
             // The icon file may be open (the menu is drawing it) and then cannot
             // be replaced: the language it is in stays the one written down, so
             // that the next search asks for it again.
-            if (t.icon.empty() || WriteAll(DataDir() + L"\\icons\\" + Widen(t.titleId) + L".jpg", t.icon.data(), t.icon.size()))
+            // (A dump with no title id has no icon file: icons\.jpg would be every such game's.)
+            if (t.icon.empty() || t.titleId.empty() || WriteAll(DataDir() + L"\\icons\\" + Widen(t.titleId) + L".jpg", t.icon.data(), t.icon.size()))
                 iconLanguage = t.iconLang;
             return {};
         };

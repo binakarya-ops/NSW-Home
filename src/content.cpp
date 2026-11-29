@@ -638,6 +638,10 @@ void LoadCacheLocked() {
         if (!e.get("packed") && nsw::IsPackedName(d.file)) continue;
         d.packed = static_cast<int>(NumU64(e.get("packed")));
         if (d.packed > nupnx::kNx) d.packed = 0;
+        // (A .nup or .nx entry that is not marked as a container was rewritten by a version
+        // that does not know them, 0.2.0 among them: read again, or the container's updates
+        // and DLC would be offered to other dumps of the game.)
+        if (nupnx::IsName(d.file) && d.packed != nupnx::kNup && d.packed != nupnx::kNx) continue;
         if (const J* ms = e.get("metas"))
             for (const J& m : ms->a) {
                 Meta x;
@@ -881,6 +885,13 @@ bool Probe(const std::wstring& file, const std::wstring& keysDir, Dump& out) {
         cacheDirty = true;
         out = d;
         return d.error.empty();
+    }
+    // A file called .nup or .nx that is neither is something else's file, as the library has
+    // it: not read, not kept.
+    if (nupnx::IsName(file)) {
+        d.error = "BAD_FORMAT";
+        out = d;
+        return false;
     }
     try {
         ProbeImpl(file, keysDir, d);
