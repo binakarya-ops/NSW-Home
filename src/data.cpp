@@ -987,6 +987,27 @@ bool Adopted(const User& u, const EmuDef& e) {
     return u.emu.count(e.id) != 0;
 }
 
+// The configured emulators that keep their profiles in the file `e` does
+// (Ryujinx and a fork of it on one data folder), `e` among them.
+std::vector<const EmuDef*> SameProfiles(const EmuDef& e) {
+    std::vector<const EmuDef*> out;
+    const std::wstring path = ProfilesPath(e);
+    for (const EmuDef* o : EmuDefs())
+        if (!strcmp(o->id, e.id) || (cfg.emulators.count(o->id) && !_wcsicmp(ProfilesPath(*o).c_str(), path.c_str())))
+            out.push_back(o);
+    return out;
+}
+
+// Whether a user (other than the one at `except`) is that profile in `e`. The
+// same id in another emulator's list is another profile: a user who stands for
+// a profile of the emulator's own leaves the one with the user's id free there.
+bool ProfileTaken(const std::string& id, const EmuDef& e, int except = -1) {
+    for (const EmuDef* o : SameProfiles(e))
+        for (size_t i = 0; i < cfg.users.size(); i++)
+            if (static_cast<int>(i) != except && ProfileOf(cfg.users[i], *o) == id) return true;
+    return false;
+}
+
 std::string FromBase64(const std::string& text) {
     DWORD len = 0;
     if (text.empty() || !CryptStringToBinaryA(text.c_str(), static_cast<DWORD>(text.size()), CRYPT_STRING_BASE64, nullptr,
@@ -1534,15 +1555,11 @@ std::vector<FreeProfile> FreeProfiles() {
         const EmuDef& e = *def;
         if (!cfg.emulators.count(e.id) || !done.insert(Lower(ProfilesPath(e))).second) continue;
         for (const EmuProfile& p : ReadProfiles(e, EmuFiles(e))) {
-            // An id some user has, or stands for in any emulator, is that
-            // user's wherever it turns up (earlier versions copied every
-            // user into every emulator under the one id).
-            bool taken = false;
-            for (const User& u : cfg.users) {
-                taken = taken || u.id == p.id;
-                for (const auto& link : u.emu) taken = taken || link.second == p.id;
-            }
-            if (taken) continue;
+            // A profile is somebody's when a user is that profile in this
+            // emulator (a user without an entry is the one with the user's
+            // id in every emulator: earlier versions copied every user into
+            // every emulator under the one id).
+            if (ProfileTaken(p.id, e)) continue;
             bool listed = false;
             for (FreeProfile& f : out)
                 if (f.id == p.id) {
@@ -1557,14 +1574,19 @@ std::vector<FreeProfile> FreeProfiles() {
 
 std::string AdoptProfile(const std::string& profileId) {
     // The profile's id becomes the user's: play time recorded under it by an
-    // earlier version is theirs again.
-    User u{profileId, {}, {}, NewFriendCode()};
+    // earlier version is theirs again. Unless a user already has that id, as
+    // their own or as who they are in some emulator: then the new user gets an
+    // id of its own, and is this profile only where nobody else is.
+    bool used = false;
+    for (const User& o : cfg.users) {
+        used = used || o.id == profileId;
+        for (const auto& link : o.emu) used = used || link.second == profileId;
+    }
+    User u{used ? NewUserId() : profileId, {}, {}, NewFriendCode()};
     std::string picture;
-    for (const User& o : cfg.users)
-        if (o.id == profileId) return "IO";
     for (const EmuDef* def : EmuDefs()) {
         const EmuDef& e = *def;
-        if (!cfg.emulators.count(e.id)) continue;
+        if (!cfg.emulators.count(e.id) || ProfileTaken(profileId, e)) continue;
         for (const EmuProfile& p : ReadProfiles(e, EmuFiles(e), nullptr, true)) {
             if (p.id != profileId) continue;
             u.emu[e.id] = p.id;
