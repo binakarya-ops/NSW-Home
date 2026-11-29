@@ -1086,11 +1086,16 @@ void SysIcon(int kind, float cx, float cy, Color c) {
         Triangle(cx + 1, cy + 7, cx + 6, cy + 1, cx + 11, cy + 7, c);
         Circle(cx + 7, cy - 4, 2.4f, c);
         break;
-    case 4:
-        RRectStroke(cx - 15, cy - 9, 30, 19, 8, c, 2.6f);
-        Line(cx - 10, cy, cx - 4, cy, c, 2.4f);
-        Line(cx - 7, cy - 3, cx - 7, cy + 3, c, 2.4f);
-        Circle(cx + 7, cy, 2.6f, c);
+    case 4: // the console's controllers mark: the pair of detached controllers, not a pad
+        RRectStroke(cx - 14, cy - 13, 12, 26, 5.5f, c, 2.4f);
+        RRectStroke(cx + 2, cy - 13, 12, 26, 5.5f, c, 2.4f);
+        Circle(cx - 8, cy - 5.5f, 2.5f, c);  // left stick, above its buttons
+        Circle(cx + 8, cy + 4.5f, 2.5f, c);  // right stick, below its buttons
+        for (int i = 0; i < 4; i++) {
+            const float dx = i == 1 ? 2.6f : i == 3 ? -2.6f : 0.0f, dy = i == 0 ? -2.6f : i == 2 ? 2.6f : 0.0f;
+            Circle(cx - 8 + dx, cy + 5 + dy, 1.1f, c);
+            Circle(cx + 8 + dx, cy - 5 + dy, 1.1f, c);
+        }
         break;
     case 5:
         CircleStroke(cx, cy, 7, c, 3.0f);
@@ -10269,17 +10274,31 @@ void PadMapListen(const pads::RawPad& r) {
     }
 }
 
+// Whether any of `fresh` (the pad's own buttons) is what goes back in the
+// menu on that pad: its mapping, the letters' turn and the remapping, as Poll
+// reads them.
+bool PadMapIsBack(const pads::RawPad& r, uint32_t fresh) {
+    pads::GenericInput in;
+    in.buttons = fresh;
+    const pads::State s = pads::ApplyMap(r.map, r.caps, in);
+    int remap[pads::kActions];
+    pads::GetRemap(remap);
+    return (pads::MenuButtons(s, r.map.nintendo, cfg.swapAB) & (1u << remap[pads::kBack])) != 0;
+}
+
 // Opens the listed pad that has a new button press, if any. The press is
 // then held back from the menu (hushed until released), so one press never
 // both picks a pad and acts on the page. Called by the drawing and by the
-// button handler, whichever sees the press first.
+// button handler, whichever sees the press first. The pad's back button
+// does not pick it: it reaches the menu and leaves the list.
 bool PadMapPickPressed() {
     PadMapUi& u = padMapUi;
     bool picked = false;
     for (const auto& r : pads::RawSnapshot()) {
         const uint32_t before = u.first ? r.in.buttons : u.held[r.id];
         u.held[r.id] = r.in.buttons;
-        if (!picked && !u.first && (r.in.buttons & ~before)) {
+        const uint32_t fresh = r.in.buttons & ~before;
+        if (!picked && !u.first && fresh && !PadMapIsBack(r, fresh)) {
             pads::Hush();
             PlaySfx(Sfx::Ok);
             PadMapOpenPad(r);
@@ -10585,13 +10604,20 @@ void PadMapButton(Btn b) {
 //   padmap-capture  waiting for the HORIPAD's new A
 //   padmap-stick    waiting for the left stick to go up (it has gone right)
 //   padmap-reset    asked whether to restore the HORIPAD's mapping
+//   padmap-back     padmap-list opened from the Controllers page, for scripts that leave it (PAD steps)
 bool DebugPadMap(const std::wstring& name) {
     if (name.compare(0, 6, L"padmap") != 0) return false;
     if (name != L"padmap" && name != L"padmap-list" && name != L"padmap-none" && name != L"padmap-pad" && name != L"padmap-unknown" &&
-        name != L"padmap-capture" && name != L"padmap-stick" && name != L"padmap-reset")
+        name != L"padmap-capture" && name != L"padmap-stick" && name != L"padmap-reset" && name != L"padmap-back")
         return false;
     if (name == L"padmap-none") pads::DebugFake("xbox ds5:85");
     else if (name != L"padmap") pads::DebugFake("hori gen hat xbox ds5:85");
+    if (name == L"padmap-back") {
+        PushNow(Scr::Pads);
+        padMapUi = PadMapUi();
+        PushNow(Scr::PadMap);
+        return true;
+    }
     OpenPadMap();
     const std::vector<pads::RawPad> all = pads::RawSnapshot();
     if (name == L"padmap-list" && !all.empty()) {
@@ -20219,6 +20245,8 @@ std::string DebugState() {
     // The settings and options pages: section, row, whether reading on below the last row.
     s += " set=" + std::to_string(settings.cat) + "," + std::to_string(settings.row) + "," + (settings.over >= 0 ? "1" : "0") +
          " opt=" + std::to_string(options.cat) + "," + std::to_string(options.row) + "," + (options.over >= 0 ? "1" : "0");
+    // "Configurar los mandos": the list (0) or a pad's page (1), and the row waiting for a press (-1 none).
+    s += " padmap=" + std::to_string(padMapUi.step) + "," + std::to_string(padMapUi.capture);
     return s;
 }
 

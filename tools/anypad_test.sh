@@ -99,6 +99,41 @@ check "restored to the default: no saved mapping left" "not any(k.startswith('$K
 nsw "$EXE" --shotseq padmap-pad "$(W "$T/seq4")" 80 "RIGHT@10,DOWN@14,DOWN@18,DOWN@22,DOWN@26,DOWN@30,DOWN@34,DOWN@38,DOWN@42,DOWN@46,DOWN@50,A@60" >/dev/null 2>&1
 check "an ignored model is remembered" "c.get('pads.ignore', '').startswith('hid:0f0d:00c1:0100-')"
 
-[ -n "$KEEP" ] || rm -rf "$T/seq1" "$T/seq2" "$T/seq3" "$T/seq4"
+echo "B goes back: from the list and from a pad's page, never picks the pad"
+# PAD:<pad>:<button> holds the made-up HORIPAD's own button (0-based): 1 is its B, 2 its A, 0 its Y.
+# Each run's "state:" lines (STATE steps) give the screen (22 this page, 6 the Controllers page)
+# and padmap=<0 list, 1 a pad's page>,<row waiting for a press, -1 none>.
+# seq <state> <script>: one run, its states in $T/states.txt
+seq() {
+  rm -f "$T/data/debug.log"; rm -rf "$T/seqb"; mkdir -p "$T/seqb"
+  nsw "$EXE" --log --shotseq "$1" "$(W "$T/seqb")" 240 "$2" >/dev/null 2>&1
+  grep -a "state:" "$T/data/debug.log" 2>/dev/null | tr -d '\r' | sed 's/^.*state: //' > "$T/states.txt"
+}
+# expect <what> <n> <screen> <padmap>: the n-th state of the last run
+expect() {
+  local s; s=$(sed -n "$2p" "$T/states.txt")
+  local scr pm; scr=$(echo "$s" | tr ' ' '\n' | grep '^screen=' | cut -d= -f2); pm=$(echo "$s" | tr ' ' '\n' | grep '^padmap=' | cut -d= -f2)
+  if [ "$scr" = "$3" ] && { [ -z "$4" ] || [ "$pm" = "$4" ]; }; then ok "$1"; else bad "$1 [screen=$scr padmap=$pm, wanted screen=$3 padmap=$4]"; fi
+}
+for style in 1 2; do
+  config $style 0 0
+  seq padmap-back "STATE@5,PAD:0:1@10,PAD:0:-1@14,STATE@80"
+  expect "style $style: the list, opened from the Controllers page" 1 22 "0,-1"
+  expect "style $style: the HORIPAD's B on the list goes back to the Controllers page" 2 6
+  seq padmap-back "PAD:0:0@10,PAD:0:-1@14,STATE@70,PAD:0:1@80,PAD:0:-1@84,STATE@140,PAD:0:1@150,PAD:0:-1@154,STATE@220"
+  expect "style $style: another of its buttons picks it" 1 22 "1,-1"
+  expect "style $style: its B on its page goes back to the list" 2 22 "0,-1"
+  expect "style $style: and its B again to the Controllers page" 3 6
+  seq padmap-back "PAD:0:2@10,PAD:0:-1@14,STATE@70,B@80,STATE@140,B@150,STATE@220"
+  expect "style $style: its A picks it" 1 22 "1,-1"
+  expect "style $style: the keyboard's back on its page goes back to the list" 2 22 "0,-1"
+  expect "style $style: and on the list to the Controllers page" 3 6
+  seq padmap-capture "STATE@5,PAD:0:1@10,PAD:0:-1@14,STATE@70,PLUS@80,STATE@120"
+  expect "style $style: waiting for its new A" 1 22 "1,0"
+  expect "style $style: its B is taken as the new A, the page stays" 2 22 "1,-1"
+  check "style $style: A saved on its button 2" "any(k.startswith('$KEY') and 'e=b1' in v for k, v in c.items())"
+done
+
+[ -n "$KEEP" ] || rm -rf "$T/seq1" "$T/seq2" "$T/seq3" "$T/seq4" "$T/seqb"
 echo "$fails failure(s)"
 exit $((fails > 0))
