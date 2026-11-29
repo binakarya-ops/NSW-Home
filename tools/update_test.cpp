@@ -358,9 +358,10 @@ static const char* Name(Answer a) {
 
 static void Net() {
     std::atomic<bool> cancel{false};
-    Check c = Ask(kRepository, "0.1.0", kAssetName, &cancel);
-    printf("      %s: HTTP %d, %s\n", kRepository, c.status, Name(c.answer));
-    Expect(c.answer == Answer::None && c.status == 404, "placeholder repository: not found");
+    Check c = Ask(kRepository, "0.0.1", kAssetName, &cancel);
+    printf("      %s: HTTP %d, %s, tag %s\n", kRepository, c.status, Name(c.answer), c.release.tag.c_str());
+    Expect(c.answer == Answer::Newer && c.status == 200 && c.release.hasAsset && c.release.asset.name == kAssetName,
+           "this repository: HTTP 200, newer than 0.0.1, with NSW-Home.exe");
 
     // A well-known public repository with numbered tags and a Windows program in each release.
     const char* repo = "mikefarah/yq";

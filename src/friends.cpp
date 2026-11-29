@@ -1119,11 +1119,6 @@ IconUp* IconUpOf(Owner& o, const std::string& hash) {
         if (u.hash == hash) return &u;
     return nullptr;
 }
-const IconUp* IconUpOf(const Owner& o, const std::string& hash) {
-    for (const IconUp& u : o.iconUp)
-        if (u.hash == hash) return &u;
-    return nullptr;
-}
 
 // Has every place of an icon's first `places` pieces at the user's status
 // place of now written over with an empty piece, under `seq`: one errand per
