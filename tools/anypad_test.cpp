@@ -129,6 +129,17 @@ int main() {
               "an XInput device's path is told apart");
         Check(!IsXInputPath(L"\\\\?\\HID#VID_0F0D&PID_00C1#7&2a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"),
               "the HORIPAD's path is not an XInput one");
+        Check(!GenericAllowed(0x057E, 0x200E) && !GenericAllowed(0x057E, 0x2017) && !GenericAllowed(0x057E, 0x2069),
+              "Nintendo's other devices (charging grip, NSO pads, newer Pro) are not read as generic pads");
+        Check(!GenericAllowed(0x045E, 0x0B13) && !GenericAllowed(0x045E, 0x02E0), "Xbox pads on Bluetooth (xinputhid) are left to XInput");
+        Check(GenericAllowed(0x0F0D, 0x00C1) && GenericAllowed(0x20D6, 0xA711) && GenericAllowed(0x054C, 0x0268),
+              "the HORIPAD, PowerA and other makers' pads may be generic");
+        uint16_t pv = 0, pp = 0;
+        Check(PathVidPid(L"\\\\?\\HID#VID_3434&PID_D030&MI_02&Col01#8&1&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}", pv, pp) && pv == 0x3434 &&
+                  pp == 0xD030,
+              "a keyboard receiver's vendor and product are read from its path (its pad collection is then left out)");
+        Check(PathVidPid(L"\\\\?\\hid#vid_0f0d&pid_00c1#7&2a", pv, pp) && pv == 0x0F0D && pp == 0x00C1, "... in lower case too");
+        Check(!PathVidPid(L"\\\\?\\ACPI#PNP0303#4&1", pv, pp) && !PathVidPid(L"VID_12G4&PID_0001", pv, pp), "no or a broken VID/PID: none");
         Kind k;
         Check(Known(0x057E, 0x2009, k) && k == Kind::SwitchPro && Known(0x054C, 0x0CE6, k),
               "the pads read by their own parser stay known (never generic)");

@@ -9782,6 +9782,7 @@ struct PadMapUi {
     pads::GenericInput base; // what the pad held when the wait began
     std::map<std::string, uint32_t> held; // the list: each pad's buttons at the last frame
     int debugRelease = 0;  // test states: frames until the made-up input ends
+    double pickedAt = -1e9; // when a press on a pad opened it (its own event is then dropped)
 } padMapUi;
 
 constexpr int kPmButtons = 14, kPmDpad = 14, kPmLeft = 15, kPmRight = 16, kPmInvert = 17, kPmZone = 21, kPmLetters = 22,
@@ -10019,6 +10020,28 @@ void PadMapListen(const pads::RawPad& r) {
     }
 }
 
+// Opens the listed pad that has a new button press, if any. The press is
+// then held back from the menu (hushed until released), so one press never
+// both picks a pad and acts on the page. Called by the drawing and by the
+// button handler, whichever sees the press first.
+bool PadMapPickPressed() {
+    PadMapUi& u = padMapUi;
+    bool picked = false;
+    for (const auto& r : pads::RawSnapshot()) {
+        const uint32_t before = u.first ? r.in.buttons : u.held[r.id];
+        u.held[r.id] = r.in.buttons;
+        if (!picked && !u.first && (r.in.buttons & ~before)) {
+            pads::Hush();
+            PlaySfx(Sfx::Ok);
+            PadMapOpenPad(r);
+            u.pickedAt = now;
+            picked = true;
+        }
+    }
+    u.first = false;
+    return picked;
+}
+
 void DrawPadMapList() {
     Theme T = Th();
     PadMapUi& u = padMapUi;
@@ -10056,17 +10079,8 @@ void DrawPadMapList() {
     }
     Text(L"◆ Los mandos Xbox, DualSense, DUALSHOCK 4, el mando Pro y los Joy-Con ya tienen su asignación: no hace falta configurarlos.",
          64, 600, 1152, 28, 16.0f, T.sub, Center);
-    // A press on one of them picks it.
-    for (const auto& r : all) {
-        const uint32_t before = u.first ? r.in.buttons : u.held[r.id];
-        u.held[r.id] = r.in.buttons;
-        if (!u.first && (r.in.buttons & ~before)) {
-            PlaySfx(Sfx::Ok);
-            PadMapOpenPad(r);
-            break;
-        }
-    }
-    u.first = false;
+    // A press on one of them picks it (and drives nothing else).
+    if (PadMapPickPressed()) return;
     Footer(n ? std::vector<Hint>{{L"B", L"Atrás", Btn::B}, {L"A", L"Configurar", Btn::A}} : std::vector<Hint>{{L"B", L"Atrás", Btn::B}});
 }
 
@@ -10185,6 +10199,7 @@ void PadMapButton(Btn b) {
         PlaySfx(Sfx::Bump);
     };
     if (u.step == 0) {
+        if (PadMapPickPressed()) return;
         const int n = (std::min)(6, static_cast<int>(pads::RawSnapshot().size()));
         if (b == Btn::B) {
             PlaySfx(Sfx::Back);
@@ -10202,6 +10217,8 @@ void PadMapButton(Btn b) {
         }
         return;
     }
+    // The event of the very press that opened this pad from the list.
+    if (now - u.pickedAt < 0.25) return;
     if (u.capture >= 0) {
         // Only the keyboard gets here (the pads are hushed) and, in test
         // states, the script, whose buttons stand for the made-up pad's.

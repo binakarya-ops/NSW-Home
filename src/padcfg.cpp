@@ -146,6 +146,19 @@ bool Plan(const std::vector<Entry>& entries, std::vector<Want> wants, int slots,
         const Want& w = wants[k];
         if (found[k] >= 0) continue;
         missing.push_back(w.player);
+        if (w.generic) {
+            // Whatever the file has at that number may well be this pad: it
+            // stays, and no other pad is moved onto it.
+            for (size_t i = 0; i < entries.size(); i++)
+                if (!claimed[i] && entries[i].slot == w.player) {
+                    claimed[i] = true;
+                    target[i] = w.player;
+                    break;
+                }
+            taken.insert(w.player);
+            s.kept.push_back(w.player);
+            continue;
+        }
         if (w.what != Want::What::Unknown && w.what != Want::What::Xbox) continue;
         for (size_t i = 0; i < entries.size(); i++)
             if (!claimed[i] && entries[i].slot == w.player && (entries[i].what == w.what || (w.what == Want::What::Unknown && JoyConGuid(entries[i])))) {
@@ -478,6 +491,7 @@ std::vector<Want> WantsFrom(const std::vector<pads::Pad>& all) {
             if (p.kind == pads::Kind::SwitchPro) w.guid[15] = 3;
             break;
         }
+        case pads::Kind::Generic: w.generic = true; break; // Unknown, its seat held
         default: break; // Joy-Con: Unknown
         }
         out.push_back(w);

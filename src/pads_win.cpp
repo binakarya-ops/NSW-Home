@@ -283,9 +283,26 @@ std::string ProductName(const std::wstring& path) {
     return out;
 }
 
+// Whether a keyboard or a mouse with this vendor and product is attached: the
+// game pad collection of such a device (a keyboard's receiver, e.g. the
+// Keychron Link's 3434:d030) is no pad, even should a bit of it go down.
+bool SharesKeyboard(uint16_t vendor, uint16_t product) {
+    UINT count = 0;
+    if (GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST)) != 0 || !count) return false;
+    std::vector<RAWINPUTDEVICELIST> list(count);
+    if (GetRawInputDeviceList(list.data(), &count, sizeof(RAWINPUTDEVICELIST)) == static_cast<UINT>(-1)) return false;
+    for (UINT i = 0; i < count; i++) {
+        if (list[i].dwType != RIM_TYPEKEYBOARD && list[i].dwType != RIM_TYPEMOUSE) continue;
+        uint16_t v = 0, p = 0;
+        if (PathVidPid(DeviceName(list[i].hDevice), v, p) && v == vendor && p == product) return true;
+    }
+    return false;
+}
+
 // A device that is none of the known pads. Kept only when it looks like a pad.
 void AddGeneric(HANDLE dev, DeviceInfo info, const std::wstring& name) {
     if (IsXInputPath(name)) return; // XInput's
+    if (!GenericAllowed(info.vendor, info.product) || SharesKeyboard(info.vendor, info.product)) return;
     const uint64_t handle = reinterpret_cast<uint64_t>(dev);
     {
         std::lock_guard<std::mutex> lock(genLock);
@@ -447,8 +464,12 @@ std::vector<std::string> Probe() {
         const bool xinput = !known && IsXInputPath(name);
         GenDev g;
         GenericCaps caps;
-        const bool generic = !known && !xinput && ReadCaps(list[i].hDevice, g, caps);
+        const bool allowed = known || xinput || GenericAllowed(info.vendor, info.product);
+        const bool board = !known && !xinput && allowed && SharesKeyboard(info.vendor, info.product);
+        const bool generic = !known && !xinput && allowed && !board && ReadCaps(list[i].hDevice, g, caps);
         const char* what = known ? kinds[static_cast<int>(info.kind)] : xinput ? "(XInput device, read through XInput)"
+                           : !allowed ? "(ignored: a Nintendo or Microsoft device that is not one of the known pads)"
+                           : board ? "(ignored: part of a keyboard or mouse with the same vendor and product)"
                            : !generic ? "(ignored: its report description could not be read)"
                            : LooksLikePad(caps) ? "generic pad" : "(ignored: not a pad, too few buttons or axes)";
         char line[512];

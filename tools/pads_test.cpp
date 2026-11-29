@@ -953,6 +953,42 @@ padcfg::Want Anonymous(int player, Kind kind) {
 const char* const kDsUsb = "0-56570003-054c-0000-e60c-000000016800";
 const char* const kDsBt = "0-56570003-054c-0000-e60c-000000006800";
 
+// A pad read by the generic path (#18): the emulators' ids for it are not
+// known, so its player number and the entry there are left as they are.
+void TestRyuGeneric(const std::wstring& work) {
+    printf("Ryujinx family: a generic pad holds its seat\n");
+    const std::wstring file = work + L"\\generic.json", backup = file + L".dockside-backup";
+    const char* const hori = "0-00000003-0f0d-0000-c100-000000000000";
+    pads::Pad g;
+    g.kind = Kind::Generic, g.link = Link::Usb, g.player = 1, g.vendor = 0x0F0D, g.product = 0x00C1;
+    const padcfg::Want gen1 = padcfg::WantsFrom({g})[0];
+    Check(gen1.generic && gen1.what == padcfg::Want::What::Unknown, "a generic pad is wanted as one the files cannot name");
+    const padcfg::Want ds2 = PadWant(2, Kind::DualSense, Link::Usb, 0x0CE6, 0x0100);
+    const std::string original = RyuFile({{"GamepadSDL2", hori, "Player1"}, {"GamepadSDL2", kDsUsb, "Player2"}});
+    DeleteFileW(backup.c_str());
+    Spit(file, original);
+    std::string now;
+    padcfg::Result r = padcfg::ApplyRyujinx(file, {gen1, ds2});
+    Slurp(file, now);
+    Check(r.ok && !r.changed && now == original && !Exists(backup) && r.missing == std::vector<int>{1},
+          "generic pad player 1, DualSense player 2, as the file has them: nothing written, the generic pad reported");
+    g.player = 1;
+    const padcfg::Want ds1 = PadWant(1, Kind::DualSense, Link::Usb, 0x0CE6, 0x0100);
+    g.player = 2;
+    const padcfg::Want gen2 = padcfg::WantsFrom({g})[0];
+    const std::string swapped = RyuFile({{"GamepadSDL2", kDsUsb, "Player1"}, {"GamepadSDL2", hori, "Player2"}});
+    Spit(file, swapped);
+    r = padcfg::ApplyRyujinx(file, {ds1, gen2});
+    Slurp(file, now);
+    Check(r.ok && !r.changed && now == swapped && !Exists(backup), "DualSense 1, generic pad 2: the generic pad's entry is not pushed away");
+    // The reviewer's case: the DualSense would have been moved onto the generic pad's number.
+    Spit(file, original);
+    r = padcfg::ApplyRyujinx(file, {gen1, ds2}, true);
+    Check(r.ok && !r.changed, "checking only agrees");
+    DeleteFileW(file.c_str());
+    DeleteFileW(backup.c_str());
+}
+
 void TestRyuMade(const std::wstring& work) {
     printf("Ryujinx family: a pad the file does not know\n");
     const std::wstring file = work + L"\\made.json", backup = file + L".dockside-backup";
@@ -1306,6 +1342,7 @@ int wmain(int argc, wchar_t** argv) {
         printf("no data folder (%ls): the checks on the owner's emulator files are skipped\n", data.c_str());
     }
     TestRyuMade(work);
+    TestRyuGeneric(work);
     TestYuzuMade(work);
     TestInHand(); // last: from here on the pads are made-up ones
     printf("%d passed, %d failed\n", passed, failed);

@@ -304,6 +304,13 @@ bool ArriveGeneric(uint64_t handle, const DeviceInfo& info, const GenericCaps& c
 void FeedGeneric(uint64_t handle, const GenericInput& in);
 // Device paths of XInput devices carry "IG_": those are read through XInput only.
 bool IsXInputPath(const std::wstring& path);
+// Whether a device that is none of the known pads may be read as a generic
+// one. Not Nintendo's (Joy-Con grip, the NSO pads: they need words of their
+// own and would read as garbage) nor Microsoft's (Xbox pads, XInput's even
+// when their path does not say so, e.g. on Bluetooth through xinputhid).
+bool GenericAllowed(uint16_t vendor, uint16_t product);
+// The VID_xxxx&PID_xxxx of a device path; false if it has none.
+bool PathVidPid(const std::wstring& path, uint16_t& vendor, uint16_t& product);
 
 // Every generic pad as it is, for the configuration page (ignored ones too).
 struct RawPad {

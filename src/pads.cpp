@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <map>
 #include <mutex>
 #include <set>
@@ -498,6 +499,30 @@ State ApplyMap(const PadMap& m, const GenericCaps& caps, const GenericInput& in,
         if (v > 0.5f) s.buttons |= t == aLT ? kZL : kZR;
     }
     return s;
+}
+
+bool GenericAllowed(uint16_t vendor, uint16_t product) {
+    (void)product;
+    return vendor != kNintendo && vendor != 0x045E;
+}
+
+bool PathVidPid(const std::wstring& path, uint16_t& vendor, uint16_t& product) {
+    const auto hex = [&](size_t at, uint16_t& out) {
+        if (at + 4 > path.size()) return false;
+        unsigned v = 0;
+        for (size_t i = at; i < at + 4; i++) {
+            const wchar_t c = path[i];
+            const int d = c >= L'0' && c <= L'9' ? c - L'0' : c >= L'a' && c <= L'f' ? c - L'a' + 10 : c >= L'A' && c <= L'F' ? c - L'A' + 10 : -1;
+            if (d < 0) return false;
+            v = v * 16 + d;
+        }
+        out = static_cast<uint16_t>(v);
+        return true;
+    };
+    std::wstring up = path;
+    for (auto& c : up) c = static_cast<wchar_t>(towupper(c));
+    const size_t v = up.find(L"VID_"), p = up.find(L"PID_");
+    return v != std::wstring::npos && p != std::wstring::npos && hex(v + 4, vendor) && hex(p + 4, product);
 }
 
 bool IsXInputPath(const std::wstring& path) {
