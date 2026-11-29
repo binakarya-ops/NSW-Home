@@ -74,7 +74,8 @@ struct Dump {
     std::wstring file;
     uint64_t size = 0, mtime = 0;
     std::string error;      // "" or the reader's code (NO_KEYS, BAD_FORMAT...)
-    int packed = 0;         // a compressed dump: 1 by blocks, 2 as one stream (nsw::PackedKind; 1 for an .nsz / .xcz that holds nothing compressed)
+    int packed = 0;         // a compressed dump: 1 by blocks, 2 as one stream (nsw::PackedKind; 1 for an .nsz / .xcz that holds nothing compressed);
+                            // 3 a NUP container, 4 an NX one (nupnx.h): the game with its updates and DLC inside, read without keys
     std::vector<Meta> metas;
 };
 
@@ -89,7 +90,7 @@ void SaveCache();
 // The dump holds updates or downloadable content and no game: it is not a
 // game of its own.
 bool AddOnOnly(const Dump& d);
-// Every dump (.nsp, .xci, .nsz, .xcz: nsw::IsDumpName) in these folders (and `depth` levels of folders below),
+// Every dump (.nsp, .xci, .nsz, .xcz, .nup, .nx: nsw::IsDumpName) in these folders (and `depth` levels of folders below),
 // and these files, each once, read through Probe.
 std::vector<Dump> Collect(const std::vector<std::wstring>& dirs, int depth, const std::wstring& keysDir,
                           const std::vector<std::wstring>& files = {});
