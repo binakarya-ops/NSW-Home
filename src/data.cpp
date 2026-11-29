@@ -1829,7 +1829,7 @@ std::string AddPcGame(const std::wstring& exe, const std::wstring& name) {
 #endif
     }
     if (missing) return "PC_MISSING";
-    PcGame g{PcGameId(exe), exe, name, {}};
+    PcGame g{PcGameId(exe), exe, name, {}, {}};
     for (const PcGame& o : cfg.pcGames)
         if (o.id == g.id) return "PC_EXISTS";
     if (g.name.empty()) {
@@ -1837,6 +1837,22 @@ std::string AddPcGame(const std::wstring& exe, const std::wstring& name) {
         const size_t dot = g.name.rfind(L'.');
         if (dot != std::wstring::npos && dot > 0) g.name.resize(dot);
     }
+    cfg.pcGames.push_back(g);
+    SaveConfig();
+    return {};
+}
+
+std::string AddStoreGame(const std::wstring& aumid, const std::wstring& name) {
+    // "<package family>!<app id>": nothing else is started through shell:AppsFolder.
+    if (aumid.find(L'!') == std::wstring::npos || aumid.find_first_of(L"\\/\" ") != std::wstring::npos) return "PC_MISSING";
+#ifdef _WIN32
+    if (!StoreAppInstalled(aumid)) return "PC_MISSING"; // only what is installed here
+#else
+    return "PC_MISSING"; // (no Store apps elsewhere)
+#endif
+    PcGame g{PcGameId(L"shell:AppsFolder\\" + aumid), L"shell:AppsFolder\\" + aumid, name.empty() ? aumid : name, {}, aumid};
+    for (const PcGame& o : cfg.pcGames)
+        if (o.id == g.id) return "PC_EXISTS";
     cfg.pcGames.push_back(g);
     SaveConfig();
     return {};
@@ -2710,7 +2726,7 @@ void LoadConfig() {
     if (const Json* a = j.get("pcGames"))
         for (const auto& g : a->arr)
             if (!g.s("id").empty() && !g.s("exe").empty())
-                cfg.pcGames.push_back({g.s("id"), Widen(g.s("exe")), Widen(g.s("name")), Widen(g.s("args"))});
+                cfg.pcGames.push_back({g.s("id"), Widen(g.s("exe")), Widen(g.s("name")), Widen(g.s("args")), Widen(g.s("aumid"))});
     cfg.ownFirmware = Widen(j.s("ownFirmware"));
     cfg.ownKeys = Widen(j.s("ownKeys"));
     cfg.title = Widen(j.s("title"));
@@ -2843,7 +2859,8 @@ void SaveConfig() {
     o += "  \"pcGames\": [";
     for (size_t i = 0; i < cfg.pcGames.size(); i++)
         o += std::string(i ? ", " : "") + "{\"id\": " + Quote(cfg.pcGames[i].id) + ", \"exe\": " + Quote(cfg.pcGames[i].exe) +
-             ", \"name\": " + Quote(cfg.pcGames[i].name) + ", \"args\": " + Quote(cfg.pcGames[i].args) + "}";
+             ", \"name\": " + Quote(cfg.pcGames[i].name) + ", \"args\": " + Quote(cfg.pcGames[i].args) +
+             (cfg.pcGames[i].aumid.empty() ? std::string() : ", \"aumid\": " + Quote(cfg.pcGames[i].aumid)) + "}";
     o += "],\n";
     o += "  \"gameDirs\": [";
     for (size_t i = 0; i < cfg.gameDirs.size(); i++) o += (i ? ", " : "") + Quote(cfg.gameDirs[i]);
@@ -3418,6 +3435,7 @@ std::vector<Game> ScanLibrary() {
         g.name = p.name;
         g.file = p.exe;
         g.args = p.args;
+        g.aumid = p.aumid;
         if (Exists(PcIconFile(p.id))) g.icon.path = PcIconFile(p.id);
         const std::string suffix = "/" + g.id;
         for (const auto& pl : played) {

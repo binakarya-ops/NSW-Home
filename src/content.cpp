@@ -487,7 +487,7 @@ bool ParseJson(const std::string& text, J& out) {
 // capitals; the usual short forms for the rest.
 void Escape(std::string& out, const std::string& v) {
     auto u = [&](uint32_t cp) {
-        char b[8];
+        char b[16]; // (room for any uint32_t: GCC 11 warns about a cut otherwise)
         snprintf(b, sizeof b, "\\u%04X", cp);
         out += b;
     };

@@ -2100,6 +2100,10 @@ void FinishLaunch() {
                              : L"No se encuentra el emulador.\nRevisa su ubicación en Configuración de la consola.");
         else if (err == "PROGRAM_MISSING")
             Info(L"No se encuentra el programa.\nPuede que se haya movido o borrado.");
+        else if (err == "STORE_MISSING")
+            Info(L"Esta aplicación de Microsoft Store ya no está instalada.\nPuedes quitarla en sus opciones.");
+        else if (err == "UNTRACKED")
+            Info(L"Se ha abierto la aplicación, pero NSW-Home no puede seguirla:\nno cuenta su tiempo de juego ni puede cerrarla.");
         else
             Info(L"No se ha podido iniciar el programa.\n(" + Widen(err) + L")");
         return;
@@ -2802,6 +2806,120 @@ void AskShopUrl(bool thenOpen) {
     };
 }
 
+// What the bar's GameChat button opens (Settings > NSW-Home): OBS Studio when
+// nothing was chosen (console "dockside.gamechat" absent, as in every older
+// config), "program" a program of the user's with its words for the command
+// line, "url" a web page or an app's link (a Discord invite...).
+void AskArgs(const std::wstring& title, const std::wstring& text, std::function<void(const std::wstring&)> done);
+std::wstring GameChatValue() {
+    const std::string kind = Cos("dockside.gamechat", "");
+    if (kind == "program") {
+        std::wstring exe = Widen(Cos("dockside.gamechat_exe", ""));
+        const size_t cut = exe.find_last_of(L"\\/");
+        if (cut != std::wstring::npos) exe = exe.substr(cut + 1);
+        lang::Ignore(exe);
+        return exe;
+    }
+    if (kind == "url") {
+        std::wstring url = Widen(Cos("dockside.gamechat_url", ""));
+        lang::Ignore(url);
+        return url;
+    }
+    return L"OBS Studio";
+}
+// GameChat's link may only be a web page or a chat/game app's own link, so a
+// file:// or other scheme from config.json can never start a program.
+bool GameChatLinkOk(const std::wstring& url) {
+    const size_t sep = url.find(L"://");
+    if (sep == std::wstring::npos || sep == 0 || url.find(L' ') != std::wstring::npos) return false;
+    std::wstring scheme = url.substr(0, sep);
+    for (wchar_t& c : scheme) c = towlower(c);
+    static const wchar_t* const kOk[] = {L"http", L"https", L"discord", L"steam", L"twitch", L"slack", L"msteams", L"zoommtg", L"tg", L"whatsapp"};
+    for (const wchar_t* k : kOk)
+        if (scheme == k) return url.size() > sep + 3;
+    return false;
+}
+void OpenGameChat() {
+    const std::string kind = Cos("dockside.gamechat", "");
+    if (kind == "program") {
+        const int r = OpenProgram(Widen(Cos("dockside.gamechat_exe", "")), Widen(Cos("dockside.gamechat_args", "")));
+        if (r == 0) Info(L"No se encuentra el programa elegido para GameChat.\nElige otro en Configuración > NSW-Home.");
+        else if (r < 0) Info(L"No se ha podido abrir el programa elegido para GameChat.");
+        return;
+    }
+    if (kind == "url") {
+        const std::wstring url = Widen(Cos("dockside.gamechat_url", ""));
+        if (!GameChatLinkOk(url)) {
+            Info(L"Eso no es un enlace.\nEscribe algo como discord.gg/ejemplo o www.ejemplo.com.");
+            return;
+        }
+        if (!OpenUrl(url)) Info(L"No se ha podido abrir el navegador.");
+        return;
+    }
+    const int r = OpenObs();
+    if (r == 0)
+        Info(L"Para usar GameChat, instala OBS Studio.\n"
+             L"NSW-Home lo abrirá desde aquí cuando esté en este PC.");
+    else if (r < 0)
+        Info(L"No se ha podido abrir OBS Studio.");
+}
+// A link for GameChat, typed: a web address gets https:// when it has none;
+// an app's own link (discord://, steam://...) is kept as it is.
+void AskGameChatUrl() {
+    entry.Plain();
+    entry.open = true;
+    entry.max = 200;
+    entry.title = L"Enlace para GameChat";
+    entry.text = Widen(Cos("dockside.gamechat_url", ""));
+    lang::Ignore(entry.text);
+    entry.done = [](std::wstring s) {
+        while (!s.empty() && iswspace(s.back())) s.pop_back();
+        while (!s.empty() && iswspace(s.front())) s.erase(s.begin());
+        if (s.empty()) return; // nothing typed: the choice stays as it was
+        const size_t sep = s.find(L"://");
+        bool scheme = sep != std::wstring::npos && sep > 0;
+        for (size_t i = 0; scheme && i < sep; i++)
+            scheme = iswalpha(s[i]) || (i > 0 && (iswdigit(s[i]) || s[i] == L'+' || s[i] == L'-' || s[i] == L'.'));
+        if (s.find(L' ') != std::wstring::npos || (!scheme && (sep != std::wstring::npos || s.find(L'.') == std::wstring::npos))) {
+            Info(L"Eso no es un enlace.\nEscribe algo como discord.gg/ejemplo o www.ejemplo.com.");
+            return;
+        }
+        if (!scheme) s = L"https://" + s;
+        if (!GameChatLinkOk(s)) {
+            Info(L"Eso no es un enlace.\nEscribe algo como discord.gg/ejemplo o www.ejemplo.com.");
+            return;
+        }
+        SetCos("dockside.gamechat_url", Narrow(s));
+        SetCos("dockside.gamechat", "url");
+    };
+}
+void AskGameChatArgs() {
+    AskArgs(L"Opciones de inicio del programa", Widen(Cos("dockside.gamechat_args", "")), [](const std::wstring& s) {
+        SetCos("dockside.gamechat_args", Narrow(s));
+    });
+}
+void ChooseGameChat() {
+    const std::string kind = Cos("dockside.gamechat", "");
+    const bool prog = kind == "program";
+    std::vector<std::wstring> items = {L"OBS Studio", L"Elegir programa…", L"Escribir un enlace…"};
+    if (prog) items.push_back(L"Opciones de inicio…");
+    Pick(L"GameChat abre", items, prog ? 1 : kind == "url" ? 2 : 0, [prog](int i) {
+        if (i == 0) {
+            SetCos("dockside.gamechat", "");
+        } else if (i == 1) {
+            const std::wstring exe = PickExe();
+            if (exe.empty()) return;
+            if (Narrow(exe) != Cos("dockside.gamechat_exe", "")) SetCos("dockside.gamechat_args", ""); // same program: its options stay
+            SetCos("dockside.gamechat_exe", Narrow(exe));
+            SetCos("dockside.gamechat", "program");
+        } else if (i == 2) {
+            AskGameChatUrl();
+        } else if (i == 3 && prog) {
+            AskGameChatArgs();
+        }
+    });
+}
+
 // The library's folder, from the virtual game cards' screen (Y): a dialog,
 // since the choice list is only drawn on the list pages. Open it, or choose
 // another (it takes the first place; other folders stay, and are managed in
@@ -2903,14 +3021,8 @@ void SysAction(int i) {
     case 10: {
         // GameChat: talking, streaming and recording are OBS Studio's on a PC,
         // when it is installed.
-        auto open = [] {
-            const int r = OpenObs();
-            if (r == 0)
-                Info(L"Para usar GameChat, instala OBS Studio.\n"
-                     L"NSW-Home lo abrirá desde aquí cuando esté en este PC.");
-            else if (r < 0)
-                Info(L"No se ha podido abrir OBS Studio.");
-        };
+        // Or what the user chose for it instead (Settings > NSW-Home > GameChat).
+        auto open = [] { OpenGameChat(); };
         if (s2) StartDelay(21 * kFrame, open);
         else open();
         break;
@@ -4262,7 +4374,7 @@ const ListPage* catFor = nullptr;
 // Said, in the console's dialog, by every console option that leads to a page
 // nobody captured and that has nothing to act on in a PC.
 const wchar_t* const kOnlyConsole = L"Esta función solo está disponible en la consola.";
-const wchar_t* const kNSWHomeVersion = L"0.3.6";
+const wchar_t* const kNSWHomeVersion = L"0.3.7";
 
 void Notice() {
     Info(kOnlyConsole);
@@ -12250,6 +12362,65 @@ bool PcAdd(const std::wstring& exe) {
     return true;
 }
 
+// A Microsoft Store app or game as a PC game (Windows; StoreAppsSupported): picked
+// from the installed packaged apps, games first, each one only once (those already
+// added are not listed). `all`: every app, not just what looks like a game. `added`
+// runs after one was added.
+// Reading the packages (manifests, logo files) can take a while with many of them
+// or a slow disk: it is done once per opening, on a thread behind the "Un
+// momento…" box, and the toggle between games and all apps reuses that list.
+std::vector<StoreApp> storeApps;
+void StorePick(bool all, std::function<void()> added);
+void StoreAdd(bool all, std::function<void()> added) {
+    auto found = std::make_shared<std::vector<StoreApp>>();
+    ScRun(L"Buscando las aplicaciones de Microsoft Store…", [found] { *found = ListStoreApps(); }, [found, all, added] {
+        storeApps = std::move(*found);
+        StorePick(all, added);
+    });
+}
+void StorePick(bool all, std::function<void()> added) {
+    std::vector<StoreApp> apps;
+    bool anyGame = false;
+    for (StoreApp a : storeApps) {
+        const std::string id = PcGameId(L"shell:AppsFolder\\" + a.aumid);
+        bool have = false;
+        for (const PcGame& g : cfg.pcGames) have = have || g.id == id;
+        if (have) continue;
+        anyGame = anyGame || a.game;
+        if (all || a.game) apps.push_back(std::move(a));
+    }
+    if (apps.empty() && !anyGame && !all) {
+        // No game among them: what there is, then.
+        StorePick(true, added);
+        return;
+    }
+    if (apps.empty()) {
+        Info(L"No se ha encontrado ninguna aplicación de Microsoft Store para añadir.");
+        return;
+    }
+    std::vector<std::wstring> items;
+    if (anyGame) items.push_back(all ? L"Mostrar solo los juegos" : L"Mostrar todas las aplicaciones");
+    for (const StoreApp& a : apps) {
+        lang::Ignore(a.name);
+        items.push_back(a.name);
+    }
+    const int skip = anyGame ? 1 : 0;
+    Pick(L"Añadir juego de Microsoft Store", items, -1, [apps, all, skip, added](int i) {
+        if (i < 0) return;
+        if (i < skip) {
+            StorePick(!all, added); // the same list, read once
+            return;
+        }
+        const StoreApp& a = apps[static_cast<size_t>(i - skip)];
+        if (!AddStoreGame(a.aumid, a.name).empty()) {
+            Info(L"No se ha podido añadir la aplicación.");
+            return;
+        }
+        StoreAppIcon(a, PcIconFile(PcGameId(L"shell:AppsFolder\\" + a.aumid)));
+        if (added) added();
+    });
+}
+
 void PcAskRemove(const std::string& id, std::function<void()> then) {
     std::wstring name;
     for (const PcGame& g : cfg.pcGames)
@@ -12330,8 +12501,14 @@ void PcOptions() {
         std::vector<Row> rows;
         Game* game = FindGame(optionsGame);
         if (!game) return rows;
-        rows.push_back({L"Tipo", L"Programa de PC", nullptr});
-        rows.push_back({L"Ubicación", SetupFit(game->file, 21, 330), nullptr});
+        if (!game->aumid.empty()) {
+            rows.push_back({L"Tipo", L"Aplicación de Microsoft Store", nullptr});
+            lang::Ignore(game->aumid);
+            rows.push_back({L"Identificador", SetupFit(game->aumid, 21, 330), nullptr});
+        } else {
+            rows.push_back({L"Tipo", L"Programa de PC", nullptr});
+            rows.push_back({L"Ubicación", SetupFit(game->file, 21, 330), nullptr});
+        }
         rows.push_back({L"Tiempo de juego", PlayTime(game->seconds), nullptr});
         rows.push_back({L"Última partida", DateOf(game->last), nullptr});
         return rows;
@@ -12363,7 +12540,8 @@ void PcOptions() {
                     if (Game* set = FindGame(id)) set->args = s;
                 });
             });
-            args.note = L"Se añaden tal cual a la línea de comandos, después del programa.";
+            args.note = game->aumid.empty() ? L"Se añaden tal cual a la línea de comandos, después del programa."
+                                            : L"Se pasan tal cual a la aplicación al iniciarla. No todas las aplicaciones las usan.";
             rows.push_back(args);
         }
         rows.push_back({L"Cambiar imagen", L"", [id] {
@@ -12375,7 +12553,8 @@ void PcOptions() {
             if (GetFileAttributesW(PcIconFile(id).c_str()) != INVALID_FILE_ATTRIBUTES) g->icon.path = PcIconFile(id);
             g->icon.failed = false;
         }});
-        if (!OnAndroid()) rows.push_back({L"Mostrar el archivo en el Explorador", L"", [file] { RevealFile(file); }});
+        if (!OnAndroid() && game->aumid.empty())
+            rows.push_back({L"Mostrar el archivo en el Explorador", L"", [file] { RevealFile(file); }});
         rows.push_back({L"Quitar de NSW-Home", L"", [id] {
             PcAskRemove(id, [] {
                 // The panel of a game that is gone has nothing to show.
@@ -12649,6 +12828,8 @@ std::vector<Row> NSWHomeRows() {
         const std::wstring url = Widen(Cos("dockside.shop_url", ""));
         rows.push_back(ValRow(L"Página de la tienda", url.empty() ? L"Sin elegir" : url, [] { AskShopUrl(false); }));
     }
+    if (!OnAndroid()) // [android] there the button keeps opening what it always has
+    rows.push_back(ValRow(L"GameChat abre", GameChatValue(), [] { ChooseGameChat(); }));
     rows.push_back(ActRow(L"Volver a ejecutar el asistente inicial", [] { OpenSetup(); }));
 
     rows.push_back(HeadRow(L"Emuladores"));
@@ -12714,6 +12895,8 @@ std::vector<Row> NSWHomeRows() {
         rows.push_back(ActRow(L"Añadir programa de PC…", [] {
             if (PcAdd(PickExe())) RescanAsync();
         }));
+        if (StoreAppsSupported())
+            rows.push_back(ActRow(L"Añadir juego de Microsoft Store…", [] { StoreAdd(false, [] { RescanAsync(); }); }));
 
         rows.push_back(HeadRow(L"Firmware y claves de la consola"));
         for (const bool firmware : {true, false}) {
@@ -17226,6 +17409,19 @@ bool DebugOverlays(const std::wstring& full) {
                 if (SysList()[i].action == 3) si = i;
         }
         return true;
+    } else if (name == L"gamechat-go") {
+        // The cursor on the bar's GameChat button (second console's style), so
+        // that A at frame 0 presses it (tools/gamechat_test.sh).
+        homeRow = 2;
+        for (int i = 0; i < SysCount(); i++)
+            if (SysList()[i].action == 10) si = i;
+        return true;
+    } else if (name == L"gamechat-url") {
+        AskGameChatUrl(); // the link's entry, as Settings > NSW-Home > GameChat abre opens it
+        return true;
+    } else if (name == L"gamechat-args") {
+        AskGameChatArgs(); // the program's words, as "GameChat abre" > "Opciones de inicio…" asks them
+        return true;
     } else if (name == L"pads-on") {
         debugPads = 0b0101; // players 1 and 3
         Push(Scr::Pads);
@@ -17250,6 +17446,12 @@ bool DebugOverlays(const std::wstring& full) {
         // "Jugador" is made first when there is none.
         if (cfg.users.empty()) AddUser(L"Jugador");
         if (!cfg.users.empty()) UserRename(0);
+    } else if (name == L"storeremove") { // its "Quitar" question, on the first Store app added
+        for (const PcGame& g : cfg.pcGames)
+            if (!g.aumid.empty()) {
+                PcAskRemove(g.id, [] { RescanAsync(); });
+                break;
+            }
     } else if (name == L"entry-pcargs" || name == L"entry-emuargs" || name == L"entry-gameargs") {
         // The entries of a command line's own words (tools/launchargs_test.sh):
         // the first PC program's, the first configured emulator's, the first
@@ -18171,6 +18373,10 @@ bool DebugEmus(const std::wstring& full) {
     focus(full == L"emus-default" ? L"Emulador predeterminado" : L"Añadir emulador…");
     if (full == L"emus-add") {
         if (focus(L"Añadir emulador…")) rows[settings.row].act();
+    } else if (full == L"emus-store" || full == L"emus-store-all") {
+        // The list of "Añadir juego de Microsoft Store…" (tools/storegames_test.sh).
+        focus(L"Añadir juego de Microsoft Store…");
+        StoreAdd(full == L"emus-store-all", [] { RescanAsync(); });
     } else if (full.rfind(L"emus-manage-", 0) == 0) {
         const size_t colon = full.find(L':');
         const std::string id = Narrow(full.substr(12, colon == std::wstring::npos ? colon : colon - 12));
@@ -18702,6 +18908,13 @@ std::vector<SetupRow> SetupRows() {
                 su.sel++; // stays on this row, which has moved down by the one added
                 SetupRescan();
             }});
+            if (StoreAppsSupported())
+                rows.push_back({L"Añadir juego de Microsoft Store…", L"", [] {
+                    StoreAdd(false, [] {
+                        su.sel++;
+                        SetupRescan();
+                    });
+                }});
         }
         next(L"Siguiente", kSuUser);
         break;
