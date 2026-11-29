@@ -1264,8 +1264,35 @@ bool OpenUrl(const std::wstring& url) {
     return true;
 #endif
 }
+int OpenProgram(const std::wstring& exe, const std::wstring& args) {
+    const std::string path = port::NativePath(exe);
+    struct stat st;
+    if (path.empty() || stat(path.c_str(), &st) != 0) return 0;
+#ifdef __APPLE__
+    const bool bundle = S_ISDIR(st.st_mode) && path.size() > 4 && path.compare(path.size() - 4, 4, ".app") == 0;
+#else
+    const bool bundle = false;
+#endif
+    if (!bundle && S_ISDIR(st.st_mode)) return 0;
+    if (!bundle && !IsExecutableFile(path)) return -1; // there but not runnable (no +x): "could not open", not "missing"
+    std::vector<std::string> run;
+    if (bundle) run = {"/usr/bin/open", "-a", path, "--args"};
+    else run = {path};
+    for (std::string& a : port::SplitCommandLine(args)) run.push_back(std::move(a));
+    if (simulate) { // offscreen or scripted run: nothing may open on the desktop
+        std::string line;
+        for (const std::string& a : run) line += (line.empty() ? "" : " ") + a;
+        Log("would run: %s", line.c_str());
+        return 1;
+    }
+    RunDetached(run);
+    return 1;
+}
 int OpenObs() {
-    if (simulate) return 1;
+    if (simulate) {
+        Log("would open OBS Studio");
+        return 1;
+    }
 #ifdef __APPLE__
     if (!IsExecutableFile("/Applications/OBS.app/Contents/MacOS/OBS")) return 0;
     RunDetached({"/usr/bin/open", "-a", "OBS"});
@@ -1440,6 +1467,12 @@ static void RunStep(std::wstring what) {
         std::string id = runningId; // the running game ended
         runningId.clear();
         ui::OnGameExit(id, false);
+    } else if (what == L"STATE") {
+        Log("state: %s", ui::DebugState().c_str()); // (--log) for the tests, as on Windows
+    } else if (what.size() == 6 && what.compare(0, 5, L"CHAR:") == 0) {
+        if (ui::WantsText()) ui::OnChar(what[5]); // that key on the keyboard, as on Windows
+    } else if (what == L"BKSP") {
+        if (ui::WantsText()) ui::OnChar(L'\b');
     } else if (ui::WantsText()) {
         // The keyboard while a text box is open: one letter, accept, cancel.
         if (what == L"TYPE") ui::OnChar(L'x');

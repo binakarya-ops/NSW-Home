@@ -470,6 +470,11 @@ bool CopyToClipboard(const std::wstring& text);
 // 0 not installed, -1 installed but it could not be started. An offscreen
 // run starts nothing and says 1.
 int OpenObs();
+// Starts a program the user chose (GameChat's own choice) with the words
+// typed for its command line, from its own folder: 1 done, 0 the program is
+// not there, -1 it could not be started. An offscreen run checks that it is
+// there, starts nothing and logs "would run: ...".
+int OpenProgram(const std::wstring& exe, const std::wstring& args);
 // The capture button: saves a picture of the game that is in front (what the
 // game is showing, at the size it is shown) to CaptureDir, with the capture
 // sound and a notice in the corner of the screen once the file is there.

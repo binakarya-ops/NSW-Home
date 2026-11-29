@@ -962,6 +962,9 @@ bool OpenUrl(const std::wstring&) {
 int OpenObs() {
     return 0; // no OBS on Android
 }
+int OpenProgram(const std::wstring&, const std::wstring&) {
+    return 0; // [android] no programs to start
+}
 std::wstring ClipboardText() {
     std::wstring out;
     if (char* t = SDL_GetClipboardText()) {

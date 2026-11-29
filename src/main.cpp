@@ -3853,11 +3853,33 @@ bool OpenUrl(const std::wstring& url) {
     }
     return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
 }
+// A program of the user's, started from its own folder with its options.
+int OpenProgram(const std::wstring& exe, const std::wstring& args) {
+    const DWORD at = exe.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(exe.c_str());
+    if (at == INVALID_FILE_ATTRIBUTES || (at & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    std::wstring cmd = L"\"" + exe + L"\"" + (args.empty() ? L"" : L" " + args);
+    if (simulate) { // offscreen test run: nothing may start
+        Log(L"would run: %s", cmd.c_str());
+        return 1;
+    }
+    const size_t cut = exe.find_last_of(L"\\/");
+    const std::wstring dir = cut == std::wstring::npos ? std::wstring() : exe.substr(0, cut);
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.empty() ? nullptr : dir.c_str(), &si, &pi))
+        return -1;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
 // OBS Studio's installer (and its Steam copy) records its folder as the
 // default value of HKLM\SOFTWARE\OBS Studio; the program is bin\64bit\obs64.exe
 // there, and it must be started from that folder or it cannot find its files.
 int OpenObs() {
-    if (simulate) return 1; // offscreen test run: nothing may start
+    if (simulate) { // offscreen test run: nothing may start
+        Log(L"would open OBS Studio");
+        return 1;
+    }
     wchar_t dir[MAX_PATH] = {};
     DWORD size = sizeof dir;
     bool found = false;
