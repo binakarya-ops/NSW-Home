@@ -11680,7 +11680,8 @@ void AddOptionRow(std::vector<Row>& out, const console::Row& cr) {
         r.value = cr.value;
     }
     if (id == "info.type") {
-        r.value = L"Programa de Switch"; // the emulators here run the first console's programs
+        // The second console's programs have ids from 04... (a .nup or .nx can hold one).
+        r.value = g && g->titleId.size() == 16 && g->titleId.compare(0, 2, "04") == 0 ? L"Programa de Switch 2" : L"Programa de Switch";
         r.act = nullptr;
         r.kind = RK::Panel;
         r.icon = 3;
