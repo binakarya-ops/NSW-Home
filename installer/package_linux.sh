@@ -20,8 +20,10 @@
 # from assets/app.ico), the licence texts, and the libraries it links that a
 # desktop system does not always carry (SDL2, Cairo, pixman, libpng, libjpeg...).
 # What stays out: the C library and the other libraries every system has and
-# must use its own of (linuxdeploy's exclude list: glibc, libstdc++'s runtime
-# loader, libGL/EGL, libvulkan, X11/Wayland, fontconfig, freetype). The program
+# must use its own of: linuxdeploy's exclude list (glibc, libGL/EGL, libvulkan,
+# libX11/xcb, fontconfig, freetype...) and, below, the sound server's client
+# (libpulse and what it pulls in: it must match the running server), Wayland's
+# libraries, D-Bus and systemd (Ubuntu's SDL2 links them all). The program
 # keeps no files of its own beside itself: its settings go to
 # $XDG_CONFIG_HOME/NSW-Home (~/.config/NSW-Home) as they do without the AppImage.
 set -euo pipefail
@@ -108,10 +110,17 @@ StartupWMClass=nsw-home
 X-AppImage-Version=${VERSION}
 EOF
 
+EXCLUDE=()
+for l in 'libpulse*' 'libsndfile*' 'libFLAC*' 'libogg*' 'libvorbis*' 'libopus*' 'libasyncns*' 'libmp3lame*' 'libmpg123*' \
+         'libwayland-*' 'libdecor-*' 'libxkbcommon*' 'libffi*' 'libdbus-*' 'libsystemd*' 'libgcrypt*' 'libgpg-error*' \
+         'libcap.*' 'libapparmor*' 'liblz4*' 'libzstd*' 'liblzma*'; do
+    EXCLUDE+=("--exclude-library=$l")
+done
 "$TOOLS_DIR/linuxdeploy-x86_64.AppImage" --appdir "$APPDIR" \
     --executable "$APPDIR/usr/bin/nsw-home" \
     --desktop-file "$TMP_DIR/nsw-home.desktop" \
-    --icon-file "$TMP_DIR/nsw-home.png"
+    --icon-file "$TMP_DIR/nsw-home.png" \
+    "${EXCLUDE[@]}"
 
 # Nothing a system must provide itself may have come in.
 bad="$(find "$APPDIR/usr/lib" -maxdepth 1 \( -name 'libc.so*' -o -name 'libm.so*' -o -name 'libpthread.so*' -o -name 'libdl.so*' \
