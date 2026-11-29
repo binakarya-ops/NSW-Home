@@ -83,6 +83,12 @@ seed "{'dockside.gamechat': 'url', 'dockside.gamechat_url': 'https://discord.gg/
 press
 has "opens the link" "$T/data/debug.log" "would open url: https://discord.gg/abc123"
 
+echo "3b. a link that is not a web or app link (file://, from config.json): refused, nothing opened"
+seed "{'dockside.gamechat': 'url', 'dockside.gamechat_url': 'file:///C:/x/evil.exe'}"
+press
+hasnt "nothing opened" "$T/data/debug.log" "would open url:"
+said "the message" "Eso no es un enlace."
+
 echo "4. a chosen program that is gone: a message, nothing run"
 seed "{'dockside.gamechat': 'program', 'dockside.gamechat_exe': prog + '.gone', 'dockside.gamechat_args': ''}"
 press
@@ -102,6 +108,20 @@ NSWHOME_A11Y_LOG="$(W "$T/say.log")" nsw "$EXE" --no-setup --log --shotseq "a11y
 touch "$T/say.log" "$T/data/debug.log"
 expect "not a link: nothing chosen" "$(q "c.get('console', {}).get('dockside.gamechat')")" "None"
 said "and it says so" "Eso no es un enlace."
+
+rm -f "$T/say.log"
+NSWHOME_A11Y_LOG="$(W "$T/say.log")" nsw "$EXE" --no-setup --log --shotseq "a11y:tts=on:gamechat-url" "" 200 "$(typed 'file://c/x.exe'),STATE@190" >/dev/null 2>&1 || bad "entry: exit $?"
+touch "$T/say.log"
+expect "file:// typed: not saved" "$(q "c.get('console', {}).get('dockside.gamechat_url')")" "None"
+
+if [ -z "$WINDIR" ]; then
+echo "4b. a chosen file without +x (Linux): nothing run, not called missing"
+cp "$PROGF" "$PROGF.nox"; chmod -x "$PROGF.nox"
+seed "{'dockside.gamechat': 'program', 'dockside.gamechat_exe': prog + '.nox'}"
+press
+hasnt "nothing run" "$T/data/debug.log" "would run:"
+said "a message" "No se ha podido abrir"
+fi
 
 echo "6. the program's launch options entry"
 seed "{'dockside.gamechat': 'program', 'dockside.gamechat_exe': prog}"

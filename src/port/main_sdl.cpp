@@ -1273,7 +1273,8 @@ int OpenProgram(const std::wstring& exe, const std::wstring& args) {
 #else
     const bool bundle = false;
 #endif
-    if (!bundle && (S_ISDIR(st.st_mode) || !IsExecutableFile(path))) return 0;
+    if (!bundle && S_ISDIR(st.st_mode)) return 0;
+    if (!bundle && !IsExecutableFile(path)) return -1; // there but not runnable (no +x): "could not open", not "missing"
     std::vector<std::string> run;
     if (bundle) run = {"/usr/bin/open", "-a", path, "--args"};
     else run = {path};

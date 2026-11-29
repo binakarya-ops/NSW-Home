@@ -50,7 +50,9 @@ An AppImage needs FUSE 2 to mount itself (`libfuse2`, called `libfuse2t64` on Ub
 it, run `./NSW-Home-x86_64.AppImage --appimage-extract-and-run` (or set
 `APPIMAGE_EXTRACT_AND_RUN=1`), which unpacks it to a temporary folder each time instead. Settings
 are kept in `~/.config/NSW-Home`, as with a build from source. The AppImage does not update itself:
-download the new one from the releases page.
+download the new one from the releases page. Sound and the desktop's own libraries come from the
+system: on a minimal install add `libpulse0` (PulseAudio's client, present wherever there is a
+desktop with sound, PipeWire included), or the AppImage will not start.
 
 ## What you need
 

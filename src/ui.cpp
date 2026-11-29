@@ -2823,6 +2823,18 @@ std::wstring GameChatValue() {
     }
     return L"OBS Studio";
 }
+// GameChat's link may only be a web page or a chat/game app's own link, so a
+// file:// or other scheme from config.json can never start a program.
+bool GameChatLinkOk(const std::wstring& url) {
+    const size_t sep = url.find(L"://");
+    if (sep == std::wstring::npos || sep == 0 || url.find(L' ') != std::wstring::npos) return false;
+    std::wstring scheme = url.substr(0, sep);
+    for (wchar_t& c : scheme) c = towlower(c);
+    static const wchar_t* const kOk[] = {L"http", L"https", L"discord", L"steam", L"twitch", L"slack", L"msteams", L"zoommtg", L"tg", L"whatsapp"};
+    for (const wchar_t* k : kOk)
+        if (scheme == k) return url.size() > sep + 3;
+    return false;
+}
 void OpenGameChat() {
     const std::string kind = Cos("dockside.gamechat", "");
     if (kind == "program") {
@@ -2832,7 +2844,12 @@ void OpenGameChat() {
         return;
     }
     if (kind == "url") {
-        if (!OpenUrl(Widen(Cos("dockside.gamechat_url", "")))) Info(L"No se ha podido abrir el navegador.");
+        const std::wstring url = Widen(Cos("dockside.gamechat_url", ""));
+        if (!GameChatLinkOk(url)) {
+            Info(L"Eso no es un enlace.\nEscribe algo como discord.gg/ejemplo o www.ejemplo.com.");
+            return;
+        }
+        if (!OpenUrl(url)) Info(L"No se ha podido abrir el navegador.");
         return;
     }
     const int r = OpenObs();
@@ -2864,6 +2881,10 @@ void AskGameChatUrl() {
             return;
         }
         if (!scheme) s = L"https://" + s;
+        if (!GameChatLinkOk(s)) {
+            Info(L"Eso no es un enlace.\nEscribe algo como discord.gg/ejemplo o www.ejemplo.com.");
+            return;
+        }
         SetCos("dockside.gamechat_url", Narrow(s));
         SetCos("dockside.gamechat", "url");
     };
@@ -2884,8 +2905,8 @@ void ChooseGameChat() {
         } else if (i == 1) {
             const std::wstring exe = PickExe();
             if (exe.empty()) return;
+            if (Narrow(exe) != Cos("dockside.gamechat_exe", "")) SetCos("dockside.gamechat_args", ""); // same program: its options stay
             SetCos("dockside.gamechat_exe", Narrow(exe));
-            SetCos("dockside.gamechat_args", "");
             SetCos("dockside.gamechat", "program");
         } else if (i == 2) {
             AskGameChatUrl();
