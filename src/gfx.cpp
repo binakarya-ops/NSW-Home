@@ -1058,6 +1058,12 @@ bool ImageSize(Img& img, float& w, float& h) {
     return true;
 }
 
+bool PreloadReady(const Img& img) {
+    if (!img.ahead) return false;
+    std::lock_guard<std::mutex> hold(aheadLock);
+    return std::static_pointer_cast<Ahead>(img.ahead)->state >= 2;
+}
+
 bool Decoded(const Img& img) {
     return img.empty() || (img.generation == generation && (img.bmp || img.failed));
 }

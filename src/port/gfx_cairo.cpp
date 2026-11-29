@@ -2355,6 +2355,8 @@ bool ImageSize(Img& img, float& w, float& h) {
     return true;
 }
 
+bool PreloadReady(const Img&) { return true; } // (no decoding ahead here: decoded where drawn)
+
 bool Decoded(const Img& img) {
     return img.empty() || (img.generation == generation && (img.bmp || img.failed));
 }

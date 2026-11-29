@@ -197,6 +197,9 @@ bool ImageSize(Img& img, float& w, float& h);
 // picture themselves otherwise: what is drawn is the same either way. Does
 // nothing where decoding ahead is not available.
 void Preload(Img& img);
+// True once a decode Preload started on has finished (Image will then not wait
+// for it). Where nothing is decoded ahead: always true.
+bool PreloadReady(const Img& img);
 // How a picture sits in a square: turned `quarter` quarter turns clockwise,
 // scaled to cover the square and then `zoom` times more, its centre `panX`,
 // `panY` widths of the square right of / below the square's centre. Measured

@@ -14372,7 +14372,11 @@ void DrawAlbumS2() {
     if (cells >= 1) DrawAlbumRail();
 }
 
+extern std::wstring viewFullFor;
+void ViewerRelease();
+
 void DrawAlbum(float dt) {
+    if (!viewFullFor.empty() && stack.back() != Scr::Viewer) ViewerRelease(); // the viewer's large picture, once back here
     if (S2()) {
         DrawAlbumS2();
         return;
@@ -14466,21 +14470,68 @@ void AlbumButton(Btn b) {
 // The viewer is in none of the owner's captures. The picture fills the screen;
 // a caption over its foot names the game and the moment (as far as the file's
 // name says) and what the buttons do, and goes away after three quiet seconds.
+// The picture the viewer shows, decoded from the file for the pixels it covers
+// on this screen (issue #26: the album's own copy is at most 1280 pixels wide,
+// and enlarged to a 2560x1080 screen it blurs the text in it). One at a time:
+// it is let go when the viewer moves on or closes.
+Img viewFull;
+std::wstring viewFullFor;
+bool viewFullShown = false; // the album's copy has been on the screen once, in its place
+
+void ViewerRelease() {
+    viewFull.reset();
+    viewFull = Img();
+    viewFullFor.clear();
+    viewFullShown = false;
+}
+
+// The full picture for (x, y, w, h), when it is ready; nullptr meanwhile (the
+// album's copy stands in). `iw` x `ih` is the picture's shape.
+Img* ViewerFull(const Img& shot, float iw, float ih, float x, float y, float w, float h) {
+    (void)x, (void)y;
+    if (shot.path.empty() || albumDemo) return nullptr;
+    // Covering the box, as Image draws it.
+    const float s = (std::max)(w / iw, h / ih), ppu = PixelsPerUnit();
+    const int fw = static_cast<int>(iw * s * ppu + 0.5f), fh = static_cast<int>(ih * s * ppu + 0.5f);
+    if (fw <= 0 || fh <= 0 || static_cast<int64_t>(fw) * fh > int64_t(8192) * 8192) return nullptr;
+    if (viewFullFor != shot.path || viewFull.fitW != fw || viewFull.fitH != fh) {
+        const bool same = viewFullFor == shot.path;
+        ViewerRelease();
+        viewFull.path = shot.path;
+        viewFull.fitW = fw;
+        viewFull.fitH = fh;
+        viewFullFor = shot.path;
+        viewFullShown = same; // a new size of the same picture: no need to wait a frame
+        Preload(viewFull);
+    }
+    if (viewFull.failed) return nullptr;
+    if (!viewFullShown) {
+        // The album's copy first, at once; the file is read meanwhile.
+        viewFullShown = true;
+        return nullptr;
+    }
+    if (!Decoded(viewFull) && !PreloadReady(viewFull)) return nullptr;
+    float dw = 0, dh = 0;
+    return ImageSize(viewFull, dw, dh) ? &viewFull : nullptr;
+}
+
 void DrawViewer() {
     FullRect(0, H, rgb(0x000000));
     const int n = static_cast<int>(shots.size());
     if (shotSel >= n) return;
     float iw = 0, ih = 0;
-    if (SideRoom() > 0 && ImageSize(shots[shotSel], iw, ih) && iw > 0 && ih > 0) {
+    const bool sized = ImageSize(shots[shotSel], iw, ih) && iw > 0 && ih > 0;
+    float bx = 0, by = 0, bw = W, bh = H;
+    if (SideRoom() > 0 && sized) {
         // A screen wider than 16:9: the picture as large as the whole screen
         // takes it in its own shape, centred (a 16:9 one gets black sides, a
         // 21:9 one fills a 21:9 screen).
-        float w = H * iw / ih, h = H;
-        if (w > ScreenR() - ScreenL()) w = ScreenR() - ScreenL(), h = w * ih / iw;
-        Image(shots[shotSel], (W - w) / 2, (H - h) / 2, w, h);
-    } else {
-        Image(shots[shotSel], 0, 0, W, H);
+        bw = H * iw / ih, bh = H;
+        if (bw > ScreenR() - ScreenL()) bw = ScreenR() - ScreenL(), bh = bw * ih / iw;
+        bx = (W - bw) / 2, by = (H - bh) / 2;
     }
+    Img* full = sized ? ViewerFull(shots[shotSel], iw, ih, bx, by, bw, bh) : nullptr;
+    Image(full ? *full : shots[shotSel], bx, by, bw, bh);
     AddHit(ScreenL(), 0, ScreenR() - ScreenL(), H, [] { OnButtonImpl(Btn::B); });
     const float age = static_cast<float>(now - viewerAt);
     const float a = age < 3.0f ? 1.0f : (std::max)(0.0f, 1.0f - (age - 3.0f) / 0.3f);
@@ -14539,6 +14590,7 @@ void ViewerButton(Btn b) {
             const int i = shotSel;
             if (choice != 1 || i >= static_cast<int>(shots.size())) return;
             shots[i].reset();
+            ViewerRelease(); // (nothing of the file held while it goes)
             if (!DeleteCapture(shots[i].path)) {
                 PlaySfx(Sfx::Error);
                 Info(L"No se ha podido borrar la captura.");
