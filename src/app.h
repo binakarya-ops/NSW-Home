@@ -99,6 +99,17 @@ struct PcGame {
     std::wstring args; // extra words for its command line, put after the program's quoted path as typed (SetPcGameArgs)
 };
 
+// A group of software (issue #23), as the console has them since 14.0: a name
+// and references to games, in the order they were added. A game can be in
+// several groups and stays in the main list; a member the library does not
+// have (a folder that is offline) is kept, and only not shown.
+struct Group {
+    std::string id, created;
+    std::wstring name;
+    std::vector<std::string> members; // game ids
+};
+constexpr int kMaxGroups = 100, kMaxGroupTitles = 200, kGroupNameMax = 20;
+
 struct Config {
     bool dark = false;
     bool clock24 = false;
@@ -141,6 +152,11 @@ struct Config {
     // when no emulator supplies them (see KeysDir, FirmwareDir).
     std::wstring ownFirmware, ownKeys;
     std::wstring title; // the window's name (taskbar, Alt+Tab); empty: "NSW-Home"
+    // All Software's order (issue #23): 0 last played, 1 total play time,
+    // 2 title, 3 publisher. HOME's row keeps its own order.
+    int allSort = 0;
+    std::vector<Group> groups; // in the order they were made
+    int groupSeq = 1;          // the next group's id number; ids are never reused
 };
 extern Config cfg;
 

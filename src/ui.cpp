@@ -119,7 +119,7 @@ Theme Th() {
 
 // ---- state ----------------------------------------------------------------
 
-enum class Scr { Home, All, Settings, Options, Album, Viewer, Pads, User, Who, Launch, Sleep, Setup, Page, Lock, Extra, PadTest, PadCal, Remap, Frame, Web, Amiibo, Netplay, PadMap };
+enum class Scr { Home, All, Settings, Options, Album, Viewer, Pads, User, Who, Launch, Sleep, Setup, Page, Lock, Extra, PadTest, PadCal, Remap, Frame, Web, Amiibo, Netplay, PadMap, Groups, Group, GroupPick };
 
 std::vector<Scr> stack = {Scr::Home};
 double now = 0;
@@ -2224,6 +2224,9 @@ float GearTurn(float age) {
 std::string Cos(const std::string& id, const std::string& def);
 void SetCos(const std::string& id, const std::string& v);
 void Pick(const std::wstring& title, std::vector<std::wstring> items, int cur, std::function<void(int)> done);
+void SetPickerMarks(std::vector<char> marks, int sel);
+void PickerButton(Btn b);
+bool PickerOpen();
 
 // ---- the web page: the shop and the news inside NSW-Home ---------------------
 // The bar's "Nintendo eShop" (the address the user chose) and "Noticias" open
@@ -3993,51 +3996,405 @@ void GlideTo(Glide& g, float& v, float target) {
 }
 Glide listGlide, allGlide, userGlide;
 
-void DrawAll(float dt) {
+// ---- sorting and groups (issue #23) ----------------------------------------
+// All Software has the console's four orders (firmware 14.0 and later), which
+// only it uses: HOME's row keeps the last played order. Groups are lists of
+// references to games, kept in cfg.groups; a game can be in several and stays
+// in the main list. The grid of a group and the screen for choosing a group's
+// software (ticks on the tiles) are the All Software grid drawn over another
+// list of games; the list of groups is a grid of its own (DrawGroups).
+
+const wchar_t* const kSortName[4] = {L"Usados recientemente", L"Tiempo de juego total", L"Título", L"Editor"};
+
+bool TitleLess(const Game& a, const Game& b) {
+    const int c = _wcsicmp(a.name.c_str(), b.name.c_str());
+    return c != 0 ? c < 0 : a.id < b.id;
+}
+
+// `v` (indices into `games`) in one of the four orders. 0 is the library's own
+// order, the last played first (see SortGames).
+std::vector<int> SortedView(std::vector<int> v, int sort) {
+    switch (sort) {
+    case 1: {
+        // The user's own time; games never played come last, by title.
+        const int u = cfg.currentUser >= 0 && cfg.currentUser < static_cast<int>(cfg.users.size()) ? cfg.currentUser : 0;
+        std::map<int, uint64_t> secs;
+        for (int i : v) secs[i] = cfg.users.empty() ? games[i].seconds : UserPlayed(u, games[i]).seconds;
+        std::stable_sort(v.begin(), v.end(), [&](int a, int b) {
+            if (secs[a] != secs[b]) return secs[a] > secs[b];
+            return TitleLess(games[a], games[b]);
+        });
+        break;
+    }
+    case 2: std::stable_sort(v.begin(), v.end(), [](int a, int b) { return TitleLess(games[a], games[b]); }); break;
+    case 3:
+        // By publisher, then title; a game with none (a PC program) after the rest.
+        std::stable_sort(v.begin(), v.end(), [](int a, int b) {
+            const Game &x = games[a], &y = games[b];
+            if (x.publisher.empty() != y.publisher.empty()) return y.publisher.empty();
+            const int c = _wcsicmp(x.publisher.c_str(), y.publisher.c_str());
+            return c != 0 ? c < 0 : TitleLess(x, y);
+        });
+        break;
+    default: std::sort(v.begin(), v.end()); break;
+    }
+    return v;
+}
+
+std::vector<int> AllOrder() {
+    std::vector<int> v(games.size());
+    for (size_t i = 0; i < v.size(); i++) v[i] = static_cast<int>(i);
+    return SortedView(std::move(v), cfg.allSort);
+}
+
+int GameIndex(const std::string& id) {
+    for (size_t i = 0; i < games.size(); i++)
+        if (games[i].id == id) return static_cast<int>(i);
+    return -1;
+}
+
+Group* FindGroup(const std::string& id) {
+    for (Group& g : cfg.groups)
+        if (g.id == id) return &g;
+    return nullptr;
+}
+
+// A group's members that the library has (one that is not found, its folder
+// offline, is kept but not shown), in one of the four orders.
+std::vector<int> GroupView(const Group& g, int sort) {
+    std::vector<int> v;
+    for (const std::string& id : g.members) {
+        const int i = GameIndex(id);
+        if (i >= 0) v.push_back(i);
+    }
+    return SortedView(std::move(v), sort);
+}
+
+std::wstring GroupCountText(const Group& g) {
+    const size_t n = GroupView(g, 0).size();
+    return n == 1 ? std::wstring(L"1 programa") : std::to_wstring(n) + L" programas";
+}
+
+// The grid screens' own cursor, scroll and entrance.
+int groupSel = 0, pickSel = 0, groupsSel = 0;
+float groupScroll = 0, pickScroll = 0, groupsScroll = 0;
+double groupShownAt = -1, pickShownAt = -1, groupsShownAt = -1;
+Glide groupGlide, pickGlide, groupsGlide;
+int groupSort = 0;      // the open group's order: shown, not kept
+std::string curGroup;   // the group whose grid is open
+// The software of a group being chosen: `group` empty for a new one (named `name`).
+struct GroupPickSt {
+    std::string group;
+    std::wstring name;
+    std::vector<std::string> picked, orig;
+} gpick;
+
+struct GridSt {
+    int* sel;
+    float* scroll;
+    Glide* glide;
+    double* shownAt;
+};
+GridSt Grid(Scr s) {
+    if (s == Scr::Group) return {&groupSel, &groupScroll, &groupGlide, &groupShownAt};
+    if (s == Scr::GroupPick) return {&pickSel, &pickScroll, &pickGlide, &pickShownAt};
+    return {&allSel, &allScroll, &allGlide, &allShownAt};
+}
+std::vector<int> GridOrder(Scr s) {
+    if (s == Scr::Group) {
+        const Group* g = FindGroup(curGroup);
+        return g ? GroupView(*g, groupSort) : std::vector<int>();
+    }
+    return AllOrder();
+}
+bool Picked(const std::string& id) {
+    return std::find(gpick.picked.begin(), gpick.picked.end(), id) != gpick.picked.end();
+}
+
+// The tab strip of the second console's software screens: "Programas" and
+// "Grupos" (or one tab, a group's name), the open one underlined.
+void DrawTabs(const std::vector<std::wstring>& tabs, int active, const std::vector<Btn>& clicks) {
+    Theme T = Th();
+    float x = 384 - AllExtraCols() * (AL().tile + AL().gap) / 2;
+    for (size_t i = 0; i < tabs.size(); i++) {
+        const float w = (std::max)(224.0f, Snap(TextWidth(tabs[i], 21) + 48));
+        Text(tabs[i], x, 24, w, 40, 21, static_cast<int>(i) == active ? T.accent : T.sub, Center);
+        if (static_cast<int>(i) == active) Rect(x, Px(88), w, Px(4), T.accent); // pixel rows 88 to 91
+        if (i < clicks.size() && static_cast<int>(i) != active) {
+            const Btn b = clicks[i];
+            AddHit(x, 14, w, 74, [b] { OnButtonImpl(b); });
+        }
+        x += w;
+    }
+    HRule(48 + ScreenL(), 1232 + SideRoom(), Px(111), T.line); // pixel row 111
+}
+
+// Moves the cursor of a grid with `n` tiles by `d` (a step or a row).
+void GridGo(int& sel, int n, int d) {
+    const int v = sel + d;
+    if (v < 0 || v >= n) {
+        PlaySfx(Sfx::Bump);
+        if (S2()) BumpCursor(d == 1 ? 1.0f : d == -1 ? -1.0f : 0.0f, d > 1 ? 1.0f : d < -1 ? -1.0f : 0.0f);
+    } else {
+        sel = v;
+        PlaySfx(Sfx::Move);
+    }
+}
+
+void SetupAskName(const std::wstring& title, const std::wstring& text, std::function<void(const std::wstring&)> done);
+
+std::wstring GroupTrimName(std::wstring s) {
+    while (!s.empty() && s.back() == L' ') s.pop_back();
+    while (!s.empty() && s.front() == L' ') s.erase(s.begin());
+    return s.substr(0, kGroupNameMax);
+}
+
+void GroupAskName(const std::wstring& text, std::function<void(const std::wstring&)> done) {
+    entry.Plain();
+    entry.max = kGroupNameMax;
+    entry.pad = true;
+    lang::Name(text);
+    SetupAskName(L"Nombre del grupo", text.substr(0, kGroupNameMax), [done](const std::wstring& typed) {
+        const std::wstring name = GroupTrimName(typed);
+        if (!name.empty()) done(name);
+    });
+}
+
+// The screen of ticks for a group's software: `group` empty makes a new one named `name`.
+void OpenGroupPick(const std::string& group, const std::wstring& name) {
+    gpick.group = group;
+    gpick.name = name;
+    gpick.picked.clear();
+    if (const Group* g = FindGroup(group))
+        for (const std::string& id : g->members)
+            if (GameIndex(id) >= 0) gpick.picked.push_back(id);
+    gpick.orig = gpick.picked;
+    pickSel = 0;
+    pickScroll = 0;
+    pickGlide = Glide();
+    pickShownAt = -1;
+    Push(Scr::GroupPick);
+}
+
+// A new group: its name first, then its software.
+void CreateGroup() {
+    if (static_cast<int>(cfg.groups.size()) >= kMaxGroups) {
+        Info(L"No se pueden crear más grupos (máximo: 100).");
+        return;
+    }
+    GroupAskName(L"", [](const std::wstring& name) { OpenGroupPick("", name); });
+}
+
+// The ticks are taken: a new group is made, or the group's members become
+// those ticked (the ones still ticked in their order, then the new ones, and
+// any member the library does not have now kept as it was).
+void GroupPickConfirm() {
+    if (gpick.group.empty() && gpick.picked.empty()) {
+        PlaySfx(Sfx::Bump);
+        Info(L"Selecciona al menos un programa.");
+        return;
+    }
+    PlaySfx(Sfx::Ok);
+    if (gpick.group.empty()) {
+        if (static_cast<int>(cfg.groups.size()) < kMaxGroups) {
+            Group g;
+            g.id = "g" + std::to_string(cfg.groupSeq++);
+            g.created = NowIso();
+            g.name = gpick.name;
+            g.members = gpick.picked;
+            cfg.groups.push_back(std::move(g));
+            groupsSel = static_cast<int>(cfg.groups.size()); // its tile (after "Crear grupo")
+        }
+    } else if (Group* g = FindGroup(gpick.group)) {
+        std::vector<std::string> members;
+        for (const std::string& id : g->members)
+            if (GameIndex(id) < 0 || Picked(id)) members.push_back(id);
+        for (const std::string& id : gpick.picked)
+            if (std::find(members.begin(), members.end(), id) == members.end()) members.push_back(id);
+        if (static_cast<int>(members.size()) > kMaxGroupTitles) members.resize(kMaxGroupTitles);
+        g->members = std::move(members);
+    }
+    SaveConfig();
+    Pop();
+}
+
+void GroupPickCancel() {
+    if (gpick.picked == gpick.orig) {
+        PlaySfx(Sfx::Back);
+        Pop();
+        return;
+    }
+    Ask(L"¿Descartar los cambios?", {L"Cancelar", L"Descartar"}, [](int i) {
+        if (i == 1) Pop();
+    });
+}
+
+void GroupPickToggle(const std::string& id) {
+    auto it = std::find(gpick.picked.begin(), gpick.picked.end(), id);
+    if (it != gpick.picked.end()) {
+        gpick.picked.erase(it);
+        PlaySfx(Sfx::Move);
+        return;
+    }
+    // (The members the library does not have count towards the limit too.)
+    size_t missing = 0;
+    if (const Group* g = FindGroup(gpick.group))
+        for (const std::string& m : g->members) missing += GameIndex(m) < 0;
+    if (static_cast<int>(gpick.picked.size() + missing) >= kMaxGroupTitles) {
+        PlaySfx(Sfx::Bump);
+        Info(L"Un grupo puede tener hasta 200 programas.");
+        return;
+    }
+    gpick.picked.push_back(id);
+    PlaySfx(Sfx::Ok);
+}
+
+void DeleteGroup(const std::string& id) {
+    for (size_t i = 0; i < cfg.groups.size(); i++)
+        if (cfg.groups[i].id == id) cfg.groups.erase(cfg.groups.begin() + i);
+    SaveConfig();
+}
+
+// A group's options: its software, its name, or the group itself.
+void GroupOptions(const std::string& id) {
+    const Group* g = FindGroup(id);
+    if (!g) return;
+    lang::Name(g->name);
+    Pick(g->name, {L"Editar programas", L"Cambiar nombre", L"Borrar grupo"}, -1, [id](int i) {
+        const Group* g = FindGroup(id);
+        if (!g) return;
+        if (i == 0) OpenGroupPick(id, g->name);
+        else if (i == 1)
+            GroupAskName(g->name, [id](const std::wstring& name) {
+                if (Group* r = FindGroup(id)) {
+                    r->name = name;
+                    SaveConfig();
+                }
+            });
+        else if (i == 2)
+            Ask(L"¿Borrar este grupo?\nLos programas no se borran.", {L"Cancelar", L"Borrar"}, [id](int b) {
+                if (b != 1) return;
+                DeleteGroup(id);
+                if (stack.back() == Scr::Group && curGroup == id) Pop();
+            });
+    });
+}
+
+// "Añadir a un grupo" in a game's options: every group, ticked where the game
+// is in it; choosing one puts the game in or takes it out.
+void AddToGroupMenu(const std::string& gameId, int sel = 0) {
+    std::vector<std::wstring> items = {L"Crear grupo nuevo…"};
+    std::vector<char> marks = {0};
+    for (const Group& g : cfg.groups) {
+        lang::Name(g.name);
+        items.push_back(g.name);
+        marks.push_back(std::find(g.members.begin(), g.members.end(), gameId) != g.members.end());
+    }
+    Pick(L"Añadir a un grupo", items, -1, [gameId](int i) {
+        if (i == 0) {
+            if (static_cast<int>(cfg.groups.size()) >= kMaxGroups) {
+                Info(L"No se pueden crear más grupos (máximo: 100).");
+                return;
+            }
+            GroupAskName(L"", [gameId](const std::wstring& name) {
+                Group g;
+                g.id = "g" + std::to_string(cfg.groupSeq++);
+                g.created = NowIso();
+                g.name = name;
+                g.members = {gameId};
+                cfg.groups.push_back(std::move(g));
+                SaveConfig();
+            });
+            return;
+        }
+        if (i < 1 || i > static_cast<int>(cfg.groups.size())) return;
+        Group& g = cfg.groups[i - 1];
+        auto it = std::find(g.members.begin(), g.members.end(), gameId);
+        if (it != g.members.end()) g.members.erase(it);
+        else if (static_cast<int>(g.members.size()) >= kMaxGroupTitles) {
+            Info(L"Un grupo puede tener hasta 200 programas.");
+            return;
+        } else g.members.push_back(gameId);
+        SaveConfig();
+        AddToGroupMenu(gameId, i);
+    });
+    SetPickerMarks(std::move(marks), sel);
+}
+
+void OpenSortMenu(Scr s) {
+    std::vector<std::wstring> items(kSortName, kSortName + 4);
+    const int cur = s == Scr::Group ? groupSort : cfg.allSort;
+    Pick(L"Ordenar", items, cur, [s](int i) {
+        if (i < 0 || i > 3) return;
+        // The cursor stays on its game.
+        GridSt gs = Grid(s);
+        std::vector<int> before = GridOrder(s);
+        const std::string id = *gs.sel >= 0 && *gs.sel < static_cast<int>(before.size()) ? games[before[*gs.sel]].id : "";
+        if (s == Scr::Group) groupSort = i;
+        else {
+            cfg.allSort = i;
+            SaveConfig();
+        }
+        const std::vector<int> after = GridOrder(s);
+        for (size_t k = 0; k < after.size(); k++)
+            if (games[after[k]].id == id) *gs.sel = static_cast<int>(k);
+    });
+}
+
+void DrawAll(float dt, Scr scr) {
     Theme T = Th();
     const bool s2 = S2();
-    int n = static_cast<int>(games.size());
-    if (allSel >= n) allSel = (std::max)(0, n - 1);
+    GridSt gs = Grid(scr);
+    int& gSel = *gs.sel;
+    float& gScroll = *gs.scroll;
+    Glide& gGlide = *gs.glide;
+    double& gShownAt = *gs.shownAt;
+    int* const selp = gs.sel;
+    const std::vector<int> order = GridOrder(scr);
+    const bool picking = scr == Scr::GroupPick;
+    const Group* group = scr == Scr::Group ? FindGroup(curGroup) : nullptr;
+    int n = static_cast<int>(order.size());
+    if (gSel >= n) gSel = (std::max)(0, n - 1);
     const int cols = AllCols();
-    int row = allSel / cols;
+    int row = gSel / cols;
     float step = AL().tile + AL().gap;
     if (s2) {
         // Measured (101.5-103.4 s): going down, a row whose top would lie
         // below y 516 px is brought up to exactly there; the glide is the
         // same 7-frame one as in the lists.
-        float target = allGlide.t0 < 0 ? allScroll : allGlide.to;
+        float target = gGlide.t0 < 0 ? gScroll : gGlide.to;
         float top = AL().y0 + row * step - target;
         if (top > 344) target = AL().y0 + row * step - 344;
         if (top < AL().y0) target = row * step;
-        if (MouseOwns(&allScroll)) target = allScroll;
-        GlideTo(allGlide, allScroll, target);
+        if (MouseOwns(&gScroll)) target = gScroll;
+        GlideTo(gGlide, gScroll, target);
     } else {
-        float target = allScroll;
-        float top = AL().y0 + row * step - allScroll;
+        float target = gScroll;
+        float top = AL().y0 + row * step - gScroll;
         if (top < AL().y0) target = row * step;
         if (top + AL().tile > AL().bottom) target = AL().y0 + row * step + AL().tile - AL().bottom;
-        if (MouseOwns(&allScroll)) target = allScroll;
-        Smooth(allScroll, target, dt);
+        if (MouseOwns(&gScroll)) target = gScroll;
+        Smooth(gScroll, target, dt);
         // The easing never leaves the focused tile (with its outline) out of
         // view: a move to a row below the edge would otherwise show the new
         // game's name in the header for a few frames with no outline under
         // it, the old row still in view (issue #10). Only a part of the tile
         // is held in: in the move's first frame the row comes up at least
         // that far into view, and the rest of the way is eased as before.
-        if (!MouseOwns(&allScroll)) {
+        if (!MouseOwns(&gScroll)) {
             const float tileY = AL().y0 + row * step, inView = 72;
-            allScroll = (std::max)(allScroll, tileY + inView - kAllClip);
-            allScroll = (std::min)(allScroll, tileY + AL().tile - inView - AL().top);
+            gScroll = (std::max)(gScroll, tileY + inView - kAllClip);
+            gScroll = (std::min)(gScroll, tileY + AL().tile - inView - AL().top);
         }
-        if (allScroll != target) Touch();
+        if (gScroll != target) Touch();
     }
 
     // Opening (walkthrough.mp4 100.67 s, frames counted from the press): the
     // tab strip fades in alone over frames 34-41, the pictures over 45-50, and
     // the cursor, the name and the footer hints are there from frame 50. The
     // page is first drawn on frame 34, so those are 11 and 16 frames in.
-    if (allShownAt < 0) allShownAt = now;
-    const float shownFor = s2 ? static_cast<float>((now - allShownAt) * 60.0) : 1000.0f;
+    if (gShownAt < 0) gShownAt = now;
+    const float shownFor = s2 ? static_cast<float>((now - gShownAt) * 60.0) : 1000.0f;
     const float tilesIn = (std::max)(0.0f, (std::min)(1.0f, (shownFor - 11) / 5));
     const bool settled = shownFor >= 16;
     if (!settled) Touch();
@@ -4047,59 +4404,82 @@ void DrawAll(float dt) {
     const int allRows = (n + cols - 1) / cols;
     const float rowMax = s2 ? 344.0f : AL().bottom - AL().tile;
     const int allDrag = !settled ? -1 :
-        AddScroll(ScreenL(), AL().top, ScreenR() - ScreenL(), kAllClip - AL().top, ScrollOf(allScroll, AL().y0 + (allRows - 1) * step - rowMax, [=](float v) {
-            int r = NearestFit(allSel / cols, allRows, [&](int i) {
+        AddScroll(ScreenL(), AL().top, ScreenR() - ScreenL(), kAllClip - AL().top, ScrollOf(gScroll, AL().y0 + (allRows - 1) * step - rowMax, [=](float v) {
+            int r = NearestFit(*selp / cols, allRows, [&](int i) {
                 const float top = AL().y0 + i * step - v;
                 return top >= AL().y0 - 0.5f && top <= rowMax + 0.5f;
             });
-            if (r >= 0) allSel = (std::min)(n - 1, r * cols + allSel % cols);
+            if (r >= 0) *selp = (std::min)(n - 1, r * cols + *selp % cols);
         }));
     PushClip(ScreenL(), AL().top, ScreenR() - ScreenL(), kAllClip - AL().top);
     if (tilesIn < 1) PushLayer(tilesIn);
     // (Right-aligned over the last column, which extra columns move out.)
-    if (s2) Text(L"Usados recientemente", 772.67f + AllExtraCols() * step / 2, 88 - allScroll, 400, 30, 19.45f, T.sub, Right); // 300 px wide at 102.2 s
+    // The order the grid is in, or how many are ticked; a click changes the order.
+    std::wstring label = picking ? L"Seleccionados: " + std::to_wstring(gpick.picked.size()) + L"/" + std::to_wstring(kMaxGroupTitles)
+                                 : std::wstring(kSortName[scr == Scr::Group ? groupSort : cfg.allSort]);
+    const float labelR = 772.67f + AllExtraCols() * step / 2 + 400;
+    if (s2) {
+        Text(label, labelR - 400, 88 - gScroll, 400, 30, 19.45f, T.sub, Right); // 300 px wide at 102.2 s
+        if (!picking && settled) AddHit(labelR - TextWidth(label, 19.45f) - 8, 84 - gScroll, TextWidth(label, 19.45f) + 16, 38, [] { OnButtonImpl(Btn::X); });
+    }
     for (int i = 0; i < n; i++) {
-        float x = AL().x0 + (i % cols) * step, y = AL().y0 + (i / cols) * step - allScroll;
+        float x = AL().x0 + (i % cols) * step, y = AL().y0 + (i / cols) * step - gScroll;
         if (y > 660 || y + AL().tile < 60) continue;
+        Game& g = games[order[i]];
         // A black rim separates the focused tile from its outline (4 px wide, 102.2 s).
-        if (i == allSel && s2 && settled) RRect(x - Px(4), y - Px(4), AL().tile + Px(8), AL().tile + Px(8), 7, rgb(0x000000));
-        DrawTile(games[i], x, y, AL().tile);
-        if (i == allSel && settled) {
+        if (i == gSel && s2 && settled) RRect(x - Px(4), y - Px(4), AL().tile + Px(8), AL().tile + Px(8), 7, rgb(0x000000));
+        DrawTile(g, x, y, AL().tile);
+        if (picking && Picked(g.id)) {
+            // A tick in a round badge at the tile's top right corner.
+            const float cx = x + AL().tile - 22, cy = y + 22;
+            Circle(cx, cy, 17, rgb(0x000000, 0.35f));
+            Circle(cx, cy, 15, T.accent);
+            Line(cx - 7, cy, cx - 2, cy + 6, rgb(0xFFFFFF), 3);
+            Line(cx - 2, cy + 6, cx + 8, cy - 6, rgb(0xFFFFFF), 3);
+        }
+        if (i == gSel && settled) {
             // Outline 6 px wide with its outer edge 10 px outside the tile.
             // (The grid's glide moves a tile further in a frame than a short
             // move does: the cursor is told which tile it is on, so that the
             // old outline fades on its own tile, not where it was on the
             // screen, where the glide has brought another one.)
             if (s2) {
-                CursorItem(&allScroll, i, ScreenL(), AL().top, ScreenR() - ScreenL(), 646 - AL().top);
+                CursorItem(&gScroll, i, ScreenL(), AL().top, ScreenR() - ScreenL(), 646 - AL().top);
                 Cursor(x - Px(7), y - Px(7), AL().tile + Px(14), AL().tile + Px(14), 9);
             }
             else Cursor(x - 7, y - 7, AL().tile + 14, AL().tile + 14, 3.0f);
         }
-        AddHit(x, y, AL().tile, AL().tile, [i] {
-            if (allSel == i) OnButtonImpl(Btn::A);
-            else {
-                allSel = i;
+        AddHit(x, y, AL().tile, AL().tile, [i, selp, picking] {
+            if (*selp == i || picking) {
+                *selp = i;
+                OnButtonImpl(Btn::A);
+            } else {
+                *selp = i;
                 PlaySfx(Sfx::Move);
             }
         });
     }
     if (tilesIn < 1) PopLayer();
     PopClip();
+    std::wstring title;
+    if (group) {
+        title = group->name;
+        lang::Name(title);
+    } else if (picking) {
+        title = gpick.group.empty() ? std::wstring(L"Crear grupo") : std::wstring(L"Editar programas");
+    }
     if (s2) {
         // Tab strip instead of a title, and the name in a balloon by the tile.
         // (Kept over the grid's first columns when extra ones widen it.)
-        const float tabX = 384 - AllExtraCols() * (AL().tile + AL().gap) / 2;
-        Text(L"Programas", tabX, 24, 224, 40, 21, T.accent, Center);
-        Rect(tabX, Px(88), 224, Px(4), T.accent); // pixel rows 88 to 91
-        HRule(48 + ScreenL(), 1232 + SideRoom(), Px(111), T.line);        // pixel row 111
+        if (title.empty()) DrawTabs({L"Programas", L"Grupos"}, 0, {Btn::L, Btn::R});
+        else DrawTabs({title}, 0, {});
         int rows = (n + cols - 1) / cols;
         float content = AL().y0 + rows * step, view = 646 - AL().top;
         if (content > view + 20) {
             float track = 357, len = (std::max)(30.0f, track * view / content);
             float maxScroll = (std::max)(1.0f, AL().y0 + (rows - 1) * step - 344);
             const float barX = 1254 + SideRoom(); // at the screen's right edge, clear of extra columns
-            RRect(barX, 82 + (std::min)(1.0f, allScroll / maxScroll) * (track - len), 4, len, 2,
+            RRect(barX, 82 + (std::min)(1.0f, gScroll / maxScroll) * (track - len), 4, len, 2,
                   cfg.dark ? rgb(0x5A5A5A) : rgb(0xC6C2C7));
             AddScrollBar(allDrag, barX, 82, track, len, maxScroll);
         }
@@ -4109,10 +4489,11 @@ void DrawAll(float dt) {
             // pointer over the tile's middle. In the top row there is no room,
             // and it hangs 29 px under the tile instead. It moves with the tile
             // while the grid glides and jumps, without any fade, on a move.
-            float tx = AL().x0 + (allSel % cols) * step;
-            float ty = AL().y0 + (allSel / cols) * step - allScroll;
+            const Game& sg = games[order[gSel]];
+            float tx = AL().x0 + (gSel % cols) * step;
+            float ty = AL().y0 + (gSel / cols) * step - gScroll;
             // (Its edge is one pixel wide: rows 335 and 420 over a tile at 450.)
-            float tw = (std::min)(TextWidth(games[allSel].name, 22.3f), 620.0f), bw = Snap(tw + 93.33f), bh = Px(86);
+            float tw = (std::min)(TextWidth(sg.name, 22.3f), 620.0f), bw = Snap(tw + 93.33f), bh = Px(86);
             float bx = Snap((std::max)(40.0f + ScreenL(), (std::min)(tx - 29.33f, ScreenR() - 40 - bw)));
             bool above = ty - 76.67f >= AL().top + 4;
             float by = Snap(above ? ty - 76.67f : ty + AL().tile + 19.33f);
@@ -4128,62 +4509,238 @@ void DrawAll(float dt) {
                         Px(1));
             if (above) Triangle(cx - 9, by + bh - 0.5f, cx + 9, by + bh - 0.5f, cx, by + bh + 10.5f, ground);
             else Triangle(cx - 9, by + 0.5f, cx + 9, by + 0.5f, cx, by - 10.5f, ground);
-            if (games[allSel].pc) {
+            if (sg.pc) {
                 CardMark(bx + Px(53.5f), by + Px(23.75f)); // 102.0 s: balloon edge on column 210, row 463
             } else {
                 RRect(bx + 34.67f, by + 16.67f, 19.33f, 23.33f, 2.5f, T.title);
                 Triangle(bx + 40.2f, by + 33.6f, bx + 46.5f, by + 33.6f, bx + 43.35f, by + 37.2f, ground);
             }
-            Text(games[allSel].name, bx + 63.33f, by, tw + 8, bh, 22.3f, T.title);
+            Text(sg.name, bx + 63.33f, by, tw + 8, bh, 22.3f, T.title);
             PopClip();
         }
     } else {
         FullRect(0, 88, T.bg);
-        Header(8, L"Todos los programas");
-        if (n > 0) Text(games[allSel].name, 560 + SideRoom(), 20, 660, 52, 22, T.title, Right);
+        Header(8, title.empty() ? std::wstring(L"Todos los programas") : title);
+        // The order (or the ticks) under the focused game's name.
+        if (n > 0) Text(games[order[gSel]].name, 560 + SideRoom(), 12, 660, 48, 22, T.title, Right);
+        Text(label, 560 + SideRoom(), 56, 660, 26, 16, T.sub, Right);
+        if (!picking) {
+            const float lw = TextWidth(label, 16);
+            AddHit(1220 + SideRoom() - lw - 8, 54, lw + 16, 32, [] { OnButtonImpl(Btn::X); });
+        }
     }
     if (!settled) Footer({});
-    else Footer({{L"Y", L"Carpeta de juegos", Btn::Y}, {L"+", L"Opciones", Btn::Plus}, {L"B", L"Atrás", Btn::B},
-                 {L"A", s2 ? L"Confirmar" : L"Iniciar", Btn::A}});
+    else if (picking)
+        Footer({{L"+", L"Aceptar", Btn::Plus}, {L"B", L"Cancelar", Btn::B}, {L"A", L"Seleccionar", Btn::A}});
+    else if (group)
+        Footer({{L"X", L"Ordenar", Btn::X}, {L"Y", L"Editar grupo", Btn::Y}, {L"+", L"Opciones", Btn::Plus}, {L"B", L"Atrás", Btn::B},
+                {L"A", s2 ? L"Confirmar" : L"Iniciar", Btn::A}});
+    else
+        Footer({{L"X", L"Ordenar", Btn::X}, {L"Y", L"Carpeta de juegos", Btn::Y}, {L"+", L"Opciones", Btn::Plus}, {L"B", L"Atrás", Btn::B},
+                {L"A", s2 ? L"Confirmar" : L"Iniciar", Btn::A}});
+}
+
+// Between the two tabs of All Software: the same place in the menu, no screen change.
+void SwitchTab(Scr to) {
+    PlaySfx(Sfx::Move);
+    stack.back() = to;
+    Grid(to).shownAt[0] = now - 10;
+    if (to == Scr::Groups) groupsShownAt = now - 10;
+    OnScreenSwitched();
+    Touch();
 }
 
 void AllButton(Btn b) {
-    int n = static_cast<int>(games.size());
+    if (PickerOpen()) {
+        PickerButton(b);
+        return;
+    }
+    const Scr scr = stack.back();
+    GridSt gs = Grid(scr);
+    int& sel = *gs.sel;
+    const std::vector<int> order = GridOrder(scr);
+    const int n = static_cast<int>(order.size());
     const int cols = AllCols();
-    auto go = [&](int d) {
-        int v = allSel + d;
-        bool blocked = v < 0 || v >= n;
-        if (blocked) {
-            PlaySfx(Sfx::Bump);
-            if (S2()) BumpCursor(d == 1 ? 1.0f : d == -1 ? -1.0f : 0.0f, d > 1 ? 1.0f : d < -1 ? -1.0f : 0.0f);
-        } else {
-            allSel = v;
-            PlaySfx(Sfx::Move);
-        }
-    };
+    const std::string id = sel >= 0 && sel < n ? games[order[sel]].id : "";
     switch (b) {
-    case Btn::Left: go(-1); break;
-    case Btn::Right: go(1); break;
-    case Btn::Up: go(-cols); break;
-    case Btn::Down: go(cols); break;
+    case Btn::Left: GridGo(sel, n, -1); break;
+    case Btn::Right: GridGo(sel, n, 1); break;
+    case Btn::Up: GridGo(sel, n, -cols); break;
+    case Btn::Down: GridGo(sel, n, cols); break;
     case Btn::A:
-        if (n > 0) {
-            std::string id = games[allSel].id;
+        if (scr == Scr::GroupPick) {
+            if (!id.empty()) GroupPickToggle(id);
+        } else if (!id.empty()) {
             PopNow();
-            for (int i = 0; i < n; i++)
-                if (games[i].id == id && i < 12) gi = i;
+            if (scr == Scr::Group) PopNow(); // the groups' list under it
+            const int i = GameIndex(id);
+            if (i >= 0 && i < 12) gi = i;
             homeRow = 1;
             StartLaunch(id);
         }
         break;
     case Btn::Plus:
-        if (n > 0) OpenOptions(games[allSel].id);
-        else GameFolderMenu();
+        if (scr == Scr::GroupPick) GroupPickConfirm();
+        else if (!id.empty()) OpenOptions(id);
+        else if (scr == Scr::All) GameFolderMenu();
+        break;
+    case Btn::X:
+        if (scr == Scr::GroupPick) break;
+        PlaySfx(Sfx::Ok);
+        OpenSortMenu(scr);
         break;
     case Btn::Y:
         PlaySfx(Sfx::Ok);
-        GameFolderMenu();
+        if (scr == Scr::All) GameFolderMenu();
+        else if (scr == Scr::Group) GroupOptions(curGroup);
         break;
+    case Btn::R:
+        if (scr == Scr::All) SwitchTab(Scr::Groups);
+        break;
+    case Btn::B:
+        if (scr == Scr::GroupPick) GroupPickCancel();
+        else {
+            PlaySfx(Sfx::Back);
+            Pop();
+        }
+        break;
+    default: break;
+    }
+}
+
+// The list of groups: "Crear grupo" first, then a tile for each group with
+// up to four of its pictures, its name and how many programs it has.
+void DrawGroupTile(const Group& g, float x, float y, float size) {
+    Theme T = Th();
+    const float r = TileRadius(size);
+    RRect(x, y, size, size, r, T.tile);
+    const std::vector<int> v = GroupView(g, 0);
+    // The pictures in a square over the name's strip.
+    const float pad = 10, gap = 5, strip = 36;
+    const float cell = (size - 2 * pad - gap - strip) / 2, x0 = x + (size - 2 * cell - gap) / 2, y0 = y + pad;
+    for (size_t k = 0; k < v.size() && k < 4; k++)
+        DrawTile(games[v[k]], x0 + (k % 2) * (cell + gap), y0 + (k / 2) * (cell + gap), cell);
+    lang::Name(g.name);
+    Text(g.name, x + 8, y + size - strip - 4, size - 16, strip, 16.5f, T.text, Center);
+}
+
+void DrawGroups(float dt) {
+    Theme T = Th();
+    const bool s2 = S2();
+    const int n = static_cast<int>(cfg.groups.size()) + 1;
+    if (groupsSel >= n) groupsSel = n - 1;
+    if (groupsSel < 0) groupsSel = 0;
+    const int cols = AllCols();
+    const float step = AL().tile + AL().gap;
+    const int row = groupsSel / cols;
+    {
+        float target = groupsGlide.t0 < 0 ? groupsScroll : groupsGlide.to;
+        const float rowMax = s2 ? 344.0f : AL().bottom - AL().tile;
+        float top = AL().y0 + row * step - target;
+        if (top > rowMax) target = AL().y0 + row * step - rowMax;
+        if (top < AL().y0) target = row * step;
+        if (MouseOwns(&groupsScroll)) target = groupsScroll;
+        GlideTo(groupsGlide, groupsScroll, target);
+    }
+    (void)dt;
+    if (groupsShownAt < 0) groupsShownAt = now;
+    const int rows = (n + cols - 1) / cols;
+    const float rowMax = s2 ? 344.0f : AL().bottom - AL().tile;
+    AddScroll(ScreenL(), AL().top, ScreenR() - ScreenL(), kAllClip - AL().top, ScrollOf(groupsScroll, AL().y0 + (rows - 1) * step - rowMax, [=](float v) {
+        int r = NearestFit(groupsSel / cols, rows, [&](int i) {
+            const float top = AL().y0 + i * step - v;
+            return top >= AL().y0 - 0.5f && top <= rowMax + 0.5f;
+        });
+        if (r >= 0) groupsSel = (std::min)(n - 1, r * cols + groupsSel % cols);
+    }));
+    PushClip(ScreenL(), AL().top, ScreenR() - ScreenL(), kAllClip - AL().top);
+    for (int i = 0; i < n; i++) {
+        const float x = AL().x0 + (i % cols) * step, y = AL().y0 + (i / cols) * step - groupsScroll;
+        if (y > 660 || y + AL().tile < 60) continue;
+        if (i == groupsSel && s2) RRect(x - Px(4), y - Px(4), AL().tile + Px(8), AL().tile + Px(8), 7, rgb(0x000000));
+        if (i == 0) {
+            // "Crear grupo": a plus over its name.
+            RRect(x, y, AL().tile, AL().tile, TileRadius(AL().tile), T.tile);
+            const float cx = x + AL().tile / 2, cy = y + AL().tile / 2 - 16;
+            Rect(cx - 22, cy - 2.5f, 44, 5, T.accent);
+            Rect(cx - 2.5f, cy - 22, 5, 44, T.accent);
+            Text(L"Crear grupo", x + 8, y + AL().tile - 56, AL().tile - 16, 34, 17, T.text, Center);
+        } else {
+            DrawGroupTile(cfg.groups[i - 1], x, y, AL().tile);
+        }
+        if (i == groupsSel) {
+            if (s2) {
+                CursorItem(&groupsScroll, i, ScreenL(), AL().top, ScreenR() - ScreenL(), 646 - AL().top);
+                Cursor(x - Px(7), y - Px(7), AL().tile + Px(14), AL().tile + Px(14), 9);
+            } else {
+                Cursor(x - 7, y - 7, AL().tile + 14, AL().tile + 14, 3.0f);
+            }
+        }
+        AddHit(x, y, AL().tile, AL().tile, [i] {
+            if (groupsSel == i) OnButtonImpl(Btn::A);
+            else {
+                groupsSel = i;
+                PlaySfx(Sfx::Move);
+            }
+        });
+    }
+    PopClip();
+    if (cfg.groups.empty())
+        Text(L"No hay grupos. Crea uno para reunir programas.", ScreenL() + 40, AL().y0 + AL().tile + 30, ScreenR() - ScreenL() - 80, 40, 19, T.sub, Center);
+    if (s2) {
+        DrawTabs({L"Programas", L"Grupos"}, 1, {Btn::L, Btn::R});
+        if (groupsSel > 0)
+            Text(GroupCountText(cfg.groups[groupsSel - 1]), 372.67f + AllExtraCols() * step / 2, 88 - groupsScroll, 400, 30, 19.45f, T.sub, Right);
+    } else {
+        FullRect(0, 88, T.bg);
+        Header(8, L"Grupos");
+        if (groupsSel > 0) {
+            const Group& g = cfg.groups[groupsSel - 1];
+            lang::Name(g.name);
+            Text(g.name, 560 + SideRoom(), 12, 660, 48, 22, T.title, Right);
+            Text(GroupCountText(g), 560 + SideRoom(), 56, 660, 26, 16, T.sub, Right);
+        }
+    }
+    if (groupsSel > 0)
+        Footer({{L"+", L"Opciones", Btn::Plus}, {L"B", L"Atrás", Btn::B}, {L"A", L"Abrir", Btn::A}});
+    else
+        Footer({{L"B", L"Atrás", Btn::B}, {L"A", L"Crear grupo", Btn::A}});
+}
+
+void OpenGroup(const std::string& id) {
+    curGroup = id;
+    groupSel = 0;
+    groupScroll = 0;
+    groupGlide = Glide();
+    groupShownAt = -1;
+    groupSort = cfg.allSort;
+    Push(Scr::Group);
+}
+
+void GroupsButton(Btn b) {
+    if (PickerOpen()) {
+        PickerButton(b);
+        return;
+    }
+    const int n = static_cast<int>(cfg.groups.size()) + 1;
+    const int cols = AllCols();
+    switch (b) {
+    case Btn::Left: GridGo(groupsSel, n, -1); break;
+    case Btn::Right: GridGo(groupsSel, n, 1); break;
+    case Btn::Up: GridGo(groupsSel, n, -cols); break;
+    case Btn::Down: GridGo(groupsSel, n, cols); break;
+    case Btn::A:
+        PlaySfx(Sfx::Ok);
+        if (groupsSel == 0) CreateGroup();
+        else OpenGroup(cfg.groups[groupsSel - 1].id);
+        break;
+    case Btn::Plus:
+        if (groupsSel > 0) {
+            PlaySfx(Sfx::Ok);
+            GroupOptions(cfg.groups[groupsSel - 1].id);
+        }
+        break;
+    case Btn::L: SwitchTab(Scr::All); break;
     case Btn::B:
         PlaySfx(Sfx::Back);
         Pop();
@@ -4414,6 +4971,7 @@ struct Picker {
     int cur = -1, sel = 0, first = 0;
     std::function<void(int)> done;
     double at = 0;
+    std::vector<char> marks; // rows ticked besides `cur` (a list of several choices)
 } picker;
 
 void Pick(const std::wstring& title, std::vector<std::wstring> items, int cur, std::function<void(int)> done) {
@@ -4421,11 +4979,22 @@ void Pick(const std::wstring& title, std::vector<std::wstring> items, int cur, s
     picker.title = title;
     picker.items = std::move(items);
     picker.cur = cur;
+    picker.marks.clear();
     picker.sel = (std::max)(0, cur);
     picker.first = 0;
     picker.done = std::move(done);
     picker.at = now;
     Touch();
+}
+
+bool PickerOpen() {
+    return picker.open;
+}
+
+// Ticks on several rows of the list just opened, and the row to start on.
+void SetPickerMarks(std::vector<char> marks, int sel) {
+    picker.marks = std::move(marks);
+    picker.sel = (std::max)(0, (std::min)(sel, static_cast<int>(picker.items.size()) - 1));
 }
 
 void PickerChoose(int i) {
@@ -4472,8 +5041,9 @@ void DrawPicker() {
         bool focused = i == picker.sel;
         if (v > 0) Line(bx + 24, y + 0.5f, bx + bw - 24, y + 0.5f, T.sep, 1);
         if (focused && S2()) RRect(bx + 10, y + 2, bw - 20, rowH - 3, 6, T.focusBg);
-        Text(picker.items[i], bx + 36, y, bw - 120, rowH, 21.5f, i == picker.cur ? T.accent : T.text);
-        if (i == picker.cur) {
+        const bool ticked = i == picker.cur || (i < static_cast<int>(picker.marks.size()) && picker.marks[i]);
+        Text(picker.items[i], bx + 36, y, bw - 120, rowH, 21.5f, ticked ? T.accent : T.text);
+        if (ticked) {
             float cx = bx + bw - 52, cy = y + rowH / 2;
             Line(cx - 9, cy, cx - 3, cy + 7, T.accent, 2.6f);
             Line(cx - 3, cy + 7, cx + 10, cy - 8, T.accent, 2.6f);
@@ -5451,7 +6021,7 @@ void DrawList(ListPage& p, float dt) {
 void ListButton(ListPage& p, Btn b) {
     const bool s2 = S2();
     if (s2 && &p == &options && OptionsBusy()) return; // the panel is still on its way in or out
-    if (picker.open) {
+    if (PickerOpen()) {
         PickerButton(b);
         return;
     }
@@ -7523,8 +8093,12 @@ void A11yRead() {
         else if (homeRow == 1 && gi >= 0 && gi < static_cast<int>(games.size()) && gi < 12)
             item = A11yJoin(games[gi].name, games[gi].id == runningId ? L"en uso" : L"", L", ");
         else if (homeRow == 1 && ShowAllTile()) item = L"Todos los programas";
-    } else if (top == Scr::All) {
-        if (allSel >= 0 && allSel < static_cast<int>(games.size())) item = games[allSel].name;
+    } else if (top == Scr::All || top == Scr::Group || top == Scr::GroupPick) {
+        const GridSt gs = Grid(top);
+        const std::vector<int> order = GridOrder(top);
+        if (*gs.sel >= 0 && *gs.sel < static_cast<int>(order.size())) item = games[order[*gs.sel]].name;
+    } else if (top == Scr::Groups) {
+        item = groupsSel > 0 && groupsSel <= static_cast<int>(cfg.groups.size()) ? cfg.groups[groupsSel - 1].name : std::wstring(L"Crear grupo");
     } else if (top == Scr::Who) {
         const int users = static_cast<int>(cfg.users.size());
         item = whoSel >= 0 && whoSel < users ? cfg.users[whoSel].name : std::wstring(L"Añadir usuario");
@@ -8080,7 +8654,7 @@ void DrawPage(float dt) {
 }
 
 void PageButton(Btn b) {
-    if (picker.open) {
+    if (PickerOpen()) {
         PickerButton(b);
         return;
     }
@@ -11790,7 +12364,7 @@ void DrawAmiibo(float dt) {
 }
 
 void AmiiboButton(Btn b) {
-    if (picker.open) {
+    if (PickerOpen()) {
         PickerButton(b);
         return;
     }
@@ -12372,6 +12946,7 @@ void PcOptions() {
             g->icon.failed = false;
         }});
         if (!OnAndroid()) rows.push_back({L"Mostrar el archivo en el Explorador", L"", [file] { RevealFile(file); }});
+        rows.push_back({L"Añadir a un grupo", L"", [id] { AddToGroupMenu(id); }});
         rows.push_back({L"Quitar de NSW-Home", L"", [id] {
             PcAskRemove(id, [] {
                 // The panel of a game that is gone has nothing to show.
@@ -13722,6 +14297,7 @@ void OpenOptions(const std::string& id) {
         } else {
             rows.push_back({L"Mostrar el archivo en el Explorador", L"", [file] { RevealFile(file); }});
         }
+        rows.push_back({L"Añadir a un grupo", L"", [] { AddToGroupMenu(optionsGame); }});
         if (optionsGame == runningId) AmiiboUseRow(rows);
         if (optionsGame == runningId) rows.push_back({L"Cerrar programa", L"", [] { AskClose(); }});
         return rows;
@@ -16531,7 +17107,7 @@ void PlainUserAct(int row) {
 }
 
 void UserButton(Btn b) {
-    if (picker.open) {
+    if (PickerOpen()) {
         PickerButton(b);
         return;
     }
@@ -18894,7 +19470,7 @@ void DrawSetup(float dt) {
 }
 
 void SetupButton(Btn b) {
-    if (picker.open) {
+    if (PickerOpen()) {
         PickerButton(b);
         return;
     }
@@ -19721,7 +20297,22 @@ bool DebugNetplay(const std::wstring& name) {
 void DrawScreen(Scr s, float dt) {
     switch (s) {
     case Scr::Home: DrawHome(dt); break;
-    case Scr::All: DrawAll(dt); break;
+    case Scr::All:
+    case Scr::Groups:
+    case Scr::Group:
+    case Scr::GroupPick: {
+        // A list of choices (the orders, a group's options) blocks the grid under it.
+        const bool was = suppressCursor;
+        suppressCursor = was || picker.open;
+        if (s == Scr::Groups) DrawGroups(dt);
+        else DrawAll(dt, s);
+        suppressCursor = was;
+        if (picker.open && s == stack.back()) {
+            hits.clear();
+            DrawPicker();
+        }
+        break;
+    }
     case Scr::Settings: DrawList(settings, dt); break;
     case Scr::Options: DrawList(options, dt); break;
     case Scr::Album: DrawAlbum(dt); break;
@@ -19770,7 +20361,10 @@ void OnButtonImpl(Btn b) {
     }
     switch (stack.back()) {
     case Scr::Home: HomeButton(b); break;
-    case Scr::All: AllButton(b); break;
+    case Scr::All:
+    case Scr::Group:
+    case Scr::GroupPick: AllButton(b); break;
+    case Scr::Groups: GroupsButton(b); break;
     case Scr::Settings: ListButton(settings, b); break;
     case Scr::Options: ListButton(options, b); break;
     case Scr::Album: AlbumButton(b); break;
@@ -20511,6 +21105,13 @@ void DebugGoto(const std::wstring& name) {
     }
     else if (name.rfind(L"adduser:", 0) == 0) AddUser(name.substr(8));
     else if (name == L"all") Push(Scr::All);
+    // The software groups (issue #23), on the groups the configuration has.
+    else if (name == L"groups") Push(Scr::Groups);
+    else if (name == L"group-view" && !cfg.groups.empty()) { PushNow(Scr::Groups); groupsSel = 1; OpenGroup(cfg.groups[0].id); }
+    else if (name == L"group-pick" && !cfg.groups.empty()) { PushNow(Scr::Groups); groupsSel = 1; OpenGroupPick(cfg.groups[0].id, cfg.groups[0].name); }
+    else if (name == L"group-new") { PushNow(Scr::Groups); OpenGroupPick("", L"Nuevo"); }
+    else if (name == L"group-opts" && !cfg.groups.empty()) { PushNow(Scr::Groups); groupsSel = 1; GroupOptions(cfg.groups[0].id); }
+    else if (name == L"opts-addgroup" && !games.empty()) { OpenOptions(games[0].id); AddToGroupMenu(games[0].id); }
     else if (name == L"dialog") Ask(L"¿Quieres cerrar este programa?\nSe perderán los datos no guardados.", {L"Cancelar", L"Cerrar"});
     else if (name == L"launch" && !games.empty()) { launchId = games[0].id; Push(Scr::Launch); }
     fade = 0;

@@ -2714,6 +2714,25 @@ void LoadConfig() {
     cfg.ownFirmware = Widen(j.s("ownFirmware"));
     cfg.ownKeys = Widen(j.s("ownKeys"));
     cfg.title = Widen(j.s("title"));
+    {
+        const int sort = static_cast<int>(j.number("allSort", 0));
+        cfg.allSort = sort >= 0 && sort <= 3 ? sort : 0;
+    }
+    cfg.groups.clear();
+    cfg.groupSeq = (std::max)(1, static_cast<int>(j.number("groupSeq", 1)));
+    if (const Json* a = j.get("groups"))
+        for (const Json& g : a->arr) {
+            if (g.s("id").empty() || static_cast<int>(cfg.groups.size()) >= kMaxGroups) continue;
+            Group gr{g.s("id"), g.s("created"), Widen(g.s("name")), {}};
+            if (const Json* m = g.get("members"))
+                for (const Json& id : m->arr)
+                    if (id.type == Json::Str && !id.str.empty() && static_cast<int>(gr.members.size()) < kMaxGroupTitles &&
+                        std::find(gr.members.begin(), gr.members.end(), id.str) == gr.members.end())
+                        gr.members.push_back(id.str);
+            // (An id number at or above the next one is moved past.)
+            if (gr.id.size() > 1 && gr.id[0] == 'g') cfg.groupSeq = (std::max)(cfg.groupSeq, atoi(gr.id.c_str() + 1) + 1);
+            cfg.groups.push_back(std::move(gr));
+        }
     if (const Json* a = j.get("gameDirs"))
         for (const auto& d : a->arr) cfg.gameDirs.push_back(Widen(d.str));
     if (const Json* o = j.get("emulators"))
@@ -2839,6 +2858,16 @@ void SaveConfig() {
     }
     o += "],\n";
     o += "  \"title\": " + Quote(cfg.title) + ",\n";
+    o += "  \"allSort\": " + std::to_string(cfg.allSort) + ",\n  \"groupSeq\": " + std::to_string(cfg.groupSeq) + ",\n";
+    o += "  \"groups\": [";
+    for (size_t i = 0; i < cfg.groups.size(); i++) {
+        const Group& g = cfg.groups[i];
+        o += std::string(i ? ",\n    " : "\n    ") + "{\"id\": " + Quote(g.id) + ", \"name\": " + Quote(g.name) +
+             ", \"created\": " + Quote(g.created) + ", \"members\": [";
+        for (size_t k = 0; k < g.members.size(); k++) o += (k ? ", " : "") + Quote(g.members[k]);
+        o += "]}";
+    }
+    o += cfg.groups.empty() ? "],\n" : "\n  ],\n";
     o += "  \"ownFirmware\": " + Quote(cfg.ownFirmware) + ",\n  \"ownKeys\": " + Quote(cfg.ownKeys) + ",\n";
     o += "  \"pcGames\": [";
     for (size_t i = 0; i < cfg.pcGames.size(); i++)
