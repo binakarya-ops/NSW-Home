@@ -363,6 +363,7 @@ void InitAudio() {
         return;
     }
     mixer.rate = audioSpec.freq;
+    mixer.Reserve(audioSpec.samples > 4096 ? audioSpec.samples : 4096);
     for (int i = 0; i < static_cast<int>(Sfx::Count); i++)
         if (!sfx[i].empty()) sfxmix::DecodeClip(sfx[i], audioSpec.freq, sfxClip[i]);
     SDL_PauseAudioDevice(audioDev, 0);

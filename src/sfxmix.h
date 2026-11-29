@@ -100,6 +100,13 @@ struct Mixer {
     std::vector<float> sum;
     float level = 1.0f; // below 1 while a sum too loud for 16 bits is being held down
 
+    // Sizes the buffers up front so Mix never allocates on the audio thread
+    // for callbacks up to maxFrames (bigger ones still work, allocating once).
+    void Reserve(int maxFrames) {
+        sum.reserve(static_cast<size_t>(maxFrames) * 2);
+        voices.reserve(32);
+    }
+
     float Fade(double seconds) const { return 1.0f / static_cast<float>(seconds * rate); }
 
     void Play(const Clip* clip, int id, unsigned press, double nowMs) {
