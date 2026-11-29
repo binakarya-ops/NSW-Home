@@ -415,7 +415,8 @@ json.dump(c, open(sys.argv[1], "w", encoding="utf-8"), ensure_ascii=False, inden
 PY
 hasnot "the first tile is another game" "$first" "png.nup"
 has "the game last played, under 0400..., moves to the front" "$(start)" "png.nup"
-has "... and its time stays in the configuration" "$(q "list(c['played'].items())")" "/$N7', {'last': '2026-11-20T10:00:00Z', 'seconds': 7260}"
+# Starting a game saves its "last played" time at once (issue #17), so only the seconds are kept as they were.
+has "... and its time stays in the configuration" "$(q "[(k, v['seconds']) for k, v in c['played'].items()]")" "/$N7', 7260)"
 
 echo "11. the pictures to look at, and every new text has a translation (src/lang_strings.inc holds all 16 columns)"
 export NSWHOME_LANGMISS="$(W "$T/missing.txt")"
