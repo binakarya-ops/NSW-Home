@@ -68,6 +68,7 @@ struct Meta {
     std::wstring display;   // an update's version as the game shows it ("1.6.0"); may be empty
     std::string nca;        // DLC: its data as Ryujinx names it ("/<name>.nca", as in the container)
     uint64_t ncaTitle = 0;  // DLC: the title id in that data's header (what dlc.json stores)
+    bool standalone = false; // a NUP/NX update the game starts from without a base (nupnx::Package)
 };
 
 struct Dump {
@@ -88,7 +89,8 @@ bool Probe(const std::wstring& file, const std::wstring& keysDir, Dump& out);
 // Writes the cache file if anything new was read.
 void SaveCache();
 // The dump holds updates or downloadable content and no game: it is not a
-// game of its own.
+// game of its own. A NUP/NX update that starts without a base (Meta::standalone)
+// counts as a game.
 bool AddOnOnly(const Dump& d);
 // Every dump (.nsp, .xci, .nsz, .xcz, .nup, .nx: nsw::IsDumpName) in these folders (and `depth` levels of folders below),
 // and these files, each once, read through Probe.

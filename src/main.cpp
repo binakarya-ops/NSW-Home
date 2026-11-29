@@ -5083,6 +5083,7 @@ const wchar_t* const kHelp =
     L"Environment:\n"
     L"  NSWHOME_LOG=1      write how the window is drawn to nswhome.log in the data folder\n"
     L"  NSWHOME_LOG=<file> the same, to that file\n"
+    L"                     (either also writes scan.log in the data folder: each file the library search found, and why it was skipped)\n"
     L"  NSWHOME_RENDERER=hw|warp|software   force one way of drawing the window\n";
 
 std::wstring OsText() {

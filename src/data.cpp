@@ -3226,6 +3226,40 @@ std::vector<Game> ScanLibrary() {
         }
     };
     for (const auto& d : dirs) walk(d, 2);
+
+    // NSWHOME_LOG (any value): scan.log in the data folder says, for every file found in the
+    // game folders, what it was taken for and whether it became a game, and why not (issue
+    // #27). Rewritten on every search, at most kScanLogMax bytes. Paths, title ids, versions
+    // and names only: never anything of the keys.
+    constexpr size_t kScanLogMax = 1u << 20;
+    const bool scanLog = !Env(L"NSWHOME_LOG").empty();
+    std::string slog;
+    size_t added = 0, skipped = 0, unreadable = 0, dropped = 0;
+    auto note = [&](const std::wstring& file, const char* kind, const std::string& outcome) {
+        if (!scanLog) return;
+        std::string line = Narrow(file) + " | " + kind + " | " + outcome + "\n";
+        if (slog.size() + line.size() > kScanLogMax - 256) {
+            dropped++;
+            return;
+        }
+        slog += line;
+    };
+    auto kindOf = [](const std::wstring& file, int box) -> const char* {
+        if (box == nupnx::kNup) return "nup";
+        if (box == nupnx::kNx) return "nx";
+        if (EndsWithI(file, L".nup")) return "nup?";
+        if (EndsWithI(file, L".nx")) return "nx?";
+        if (EndsWithI(file, L".nsz")) return "nsz";
+        if (EndsWithI(file, L".xcz")) return "xcz";
+        if (EndsWithI(file, L".xci")) return "xci";
+        return "nsp";
+    };
+    std::map<std::string, std::wstring> firstOf; // game id -> the file that gave it
+    if (scanLog) {
+        slog = "NSW-Home library search: " + std::to_string(dirs.size()) + " game folder(s), " + std::to_string(files.size()) +
+               " file(s) found\n";
+        for (const auto& d : dirs) slog += "folder | " + Narrow(d) + (Exists(d) ? "" : " | missing") + "\n";
+    }
     // A game there in several forms is one game, and the first file of a title
     // is the one that counts. The order goes by how many emulators open each:
     // the plain dump (.nsp, .xci), which all of them do; then the compressed
@@ -3282,11 +3316,27 @@ std::vector<Game> ScanLibrary() {
             // small and in the clear, or a few NCA headers), never cached.
             Game g;
             nsw::Title t;
-            if (!ReadLoose(f.loose, keys, order, g, t)) continue;
+            if (!ReadLoose(f.loose, keys, order, g, t)) {
+                note(f.loose.dir, "folder", "skipped: an unpacked folder that is no game (no program or control data read)");
+                skipped++;
+                continue;
+            }
             // Its updates and DLC, unpacked too, are folders of their own: not games.
-            if (!g.titleId.empty() && g.titleId.compare(g.titleId.size() - 3, 3, "000") != 0) continue;
+            if (!g.titleId.empty() && g.titleId.compare(g.titleId.size() - 3, 3, "000") != 0) {
+                note(f.loose.dir, "folder", "skipped: title id " + g.titleId + " is an update or DLC, not a game");
+                skipped++;
+                continue;
+            }
             g.id = g.titleId.empty() ? "file:" + Narrow(Lower(f.loose.dir)) : g.titleId;
-            if (!seen.insert(g.id).second) continue;
+            if (!seen.insert(g.id).second) {
+                note(f.loose.dir, "folder", "skipped: duplicate of " + Narrow(firstOf[g.id]) + " (" + g.id + ")");
+                skipped++;
+                continue;
+            }
+            firstOf[g.id] = f.loose.dir;
+            note(f.loose.dir, "folder", "added: " + (g.titleId.empty() ? std::string("no title id") : g.titleId) + ", version " +
+                                            (g.version.empty() ? std::string("-") : Narrow(g.version)) + ", \"" + Narrow(g.name) + "\"");
+            added++;
             // The icon file is written only when it changes (it may be open: the menu draws it).
             if (!t.icon.empty() && !g.titleId.empty()) {
                 const std::wstring icon = DataDir() + L"\\icons\\" + Widen(g.titleId) + L".jpg";
@@ -3350,7 +3400,11 @@ std::vector<Game> ScanLibrary() {
             box = nupnx::Sniff(f.file);
         }
         // A file called .nup or .nx that is neither is something else's file.
-        if (!box && nupnx::IsName(f.file)) continue;
+        if (!box && nupnx::IsName(f.file)) {
+            note(f.file, kindOf(f.file, 0), "skipped: not a NUP or NX container (no \"NUP\" at 0, no \"NXAR\" at 0 or 4096, or unreadable)");
+            skipped++;
+            continue;
+        }
         if (cached) {
             g.titleId = hit->s("titleId");
             if (!hit->s("name").empty()) g.name = Widen(hit->s("name"));
@@ -3416,15 +3470,47 @@ std::vector<Game> ScanLibrary() {
         // when its file comes first ("X UPDATE.nsp" sorts before "X.nsp").
         if (box || !keys.empty()) {
             content::Dump d;
-            if (content::Probe(f.file, keys, d) && content::AddOnOnly(d)) continue;
+            if (content::Probe(f.file, keys, d) && content::AddOnOnly(d)) {
+                int upd = 0, dlc = 0;
+                for (const content::Meta& m : d.metas) (m.type == content::kDlc ? dlc : upd)++;
+                note(f.file, kindOf(f.file, box),
+                     "skipped: updates/DLC only, no game that starts on its own (" + std::to_string(upd) + " update(s), " +
+                         std::to_string(dlc) + " DLC; id " + g.titleId + ")");
+                skipped++;
+                continue;
+            }
         }
         // Updates and DLC dumped as separate files carry other title IDs and
         // would show up as bogus tiles; base games end in 000. (A container
         // says itself what it holds: asked just above.)
-        if (!box && !g.titleId.empty() && g.titleId.compare(g.titleId.size() - 3, 3, "000") != 0) continue;
+        if (!box && !g.titleId.empty() && g.titleId.compare(g.titleId.size() - 3, 3, "000") != 0) {
+            note(f.file, kindOf(f.file, box), "skipped: title id " + g.titleId + " is an update or DLC, not a game");
+            skipped++;
+            continue;
+        }
         g.id = g.titleId.empty() ? "file:" + key : g.titleId;
-        if (!seen.insert(g.id).second) continue;
+        if (!seen.insert(g.id).second) {
+            note(f.file, kindOf(f.file, box), "skipped: duplicate of " + Narrow(firstOf[g.id]) + " (" + g.id + ")");
+            skipped++;
+            continue;
+        }
+        firstOf[g.id] = f.file;
+        if (scanLog) {
+            std::string o = g.error.empty() ? "added: " : "added, unreadable (" + g.error + "): ";
+            o += (g.titleId.empty() ? std::string("no title id") : "title id " + g.titleId) + ", version " +
+                 (g.version.empty() ? std::string("-") : Narrow(g.version)) + ", \"" + Narrow(g.name) + "\" (name from " +
+                 (g.name == fileName ? "the file name" : "the dump") + (cached ? ", cached)" : ")");
+            note(f.file, kindOf(f.file, box), o);
+        }
+        if (g.error.empty()) added++;
+        else unreadable++;
         finish(g);
+    }
+    if (scanLog) {
+        if (dropped) slog += "(" + std::to_string(dropped) + " more line(s) not written: the log is full)\n";
+        slog += "summary | " + std::to_string(files.size()) + " found, " + std::to_string(added) + " added, " +
+                std::to_string(unreadable) + " added but unreadable, " + std::to_string(skipped) + " skipped\n";
+        WriteAll(DataDir() + L"\\scan.log", slog.data(), slog.size());
     }
     // The PC games: nothing to read from them here (name and picture were
     // taken when each was added), and their play time is all NSW-Home's own.

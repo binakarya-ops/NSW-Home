@@ -119,7 +119,10 @@ static std::string Line(const fs::path& p, const std::vector<int>& order) {
     snprintf(head, sizeof(head), "ok id=%016llx", static_cast<unsigned long long>(info.id));
     std::string holds;
     holds += info.base ? 'b' : '-';
-    holds += info.updates ? 'u' : '-';
+    // 'U': updates only, and one of them starts the game without a base (issue #27).
+    bool standalone = false;
+    for (const nupnx::Package& k : info.packages) standalone = standalone || k.standalone;
+    holds += info.updates ? (!info.base && standalone ? 'U' : 'u') : '-';
     holds += info.dlc ? 'd' : '-';
     return std::string(head) + " name=\"" + Utf8(t.name) + "\" pub=\"" + Utf8(t.publisher) + "\" ver=\"" + Utf8(t.version) + "\" plat=" +
            std::to_string(info.platform) + " holds=" + holds + " icon=" + IconOf(t.icon) + " iconLang=" + std::to_string(t.iconLang) +
