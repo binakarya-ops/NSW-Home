@@ -70,7 +70,8 @@ needed for them.
 ## Supported game files
 
 NSW-Home looks in your game folders for `.nsp` and `.xci` dumps and for their compressed forms,
-`.nsz` and `.xcz` (games, updates and DLC alike). A compressed dump shows its title, icon and
+`.nsz` and `.xcz` (games, updates and DLC alike), and for `.nup` and `.nx` containers (see
+[NUP and NX files](#nup-and-nx-files) below). A compressed dump shows its title, icon and
 version like any other: NSW-Home reads them without decompressing anything.
 
 Not every emulator opens compressed dumps, so a game is only started with one that does:
@@ -111,8 +112,9 @@ its file, and NSW-Home says so and offers another one otherwise. The updates and
 file are loaded by the emulator itself, so the game's Update Data and DLC pages only say what the
 file holds and its version: nothing is chosen there, and loose update or DLC files are not offered
 for such a game. A game that is in your folders in several forms is listed once; the file started
-is the plain dump if there is one, then the compressed one, then the `.nup`, then the `.nx`.
-(Without console keys a plain dump cannot be read, so it cannot be matched with its container and
+is the plain dump if there is one, then the compressed one, then the `.nup`, then the `.nx`. That
+order goes by the file's kind only, not by which emulators you have: with Eglantine alone, a solid
+`.nsz` is chosen over the `.nup` of the same game although only the `.nup` would start. (Without console keys a plain dump cannot be read, so it cannot be matched with its container and
 both show.)
 
 What is not verified: the readers were written from the two formats' specifications and tried
@@ -120,7 +122,9 @@ only with made-up files written from those same specifications, never with a rea
 neither Lichii nor Eglantine has been run. The table comes from reading the emulators' source in
 November 2026 (Lichii, Eglantine and Eden that day; the others as read for compressed dumps).
 Files from the NUP reference packer that number their metadata one too low are read as well. An
-`.nx` file with more than one game in it shows as its first game only.
+`.nx` file with more than one game in it shows as its first game only. A file of a later version
+of either format than these readers know (a NUP whose fourth byte is not 1, for example) is listed
+as a game that cannot be read.
 
 ## Features
 
