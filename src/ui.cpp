@@ -8,6 +8,7 @@
 #include "emudata.h"
 #include "friends.h"
 #include "fwsound.h"
+#include "gameart.h"
 #include "lang.h"
 #include "netplay.h"
 #include "nsw.h"
@@ -34,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <unordered_map>
 #if defined(_WIN32)
@@ -13514,8 +13516,124 @@ void EmuReport(const std::string& err) {
 
 std::wstring UserPickImage();
 
-// Makes the program a picker returned a PC game: its name and picture are
-// taken from the program itself. False when nothing was added.
+// ---- pictures for PC games (art::MakeProgramTile) ----
+// A program added with no picture gets one beside the menu, on a thread of its
+// own (a store's image server may take seconds, or not answer at all): when the
+// library is listed (OnLibraryChanged) every PC game without one, and without a
+// console game of the same title to take it from, is looked for once per start;
+// one whose store picture could not be fetched (art "retry", "icon-retry") is
+// tried again at the next. The thread writes "<picture>.new.png" only; the menu
+// puts it in place when it sees it (PcArtPoll, every frame), so a picture on
+// show is never written under it. An offscreen run does it all at once.
+struct PcArtDone {
+    std::string id, how;
+    std::wstring made; // the new picture's file, "" when none was made
+};
+std::mutex pcArtLock;
+std::vector<PcArtDone> pcArtDone;
+std::set<std::string> pcArtTried;
+
+// The pictures of every game that shows another than it did, or `changed` (a
+// file written again), are let go of and read again.
+void RefreshGameIcons(const std::wstring& changed = L"") {
+    for (Game& g : games) {
+        const std::wstring want = GameIconFile(g, games);
+        if (want == g.icon.path && (changed.empty() || want != changed)) continue;
+        g.icon.reset();
+        g.icon = Img();
+        g.icon.path = want;
+    }
+    Touch();
+}
+
+// Lets go of every picture shown from that file (before it is replaced or deleted).
+void ReleaseIcon(const std::wstring& file) {
+    for (Game& g : games)
+        if (g.icon.path == file) g.icon.reset();
+}
+
+void PcArtPoll() {
+    std::vector<PcArtDone> done;
+    {
+        std::lock_guard<std::mutex> hold(pcArtLock);
+        done.swap(pcArtDone);
+    }
+    for (const PcArtDone& d : done) {
+        bool kept = false;
+        for (const PcGame& p : cfg.pcGames) kept = kept || p.id == d.id;
+        if (!kept) { // removed meanwhile
+            if (!d.made.empty()) DeleteFileW(d.made.c_str());
+            continue;
+        }
+        if (!d.made.empty()) {
+            const std::wstring file = PcIconFile(d.id);
+            ReleaseIcon(file);
+            if (!MoveFileExW(d.made.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                DeleteFileW(d.made.c_str());
+                continue;
+            }
+            RefreshGameIcons(file);
+        }
+        if (!d.how.empty()) SetPcGameArt(d.id, d.how);
+    }
+}
+
+void PcArtStart() {
+    struct Job {
+        std::string id;
+        std::wstring exe, out;
+    };
+    std::vector<Job> jobs;
+    for (const PcGame& p : cfg.pcGames) {
+        if (!p.aumid.empty() || pcArtTried.count(p.id) || HasUserImage(p.id)) continue;
+        const Game* g = FindGame(p.id);
+        if (!g || ConsoleTwin(*g, games)) continue; // the console game's picture is the one shown
+        const bool retry = p.art == "retry" || p.art == "icon-retry";
+        if (pchost::Exists(PcIconFile(p.id)) && !retry) continue;
+        pcArtTried.insert(p.id);
+        jobs.push_back({p.id, p.exe, PcIconFile(p.id) + L".new.png"});
+    }
+    if (jobs.empty()) return;
+    const std::wstring scratch = DataDir() + L"\\icons\\fetch";
+    auto work = [jobs, scratch] {
+        for (const Job& j : jobs) {
+            PcArtDone d{j.id, {}, {}};
+            if (art::MakeProgramTile(j.exe, j.out, scratch, d.how)) d.made = j.out;
+            std::lock_guard<std::mutex> hold(pcArtLock);
+            pcArtDone.push_back(std::move(d));
+        }
+    };
+    if (pchost::Offscreen()) {
+        work();
+        PcArtPoll();
+        return;
+    }
+    std::thread(work).detach();
+}
+
+// "Cambiar imagen" and "Restaurar la imagen original": any game's picture of
+// the user's own (SetGameImageFramed), framed on the picture's framing page.
+bool OpenGameFrame(const std::string& id, const std::wstring& name, const std::wstring& file);
+void GameImageRows(std::vector<Row>& rows, const std::string& id) {
+    rows.push_back({L"Cambiar imagen", L"", [id] {
+        const std::wstring image = UserPickImage();
+        Game* g = FindGame(id);
+        if (image.empty() || !g) return;
+        OpenGameFrame(id, g->name, image);
+    }});
+    rows.back().note = L"La imagen se guarda en NSW-Home. Los archivos del juego no cambian.";
+    if (HasUserImage(id))
+        rows.push_back({L"Restaurar la imagen original", L"", [id] {
+            ReleaseIcon(UserIconFile(id));
+            RestoreGameImage(id);
+            RefreshGameIcons();
+            PcArtStart(); // a program left with no picture of its own gets one
+        }});
+}
+
+// Makes the program a picker returned a PC game: its name is taken from the
+// program itself, its picture is looked for once it is listed (PcArtStart).
+// False when nothing was added.
 bool PcAdd(const std::wstring& exe) {
     if (exe.empty()) return false;
     const std::string id = PcGameId(exe);
@@ -13529,7 +13647,7 @@ bool PcAdd(const std::wstring& exe) {
         return false;
     }
     std::wstring name;
-    ProgramInfo(exe, name, PcIconFile(id));
+    ProgramInfo(exe, name, L"");
     if (!AddPcGame(exe, name).empty()) {
         Info(L"No se encuentra ese programa.");
         return false;
@@ -13672,6 +13790,13 @@ void GameArgsRow(std::vector<Row>& rows, const std::string& gameId) {
 // A PC game's options: what is true of a program started as it is. Nothing
 // about emulators, updates or saves in the cloud, in either mode.
 void PcOptions() {
+    // Whether it is an Epic Games Launcher game, read once (its manifests are files).
+    auto epic = std::make_shared<bool>(false), epicAuth = std::make_shared<bool>(false);
+    if (Game* g = FindGame(optionsGame)) {
+        art::EpicApp app;
+        *epic = g->aumid.empty() && art::EpicAppOf(g->file, app);
+        *epicAuth = *epic && app.requiresAuth;
+    }
     auto information = [] {
         std::vector<Row> rows;
         Game* game = FindGame(optionsGame);
@@ -13688,7 +13813,7 @@ void PcOptions() {
         rows.push_back({L"Última partida", DateOf(game->last), nullptr});
         return rows;
     };
-    auto manage = [] {
+    auto manage = [epic, epicAuth] {
         std::vector<Row> rows;
         Game* game = FindGame(optionsGame);
         if (!game) return rows;
@@ -13719,15 +13844,20 @@ void PcOptions() {
                                             : L"Se pasan tal cual a la aplicación al iniciarla. No todas las aplicaciones las usan.";
             rows.push_back(args);
         }
-        rows.push_back({L"Cambiar imagen", L"", [id] {
-            const std::wstring image = UserPickImage();
-            Game* g = FindGame(id);
-            if (image.empty() || !g) return;
-            g->icon.reset(); // the picture on show keeps its file open: let go of it first
-            if (!SetPcGameImage(id, image).empty()) Info(L"No se ha podido guardar la imagen.");
-            if (GetFileAttributesW(PcIconFile(id).c_str()) != INVALID_FILE_ATTRIBUTES) g->icon.path = PcIconFile(id);
-            g->icon.failed = false;
-        }});
+        GameImageRows(rows, id);
+        if (*epic) {
+            // An Epic Games Launcher game: through the launcher (by default when
+            // its manifest says it needs it) or its program itself.
+            std::string how;
+            for (const PcGame& p : cfg.pcGames)
+                if (p.id == id) how = p.launcher;
+            const bool viaLauncher = how == "epic" || (how.empty() && *epicAuth);
+            Row r = ValRow(L"Iniciar con", viaLauncher ? L"Epic Games Launcher" : L"El propio programa", [id, viaLauncher] {
+                SetPcGameLauncher(id, viaLauncher ? "direct" : "epic");
+            });
+            r.note = L"Algunos juegos de Epic Games solo se inician desde su launcher.";
+            rows.push_back(r);
+        }
         if (!OnAndroid() && game->aumid.empty())
             rows.push_back({L"Mostrar el archivo en el Explorador", L"", [file] { RevealFile(file); }});
         rows.push_back({L"Añadir a un grupo", L"", [id] { AddToGroupMenu(id); }});
@@ -15132,6 +15262,8 @@ void OpenOptions(const std::string& id) {
             for (Row& r : information()) rows.push_back(std::move(r));
             rows.push_back(HeadRow(L"Archivo"));
             for (Row& r : files()) rows.push_back(std::move(r));
+            rows.push_back(HeadRow(L"Imagen"));
+            GameImageRows(rows, optionsGame);
             return rows;
         };
         options.cats.push_back(own);
@@ -15141,6 +15273,7 @@ void OpenOptions(const std::string& id) {
         options.cats.push_back({L"Gestión de datos", [files] {
                                     std::vector<Row> rows = CtRows();
                                     for (Row& r : files()) rows.push_back(std::move(r));
+                                    GameImageRows(rows, optionsGame);
                                     return rows;
                                 }});
     }
@@ -17510,6 +17643,7 @@ struct AvatarFramer {
     int user = -1;                   // whose picture; -1 while the user is still being created
     std::wstring name;               // shown under the preview
     bool fromSquare = false;         // only the saved square was there to frame again
+    bool square = false;             // a game's picture (OpenGameFrame): a square tile, no round mask
     PicFrame want, shown;            // where the buttons put it / what is on screen (eases after it)
     float wantTurn = 0, shownTurn = 0; // the turn in degrees, unwrapped so that it eases the short way
     float iw = 0, ih = 0;            // the picture's own size
@@ -17548,6 +17682,7 @@ bool OpenAvatarFrame(int user, const std::wstring& name, const std::wstring& fil
     afr.user = user;
     afr.name = name;
     afr.fromSquare = user >= 0 && file == AvatarPath(cfg.users[user].id);
+    afr.square = false;
     afr.want = start;
     ClampPicFrame(afr.want, afr.iw, afr.ih);
     afr.shown = afr.want;
@@ -17558,6 +17693,19 @@ bool OpenAvatarFrame(int user, const std::wstring& name, const std::wstring& fil
     afr.cancel = std::move(cancel);
     Push(Scr::Frame);
     return true;
+}
+
+// The same page for a game's picture ("Cambiar imagen" in its options): the
+// square is the tile, saved as the game's own picture (SetGameImageFramed).
+bool OpenGameFrame(const std::string& id, const std::wstring& name, const std::wstring& file) {
+    lang::Ignore(name);
+    const bool opened = OpenAvatarFrame(-1, name, file, PicFrame(), [id, file](const PicFrame& f) {
+        ReleaseIcon(UserIconFile(id)); // the picture on screen keeps its file open: let go of it first
+        if (!SetGameImageFramed(id, file, f).empty()) Info(L"No se ha podido guardar la imagen.");
+        RefreshGameIcons(UserIconFile(id));
+    }, nullptr);
+    afr.square = opened;
+    return opened;
 }
 
 // The user's present picture, framed again: from the original kept with it,
@@ -17740,7 +17888,8 @@ void DrawAvatarFrame(float dt) {
     PicFrame f = afr.shown;
     f.quarter = afr.want.quarter;
 
-    UserHeader(afr.user >= 0 && afr.user < static_cast<int>(cfg.users.size()) ? afr.user : -1, L"Ajustar imagen");
+    if (afr.square) Header(8, L"Ajustar imagen"); // a game's, as its options page
+    else UserHeader(afr.user >= 0 && afr.user < static_cast<int>(cfg.users.size()) ? afr.user : -1, L"Ajustar imagen");
 
     // The picture, the part outside the square dimmed most, the corners the
     // round icon leaves out less.
@@ -17753,12 +17902,14 @@ void DrawAvatarFrame(float dt) {
     Rect(kAfVx, kAfSy + kAfSide, kAfVw, kAfVy + kAfVh - kAfSy - kAfSide, outside);
     Rect(kAfVx, kAfSy, kAfSx - kAfVx, kAfSide, outside);
     Rect(kAfSx + kAfSide, kAfSy, kAfVx + kAfVw - kAfSx - kAfSide, kAfSide, outside);
-    PushClip(kAfSx, kAfSy, kAfSide, kAfSide);
-    const float band = R * 0.42f + 4; // from the circle out past the square's corners (R * 0.414)
-    CircleStroke(cx, cy, R + band / 2, corners, band);
-    PopClip();
-    RRectStroke(kAfSx, kAfSy, kAfSide, kAfSide, 0, rgb(0xFFFFFF, 0.55f), 1.5f);
-    CircleStroke(cx, cy, R, rgb(0xFFFFFF, 0.9f), 2);
+    if (!afr.square) {
+        PushClip(kAfSx, kAfSy, kAfSide, kAfSide);
+        const float band = R * 0.42f + 4; // from the circle out past the square's corners (R * 0.414)
+        CircleStroke(cx, cy, R + band / 2, corners, band);
+        PopClip();
+    }
+    RRectStroke(kAfSx, kAfSy, kAfSide, kAfSide, 0, rgb(0xFFFFFF, afr.square ? 0.9f : 0.55f), afr.square ? 2 : 1.5f);
+    if (!afr.square) CircleStroke(cx, cy, R, rgb(0xFFFFFF, 0.9f), 2);
     PopClip();
     RRectStroke(kAfVx - 6, kAfVy - 6, kAfVw + 12, kAfVh + 12, 14, T.bg, 12); // rounds the viewport's corners (clear of the header rule)
 
@@ -17767,9 +17918,10 @@ void DrawAvatarFrame(float dt) {
     PushClip(pcx - pr, pcy - pr, pr * 2, pr * 2);
     ImageFramed(afr.img, pcx - pr, pcy - pr, pr * 2, f, 1.0f, afr.shownTurn);
     const float pband = pr * 0.42f + 4;
-    CircleStroke(pcx, pcy, pr + pband / 2, T.bg, pband);
+    if (!afr.square) CircleStroke(pcx, pcy, pr + pband / 2, T.bg, pband);
     PopClip();
-    CircleStroke(pcx, pcy, pr + 3, S2() ? T.avRing : T.sep, 6);
+    if (afr.square) RRectStroke(pcx - pr - 1, pcy - pr - 1, pr * 2 + 2, pr * 2 + 2, 0, T.sep, 2); // the tile as the menu shows it
+    else CircleStroke(pcx, pcy, pr + 3, S2() ? T.avRing : T.sep, 6);
     Text(afr.name, kAfPx, pcy + pr + 10, kAfPw, 38, 24, T.text, Center);
     TextWrap(afr.fromSquare ? L"La imagen original no se guardó: se ajusta el icono actual."
                             : L"Mueve la imagen con los botones de dirección o arrastrándola.",
@@ -21482,6 +21634,7 @@ void Draw(double t, float dt) {
     MouseCheck();
     EndCursors(dt);
     PcFrame(dt);
+    PcArtPoll();
     A11yEndFrame();
     FootDumpFrame();
     footLeft = 1e9f; // (no footer drawn yet in the next frame)
@@ -21501,6 +21654,7 @@ void OnLibraryChanged() {
         homeScroll = 0;
         selectFirstAfterScan = false;
     }
+    PcArtStart();
     Touch();
 }
 
@@ -22004,8 +22158,62 @@ bool DebugPadGame(const std::wstring& full) {
     return true;
 }
 
+// Test states of a game's picture (tools/gameart_test.sh):
+//   gameimg:<file>+<state>   <state>, with <file> as what the image picker returns
+//   options-pic[:<n>]        game n's options (default the first), the cursor on "Cambiar imagen"
+//   options-restore[:<n>]    ... on "Restaurar la imagen original"
+// Every test state first looks for the pictures of PC games that have none (PcArtStart).
+bool DebugGameArt(const std::wstring& name) {
+    if (name.rfind(L"dumpicons:", 0) == 0) {
+        // Every game's picture, "<id><TAB><file>" a line, to the named file; then HOME.
+        std::string out;
+        for (const Game& g : games) out += g.id + "\t" + Narrow(g.icon.path) + "\n";
+        FILE* f = nullptr;
+        if (!_wfopen_s(&f, name.substr(10).c_str(), L"wb") && f) {
+            fwrite(out.data(), 1, out.size(), f);
+            fclose(f);
+        }
+        return true;
+    }
+    for (const wchar_t* style : {L"-1", L"-1l", L"-2", L"-2l"}) {
+        const size_t n = wcslen(style);
+        if (name.size() > n && name.compare(name.size() - n, n, style) == 0) return false; // set first, then this comes back
+    }
+    for (const wchar_t* state : {L"options-pic", L"options-restore"}) {
+        const size_t n = wcslen(state);
+        if (name.compare(0, n, state) != 0 || (name.size() > n && name[n] != L':')) continue;
+        const size_t at = name.size() > n ? static_cast<size_t>(_wtoi(name.c_str() + n + 1)) : 0;
+        if (at >= games.size()) return true;
+        OpenOptions(games[at].id);
+        const std::wstring label = n == 11 ? L"Cambiar imagen" : L"Restaurar la imagen original";
+        for (size_t c = 0; c < options.cats.size(); c++) {
+            const std::vector<Row> rows = options.cats[c].rows();
+            for (size_t i = 0; i < rows.size(); i++)
+                if (rows[i].label == label) {
+                    options.cat = static_cast<int>(c);
+                    options.row = static_cast<int>(i);
+                    options.inRows = true;
+                }
+        }
+        if (S2()) optOpenAt = now - 1; // already open
+        return true;
+    }
+    return false;
+}
+
 void DebugGoto(const std::wstring& name) {
     PcTestBegin();
+    PcArtStart();
+    if (name.rfind(L"gameimg:", 0) == 0 && name.find(L'+') != std::wstring::npos) {
+        userTest = true;
+        userTestImage = name.substr(8, name.find(L'+') - 8);
+        DebugGoto(name.substr(name.find(L'+') + 1));
+        return;
+    }
+    if (DebugGameArt(name)) {
+        fade = 0;
+        return;
+    }
     // "reload::<state>": any other test state, after the configuration file
     // was read again in the same run (as bringing data from a folder does).
     if (name.rfind(L"reload::", 0) == 0) {

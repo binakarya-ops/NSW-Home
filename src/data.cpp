@@ -1837,7 +1837,7 @@ std::string AddPcGame(const std::wstring& exe, const std::wstring& name) {
 #endif
     }
     if (missing) return "PC_MISSING";
-    PcGame g{PcGameId(exe), exe, name, {}, {}};
+    PcGame g{PcGameId(exe), exe, name, {}, {}, {}, {}};
     for (const PcGame& o : cfg.pcGames)
         if (o.id == g.id) return "PC_EXISTS";
     if (g.name.empty()) {
@@ -1858,7 +1858,7 @@ std::string AddStoreGame(const std::wstring& aumid, const std::wstring& name) {
 #else
     return "PC_MISSING"; // (no Store apps elsewhere)
 #endif
-    PcGame g{PcGameId(L"shell:AppsFolder\\" + aumid), L"shell:AppsFolder\\" + aumid, name.empty() ? aumid : name, {}, aumid};
+    PcGame g{PcGameId(L"shell:AppsFolder\\" + aumid), L"shell:AppsFolder\\" + aumid, name.empty() ? aumid : name, {}, aumid, "store", {}};
     for (const PcGame& o : cfg.pcGames)
         if (o.id == g.id) return "PC_EXISTS";
     cfg.pcGames.push_back(g);
@@ -1878,17 +1878,100 @@ void RenamePcGame(const std::string& id, const std::wstring& name) {
     SaveConfig();
 }
 
-std::string SetPcGameImage(const std::string& id, const std::wstring& imageFile) {
-    // Kept as it is under the picture's usual name: images are told apart by
-    // their contents when decoded, not by the ending.
-    return CopyFileW(imageFile.c_str(), PcIconFile(id).c_str(), FALSE) ? "" : "IO";
+void SetPcGameArt(const std::string& id, const std::string& how) {
+    for (PcGame& g : cfg.pcGames)
+        if (g.id == id) g.art = how;
+    SaveConfig();
+}
+
+void SetPcGameLauncher(const std::string& id, const std::string& launcher) {
+    for (PcGame& g : cfg.pcGames)
+        if (g.id == id) g.launcher = launcher;
+    SaveConfig();
 }
 
 void RemovePcGame(const std::string& id) {
     for (size_t i = 0; i < cfg.pcGames.size(); i++)
         if (cfg.pcGames[i].id == id) cfg.pcGames.erase(cfg.pcGames.begin() + i--);
     DeleteFileW(PcIconFile(id).c_str());
+    DeleteFileW(UserIconFile(id).c_str());
     SaveConfig();
+}
+
+// ---- a picture of the user's own for any game ---------------------------------
+
+std::wstring UserIconFile(const std::string& id) {
+    // A title ID as it is, a PC game's number after "pc_", anything else (a
+    // dump that could not be read: "file:<path>") by a number made from it.
+    std::string key;
+    if (id.size() == 16 && id.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos) {
+        key = id;
+    } else if (id.rfind("pc:", 0) == 0) {
+        key = "pc_" + id.substr(3);
+    } else {
+        uint64_t h = 1469598103934665603ull;
+        for (unsigned char c : id) h = (h ^ c) * 1099511628211ull;
+        char hex[24];
+        snprintf(hex, sizeof hex, "f_%016llx", static_cast<unsigned long long>(h));
+        key = hex;
+    }
+    return DataDir() + L"\\icons\\user_" + Widen(key) + L".jpg";
+}
+
+bool HasUserImage(const std::string& id) {
+    return Exists(UserIconFile(id));
+}
+
+std::string SetGameImageFramed(const std::string& id, const std::wstring& imageFile, const gfx::PicFrame& frame) {
+    if (id.empty() || imageFile.empty()) return "IO";
+    // Made beside it first: the picture on show stays whole if this fails.
+    const std::wstring file = UserIconFile(id), made = file + L".new.jpg";
+    if (!gfx::MakeAvatarFramed(imageFile, frame, made)) {
+        DeleteFileW(made.c_str());
+        return "IO";
+    }
+    if (!MoveFileExW(made.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(made.c_str());
+        return "IO";
+    }
+    return {};
+}
+
+void RestoreGameImage(const std::string& id) {
+    DeleteFileW(UserIconFile(id).c_str());
+}
+
+std::wstring NormGameTitle(const std::wstring& title) {
+    std::wstring out;
+    for (wchar_t c : title)
+        if (iswalnum(c) && c < 0x2100) out += static_cast<wchar_t>(towlower(c)); // (not ™ and its kind)
+    return out;
+}
+
+std::wstring DumpIconFile(const Game& g) {
+    if (g.pc || g.titleId.empty()) return {};
+    const std::wstring icon = DataDir() + L"\\icons\\" + Widen(g.titleId) + L".jpg";
+    return Exists(icon) ? icon : std::wstring();
+}
+
+std::wstring GameIconFile(const Game& g, const std::vector<Game>& all) {
+    if (HasUserImage(g.id)) return UserIconFile(g.id);
+    if (!g.pc) return DumpIconFile(g);
+    // A program with the title of a console game in the library: that game's
+    // picture (the same game, as the console shows it).
+    if (const Game* same = ConsoleTwin(g, all)) {
+        const std::wstring icon = GameIconFile(*same, all);
+        if (!icon.empty()) return icon;
+    }
+    return Exists(PcIconFile(g.id)) ? PcIconFile(g.id) : std::wstring();
+}
+
+const Game* ConsoleTwin(const Game& pc, const std::vector<Game>& all) {
+    const std::wstring title = NormGameTitle(pc.name);
+    if (!pc.pc || title.empty()) return nullptr;
+    for (const Game& o : all)
+        if (!o.pc && NormGameTitle(o.name) == title) return &o;
+    return nullptr;
 }
 
 // ---- several emulators ----------------------------------------------------
@@ -2734,7 +2817,8 @@ void LoadConfig() {
     if (const Json* a = j.get("pcGames"))
         for (const auto& g : a->arr)
             if (!g.s("id").empty() && !g.s("exe").empty())
-                cfg.pcGames.push_back({g.s("id"), Widen(g.s("exe")), Widen(g.s("name")), Widen(g.s("args")), Widen(g.s("aumid"))});
+                cfg.pcGames.push_back({g.s("id"), Widen(g.s("exe")), Widen(g.s("name")), Widen(g.s("args")), Widen(g.s("aumid")),
+                                       g.s("art"), g.s("launcher")});
     cfg.ownFirmware = Widen(j.s("ownFirmware"));
     cfg.ownKeys = Widen(j.s("ownKeys"));
     cfg.title = Widen(j.s("title"));
@@ -2913,7 +2997,9 @@ void SaveConfig() {
     for (size_t i = 0; i < cfg.pcGames.size(); i++)
         o += std::string(i ? ", " : "") + "{\"id\": " + Quote(cfg.pcGames[i].id) + ", \"exe\": " + Quote(cfg.pcGames[i].exe) +
              ", \"name\": " + Quote(cfg.pcGames[i].name) + ", \"args\": " + Quote(cfg.pcGames[i].args) +
-             (cfg.pcGames[i].aumid.empty() ? std::string() : ", \"aumid\": " + Quote(cfg.pcGames[i].aumid)) + "}";
+             (cfg.pcGames[i].aumid.empty() ? std::string() : ", \"aumid\": " + Quote(cfg.pcGames[i].aumid)) +
+             (cfg.pcGames[i].art.empty() ? std::string() : ", \"art\": " + Quote(cfg.pcGames[i].art)) +
+             (cfg.pcGames[i].launcher.empty() ? std::string() : ", \"launcher\": " + Quote(cfg.pcGames[i].launcher)) + "}";
     o += "],\n";
     o += "  \"gameDirs\": [";
     for (size_t i = 0; i < cfg.gameDirs.size(); i++) o += (i ? ", " : "") + Quote(cfg.gameDirs[i]);
@@ -3590,7 +3676,6 @@ std::vector<Game> ScanLibrary() {
         g.file = p.exe;
         g.args = p.args;
         g.aumid = p.aumid;
-        if (Exists(PcIconFile(p.id))) g.icon.path = PcIconFile(p.id);
         const std::string suffix = "/" + g.id;
         for (const auto& pl : played) {
             const std::string& k = pl.first;
@@ -3605,6 +3690,11 @@ std::vector<Game> ScanLibrary() {
     WriteAll(cachePath, newCache.data(), newCache.size());
     content::SaveCache();
 
+    // The pictures: the user's own where there is one, a program's console twin's...
+    for (Game& g : out) {
+        const std::wstring icon = GameIconFile(g, out);
+        if (!icon.empty()) g.icon.path = icon;
+    }
     SortGames(out);
     scanLanguage = titleLanguage;
     return out;

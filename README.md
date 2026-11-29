@@ -83,6 +83,19 @@ Change Program… to point it at the new file, keeping its name and the games th
 Native PC programs (for example recompiled games) can be added as games too; no emulator is
 needed for them.
 
+Each one gets a square picture of its own, made in the background once it is listed. If a console
+game in the library has the same title, it uses that game's icon. Otherwise the picture comes from
+Steam (its own library cache, or Steam's public image server when the cache does not have it), from
+the Epic Games Launcher (its catalog's box art), or, as a last resort, from the program's own icon.
+NSW-Home only reads the stores' folders, uses no accounts or keys, and asks nothing of any server
+other than those image servers. When it is offline, it tries again at the next start. An Epic game
+that needs its launcher starts through it ("Start With" in the program's options).
+
+Any game, console or PC, can show a picture of your choosing: its options > Change Image takes an
+image file and frames it into the square. The picture is kept in NSW-Home's data folder, and
+neither the dump nor the emulator is touched. Restore Original Image goes back. Friends are
+never sent these pictures, only the dumps' own icons.
+
 ### Launch options
 
 Extra command-line words can be typed with the on-screen keyboard (or a real one) in three places:

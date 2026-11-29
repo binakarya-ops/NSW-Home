@@ -1183,6 +1183,94 @@ bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t
     return ok;
 }
 
+// LoadPixels and SavePixelsPng: WIC alone, a factory of the call's own.
+static bool WicPixelsIn(IWICImagingFactory* factory, const std::wstring& file, int maxSide, int& w, int& h,
+                        std::vector<uint8_t>& rgba) {
+    ComPtr<IWICBitmapDecoder> dec;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT fw = 0, fh = 0;
+    if (FAILED(factory->CreateDecoderFromFilename(file.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) ||
+        FAILED(dec->GetFrame(0, &frame)) || FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0 || fw > 16384 || fh > 16384)
+        return false;
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(factory->CreateFormatConverter(&conv)) ||
+        FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                WICBitmapPaletteTypeMedianCut)))
+        return false;
+    ComPtr<IWICBitmapSource> src = conv;
+    UINT tw = fw, th = fh;
+    if (maxSide > 0 && (fw > static_cast<UINT>(maxSide) || fh > static_cast<UINT>(maxSide))) {
+        const double k = static_cast<double>(maxSide) / (std::max)(fw, fh);
+        tw = (std::max)(1u, static_cast<UINT>(fw * k + 0.5));
+        th = (std::max)(1u, static_cast<UINT>(fh * k + 0.5));
+        ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+            FAILED(scaler->Initialize(conv.Get(), tw, th, WICBitmapInterpolationModeFant)))
+            return false;
+        src = scaler;
+    }
+    rgba.resize(static_cast<size_t>(tw) * th * 4);
+    if (FAILED(src->CopyPixels(nullptr, tw * 4, static_cast<UINT>(rgba.size()), rgba.data()))) return false;
+    w = static_cast<int>(tw);
+    h = static_cast<int>(th);
+    return true;
+}
+
+static bool WicPngOut(IWICImagingFactory* factory, const std::wstring& file, int w, int h, const std::vector<uint8_t>& rgba) {
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapEncoder> enc;
+    ComPtr<IWICBitmapFrameEncode> to;
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppRGBA;
+    const UINT n = static_cast<UINT>(w), m = static_cast<UINT>(h);
+    if (FAILED(factory->CreateStream(&stream)) || FAILED(stream->InitializeFromFilename(file.c_str(), GENERIC_WRITE)) ||
+        FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) ||
+        FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache)) || FAILED(enc->CreateNewFrame(&to, nullptr)) ||
+        FAILED(to->Initialize(nullptr)) || FAILED(to->SetSize(n, m)) || FAILED(to->SetPixelFormat(&format)))
+        return false;
+    // An encoder that wants another order of the bytes gets them converted.
+    if (IsEqualGUID(format, GUID_WICPixelFormat32bppRGBA))
+        return SUCCEEDED(to->WritePixels(m, n * 4, static_cast<UINT>(rgba.size()), const_cast<BYTE*>(rgba.data()))) &&
+               SUCCEEDED(to->Commit()) && SUCCEEDED(enc->Commit());
+    std::vector<uint8_t> bgra(rgba);
+    for (size_t i = 0; i + 3 < bgra.size(); i += 4) std::swap(bgra[i], bgra[i + 2]);
+    return IsEqualGUID(format, GUID_WICPixelFormat32bppBGRA) &&
+           SUCCEEDED(to->WritePixels(m, n * 4, static_cast<UINT>(bgra.size()), bgra.data())) && SUCCEEDED(to->Commit()) &&
+           SUCCEEDED(enc->Commit());
+}
+
+bool LoadPixels(const std::wstring& file, int maxSide, int& w, int& h, std::vector<uint8_t>& rgba) {
+    w = h = 0;
+    rgba.clear();
+    if (file.empty()) return false;
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool ok = false;
+    {
+        ComPtr<IWICImagingFactory> factory;
+        ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+             WicPixelsIn(factory.Get(), file, maxSide, w, h, rgba);
+    }
+    if (SUCCEEDED(apartment)) CoUninitialize();
+    if (!ok) {
+        w = h = 0;
+        rgba.clear();
+    }
+    return ok;
+}
+
+bool SavePixelsPng(const std::wstring& file, int w, int h, const std::vector<uint8_t>& rgba) {
+    if (w < 1 || h < 1 || rgba.size() != static_cast<size_t>(w) * h * 4) return false;
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool ok = false;
+    {
+        ComPtr<IWICImagingFactory> factory;
+        ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+             WicPngOut(factory.Get(), file, w, h, rgba);
+    }
+    if (SUCCEEDED(apartment)) CoUninitialize();
+    if (!ok) DeleteFileW(file.c_str());
+    return ok;
+}
+
 // MakeAvatar and MakeAvatarFramed: `frame` null = the picture cropped to fill.
 static bool PaintAvatar(const std::wstring& srcImage, Color bg, const std::wstring& initial, const PicFrame* frame,
                         const std::wstring& outJpeg) {

@@ -100,6 +100,14 @@ struct PcGame {
     // A Microsoft Store (packaged) app or game: its Application User Model ID
     // ("<package family>!<app>"); `exe` is then "shell:AppsFolder\<aumid>". Windows only.
     std::wstring aumid;
+    // What made its picture (PcIconFile; see art::MakeProgramTile): "steam:<appid>",
+    // "epic:<catalog id>", "icon", "store"; "icon-retry" / "retry" when a store's
+    // picture could not be fetched and is to be tried again. Empty: not known
+    // (a picture made before this was kept, or none yet).
+    std::string art;
+    // How it starts when it is an Epic Games Launcher game: "epic" through the
+    // launcher, "direct" its program itself; empty: as its manifest says it needs.
+    std::string launcher;
 };
 
 // A group of software (issue #23), as the console has them since 14.0: a name
@@ -229,8 +237,22 @@ std::wstring PcIconFile(const std::string& id);
 void RenamePcGame(const std::string& id, const std::wstring& name);
 // The words put after the program's quoted path when it starts, as typed.
 void SetPcGameArgs(const std::string& id, const std::wstring& args);
-std::string SetPcGameImage(const std::string& id, const std::wstring& imageFile);
+// Records what made its picture (PcGame::art) / how it starts (PcGame::launcher).
+void SetPcGameArt(const std::string& id, const std::string& how);
+void SetPcGameLauncher(const std::string& id, const std::string& launcher);
 void RemovePcGame(const std::string& id);
+// Any game's picture of the user's choosing ("Cambiar imagen"), kept in the
+// data folder's icons (never in the game's files or an emulator's): a 256-pixel
+// square JPEG, framed as chosen (gfx::PicFrame). It is shown instead of the
+// game's own wherever the game's picture is. SetGameImageFramed returns "" or
+// IO; RestoreGameImage goes back to the game's own.
+std::wstring UserIconFile(const std::string& id);
+bool HasUserImage(const std::string& id);
+std::string SetGameImageFramed(const std::string& id, const std::wstring& imageFile, const gfx::PicFrame& frame);
+void RestoreGameImage(const std::string& id);
+// A title as two names of one game compare: lower case, letters and digits only
+// ("Cuphead™" and "cuphead" are one).
+std::wstring NormGameTitle(const std::wstring& title);
 // A Microsoft Store app or game as a PC game, by its AUMID (see PcGame::aumid).
 // Returns "" or PC_EXISTS / PC_MISSING (an AUMID that is not one).
 std::string AddStoreGame(const std::wstring& aumid, const std::wstring& name);
@@ -261,6 +283,13 @@ std::vector<Game> ScanLibrary();
 bool RetitleGames(std::vector<Game>& list);
 // The latest search was made for another language than the menu's.
 bool LibraryLanguageStale();
+// The picture a game in `all` (the library) shows, or "": the user's own
+// (UserIconFile); a console game's icon; for a PC game, the icon of a console
+// game of the same title (ConsoleTwin), else its own picture (PcIconFile).
+std::wstring GameIconFile(const Game& g, const std::vector<Game>& all);
+const Game* ConsoleTwin(const Game& pc, const std::vector<Game>& all);
+// A console game's icon as its dump has it (never the user's own picture), or "".
+std::wstring DumpIconFile(const Game& g);
 User& CurUser();
 std::wstring AvatarPath(const std::string& userId);
 // One user's history with a game.

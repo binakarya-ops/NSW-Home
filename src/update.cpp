@@ -809,6 +809,21 @@ bool OpenPage(const std::string& tag) {
     return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
 }
 
+std::string GetPublic(const std::string& host, const std::string& path, std::string& body, size_t most) {
+    body.clear();
+    if (offscreen) return "REFUSED";
+    bool tooLarge = false;
+    const int status = HttpsGet(Wide(host), Wide(path), L"image/*", "art", [&](const char* d, size_t n) {
+        if (body.size() + n > most) return !(tooLarge = true);
+        body.append(d, n);
+        return true;
+    }, nullptr);
+    if (tooLarge) return "REFUSED";
+    if (status == 404 || status == 403 || status == 410) return "NOT_FOUND";
+    if (status != 200) return "NETWORK";
+    return {};
+}
+
 #else // ---- every other system: not available ----------------------------------------------
 
 bool Available() {
@@ -842,6 +857,32 @@ bool Restart() {
 void AtStart(const std::wstring&) {}
 bool OpenPage(const std::string&) {
     return false;
+}
+std::string GetPublic(const std::string& host, const std::string& path, std::string& body, size_t most) {
+    // Through curl, when it is there: the address is checked by the caller to
+    // hold plain characters only, and goes between single quotes besides.
+    body.clear();
+    if (offscreen) return "REFUSED";
+    for (char c : host + path)
+        if (c == '\'' || c == '\\' || static_cast<unsigned char>(c) < 0x21) return "REFUSED";
+    const std::string cmd = "curl -sSL --proto =https --max-time 20 --max-filesize " + std::to_string(most) +
+                            " -w '%{http_code}' -o - 'https://" + host + path + "' 2>/dev/null";
+    FILE* p = popen(cmd.c_str(), "r");
+    if (!p) return "UNAVAILABLE";
+    char buf[65536];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, p)) > 0;) {
+        body.append(buf, n);
+        if (body.size() > most + 3) break;
+    }
+    const int rc = pclose(p);
+    // The status comes last, after the file: three digits.
+    std::string code = body.size() >= 3 ? body.substr(body.size() - 3) : std::string();
+    if (body.size() >= 3) body.resize(body.size() - 3);
+    if (code == "404" || code == "403" || code == "410") return "NOT_FOUND";
+    if (body.size() > most) return "REFUSED";
+    if (rc == 127 << 8) return "UNAVAILABLE";
+    if (rc != 0 || code != "200") return "NETWORK";
+    return {};
 }
 
 #endif
