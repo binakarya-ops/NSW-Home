@@ -2804,8 +2804,9 @@ void AskShopUrl(bool thenOpen) {
     };
 }
 
-// The library's folder, from the virtual game cards' screen (Y): a dialog,
-// since the choice list is only drawn on the list pages. Open it, or choose
+// The library's folders, from the virtual game cards' screen (Y): a dialog
+// listing every configured folder; with several, "Abrir carpeta" asks which
+// one through the choice list (drawn on All Software too). Open it, or choose
 // another (it takes the first place; other folders stay, and are managed in
 // Settings > NSW-Home).
 void GameFolderMenu() {
