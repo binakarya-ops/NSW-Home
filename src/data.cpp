@@ -968,12 +968,14 @@ bool DefaultAvatar(const User& u, size_t index) {
 //     "Jugador" for a user without a name, since an emulator's profile needs
 //     one) and follows the user's nickname and picture; while the user has no
 //     name, the name it already has is kept.
-// Entries are made in two ways only: for the first user, when the
+// Entries are made in three ways only: for the first user, when the
 // configuration is made from nothing or an emulator is added (LinkFirstUser:
 // the profile that emulator was last used with, so the saves made before
-// NSW-Home stay where the player finds them), and by AdoptProfile, which is
-// how an emulator's other profiles become users: when asked for, never by
-// themselves. Users of an install older than this rule have no entries and go
+// NSW-Home stay where the player finds them), by AdoptProfile, which is
+// how an emulator's other profiles become users, and by LinkUserProfile, which
+// points a user there already at one of them (or back at the user's own): when
+// asked for, never by themselves. No two users are the same profile of an
+// emulator. Users of an install older than this rule have no entries and go
 // on being the profile with their own id, kept up to date as before.
 // A profile no user is, is left exactly as it is; so is an entry's profile
 // when its user is removed here.
@@ -985,6 +987,37 @@ const std::string& ProfileOf(const User& u, const EmuDef& e) {
 
 bool Adopted(const User& u, const EmuDef& e) {
     return u.emu.count(e.id) != 0;
+}
+
+// The configured emulators that keep their profiles in the file `e` does
+// (Ryujinx and a fork of it on one data folder), `e` among them.
+std::vector<const EmuDef*> SameProfiles(const EmuDef& e) {
+    std::vector<const EmuDef*> out;
+    const std::wstring path = ProfilesPath(e);
+    for (const EmuDef* o : EmuDefs())
+        if (!strcmp(o->id, e.id) || (cfg.emulators.count(o->id) && !_wcsicmp(ProfilesPath(*o).c_str(), path.c_str())))
+            out.push_back(o);
+    return out;
+}
+
+// The id every Ryujinx's first profile has, and the first user here.
+const char kStockUserId[] = "00000000000000010000000000000000";
+
+// Whether that profile of `e` is a user's (other than the one at `except`):
+// a user is that profile there, or it has a user's own id. The second is the
+// record NSW-Home made for a user who now stands for another profile there:
+// it is still that user's, to go back to, with the saves made as it. Only the
+// stock id is not kept so: the profile every Ryujinx starts with has it, and
+// is the emulator's, free while the first user stands for another one. (The
+// same id in another emulator's list is another profile.)
+bool ProfileTaken(const std::string& id, const EmuDef& e, int except = -1) {
+    for (size_t i = 0; i < cfg.users.size(); i++) {
+        if (static_cast<int>(i) == except) continue;
+        if (cfg.users[i].id == id && id != kStockUserId) return true;
+        for (const EmuDef* o : SameProfiles(e))
+            if (ProfileOf(cfg.users[i], *o) == id) return true;
+    }
+    return false;
 }
 
 std::string FromBase64(const std::string& text) {
@@ -1534,15 +1567,11 @@ std::vector<FreeProfile> FreeProfiles() {
         const EmuDef& e = *def;
         if (!cfg.emulators.count(e.id) || !done.insert(Lower(ProfilesPath(e))).second) continue;
         for (const EmuProfile& p : ReadProfiles(e, EmuFiles(e))) {
-            // An id some user has, or stands for in any emulator, is that
-            // user's wherever it turns up (earlier versions copied every
-            // user into every emulator under the one id).
-            bool taken = false;
-            for (const User& u : cfg.users) {
-                taken = taken || u.id == p.id;
-                for (const auto& link : u.emu) taken = taken || link.second == p.id;
-            }
-            if (taken) continue;
+            // A profile is somebody's when a user is that profile in this
+            // emulator (a user without an entry is the one with the user's
+            // id in every emulator: earlier versions copied every user into
+            // every emulator under the one id).
+            if (ProfileTaken(p.id, e)) continue;
             bool listed = false;
             for (FreeProfile& f : out)
                 if (f.id == p.id) {
@@ -1557,14 +1586,19 @@ std::vector<FreeProfile> FreeProfiles() {
 
 std::string AdoptProfile(const std::string& profileId) {
     // The profile's id becomes the user's: play time recorded under it by an
-    // earlier version is theirs again.
-    User u{profileId, {}, {}, NewFriendCode()};
+    // earlier version is theirs again. Unless a user already has that id, as
+    // their own or as who they are in some emulator: then the new user gets an
+    // id of its own, and is this profile only where nobody else is.
+    bool used = false;
+    for (const User& o : cfg.users) {
+        used = used || o.id == profileId;
+        for (const auto& link : o.emu) used = used || link.second == profileId;
+    }
+    User u{used ? NewUserId() : profileId, {}, {}, NewFriendCode()};
     std::string picture;
-    for (const User& o : cfg.users)
-        if (o.id == profileId) return "IO";
     for (const EmuDef* def : EmuDefs()) {
         const EmuDef& e = *def;
-        if (!cfg.emulators.count(e.id)) continue;
+        if (!cfg.emulators.count(e.id) || ProfileTaken(profileId, e)) continue;
         for (const EmuProfile& p : ReadProfiles(e, EmuFiles(e), nullptr, true)) {
             if (p.id != profileId) continue;
             u.emu[e.id] = p.id;
@@ -1580,6 +1614,73 @@ std::string AdoptProfile(const std::string& profileId) {
     SaveConfig();
     // (An emulator that has no such profile gets one NSW-Home keeps for them.)
     return SyncProfiles() ? "" : "IO";
+}
+
+std::string UserProfileId(const User& u, const std::string& emuId) {
+    const EmuDef* e = FindEmu(emuId);
+    return e ? ProfileOf(u, *e) : u.id;
+}
+
+std::vector<ProfileStore> ProfileStores(int idx) {
+    std::vector<ProfileStore> out;
+    if (idx < 0 || idx >= static_cast<int>(cfg.users.size())) return out;
+    const User& u = cfg.users[idx];
+    std::map<std::wstring, size_t> at;
+    for (const EmuDef* def : EmuDefs()) {
+        const EmuDef& e = *def;
+        if (!cfg.emulators.count(e.id) || NoFiles(e)) continue;
+        const auto had = at.find(Lower(ProfilesPath(e)));
+        if (had != at.end()) {
+            out[had->second].emus += std::wstring(L", ") + EmuName(e.id);
+            continue;
+        }
+        at[Lower(ProfilesPath(e))] = out.size();
+        ProfileStore s;
+        s.emu = e.id;
+        s.emus = EmuName(e.id);
+        if (Adopted(u, e)) s.linked = ProfileOf(u, e);
+        // (A user who stands for the profile with the user's own id, as the
+        // first user of a new Ryujinx does, has no other one to go back to:
+        // it is the emulator's, and stays so.)
+        s.own = s.linked != u.id && !ProfileTaken(u.id, e, idx);
+        for (const EmuProfile& p : ReadProfiles(e, EmuFiles(e))) {
+            if (p.id == s.linked) {
+                s.found = true;
+                s.name = p.name;
+            }
+            // (The one with the user's id is "the user's own", not one of the list.)
+            if (ProfileTaken(p.id, e, idx) || (p.id == u.id && s.linked != u.id)) continue;
+            s.free.push_back({p.id, p.name, {}});
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+std::string LinkUserProfile(int idx, const std::string& emuId, const std::string& profileId) {
+    const EmuDef* e = FindEmu(emuId);
+    if (!e || !cfg.emulators.count(emuId) || NoFiles(*e) || idx < 0 || idx >= static_cast<int>(cfg.users.size())) return "IO";
+    User& u = cfg.users[idx];
+    // The profile with the user's own id is the user's own, however asked
+    // for. A user who stands for it already stays as is: dropping the entry
+    // would make NSW-Home rename a profile of the emulator's and change its picture.
+    const bool own = profileId.empty() || profileId == u.id;
+    if (own && Adopted(u, *e) && ProfileOf(u, *e) == u.id) return {};
+    if (ProfileTaken(own ? u.id : profileId, *e, idx)) return "PROFILE_TAKEN";
+    if (!own) {
+        bool there = false;
+        for (const EmuProfile& p : ReadProfiles(*e, EmuFiles(*e))) there = there || p.id == profileId;
+        if (!there) return "NO_PROFILE";
+    }
+    for (const EmuDef* o : SameProfiles(*e)) {
+        if (own) u.emu.erase(o->id);
+        else u.emu[o->id] = profileId;
+    }
+    SaveConfig();
+    // One of the emulator's own is never written, so there is nothing to
+    // mirror; the user's own is made when missing and follows the user again.
+    // (The profile the user was before stays in the emulator's list either way.)
+    return own && !SyncProfiles() ? "IO" : "";
 }
 
 std::wstring AdoptedProfileName(int idx, const std::string& emuId) {
@@ -1787,14 +1888,19 @@ bool EmuNameTaken(const std::wstring& name) {
 // The id the program at `exe`, an emulator of that kind, is configured under
 // from now on: the one it already has; the kind's own when that is free or its
 // program is gone (the emulator was moved: this is how it is pointed at
-// again); otherwise a new install beside the one there is.
-std::string PlaceInstall(const std::string& kind, const std::wstring& exe) {
+// again); otherwise a new install beside the one there is. `here`: it was
+// configured already and keeps its data folder, so who each user is there
+// stands as it is (see InstallAdded).
+std::string PlaceInstall(const std::string& kind, const std::wstring& exe, bool& here) {
     const std::string same = EmulatorWithExe(exe);
-    if (!same.empty()) return same;
+    here = !same.empty();
+    if (here) return same;
     const EmuDef* def = TableEmu(kind);
     auto it = cfg.emulators.find(kind);
     if (!def || it == cfg.emulators.end() || !Exists(it->second)) {
+        const std::wstring before = def && it != cfg.emulators.end() ? EmuDataDir(*def) : std::wstring();
         cfg.emulators[kind] = exe;
+        here = !before.empty() && !_wcsicmp(before.c_str(), EmuDataDir(*def).c_str());
         return kind;
     }
     // Its name until the user gives it one: what its folder says it is, else a number.
@@ -1810,10 +1916,14 @@ std::string PlaceInstall(const std::string& kind, const std::wstring& exe) {
     return id;
 }
 
-// What every newly configured emulator gets.
-void InstallAdded(const std::string& id) {
+// What every newly configured emulator gets. `here`: not a new one, only its
+// program changed and its profiles are the ones it had. Who the first user is
+// there was decided when it came, and may have been changed since on the
+// user's page (LinkUserProfile): it is not decided again, which would put the
+// user who chose the profile NSW-Home keeps back on the emulator's current one.
+void InstallAdded(const std::string& id, bool here = false) {
     if (cfg.defaultEmu.empty() || !cfg.emulators.count(cfg.defaultEmu)) cfg.defaultEmu = id;
-    LinkFirstUser(*FindEmu(id)); // the profile it was used with stays the player's
+    if (!here) LinkFirstUser(*FindEmu(id)); // the profile it was used with stays the player's
     SaveConfig();
     SyncEmu(*FindEmu(id), nullptr, true); // and it gets the other users at once
 }
@@ -1841,8 +1951,9 @@ std::string EmulatorWithExe(const std::wstring& exe) {
 std::string AddEmulator(const std::wstring& exe) {
     const std::string kind = IdentifyExe(exe).id;
     if (kind.empty()) return {};
-    const std::string id = PlaceInstall(kind, exe);
-    InstallAdded(id);
+    bool here = false;
+    const std::string id = PlaceInstall(kind, exe, here);
+    InstallAdded(id, here);
     return id;
 }
 
@@ -1901,9 +2012,10 @@ std::string SetEmulatorProgram(const std::string& id, const std::wstring& exe) {
     it->second = exe;
     // With a data folder of its own beside the new program, who the first
     // user is there is decided again, as for a newly added one.
-    if (_wcsicmp(before.c_str(), EmuDataDir(*def).c_str()))
+    const bool moved = _wcsicmp(before.c_str(), EmuDataDir(*def).c_str()) != 0;
+    if (moved)
         for (User& u : cfg.users) u.emu.erase(id);
-    InstallAdded(id);
+    InstallAdded(id, !moved);
     return {};
 }
 
@@ -1980,7 +2092,19 @@ std::wstring EmuLaunchArgs(const std::string& emuId, const std::wstring& gameFil
         std::wstring name = CurUser().name;
         for (const EmuProfile& p : ReadProfiles(*def, EmuDataDir(*def)))
             if (p.id == profile) name = p.name;
-        if (!name.empty() && name.size() < 200) swprintf_s(user, def->profileFmt, (L"\"" + name + L"\"").c_str());
+        // (Inside the quotes a quote of the name's takes a backslash, and so
+        // does each backslash right before one or at the end: the emulator
+        // must get the name as it is, or it plays as another profile.)
+        std::wstring quoted = L"\"";
+        size_t slashes = 0;
+        for (wchar_t c : name) {
+            if (c == L'"') quoted.append(slashes + 1, L'\\');
+            slashes = c == L'\\' ? slashes + 1 : 0;
+            quoted += c;
+        }
+        quoted.append(slashes, L'\\');
+        quoted += L'"';
+        if (!name.empty() && quoted.size() < 250) swprintf_s(user, def->profileFmt, quoted.c_str());
     } else if (def->family == 'y') {
         int index = YuzuUserIndex(*def, profile);
         if (index >= 0) swprintf_s(user, L"-u %d ", index);
@@ -2036,12 +2160,14 @@ std::string FindEmulatorIn(const std::wstring& where, std::wstring& exe) {
 }
 
 std::string AdoptEmulator(const std::string& kind, const std::wstring& exe) {
-    const std::string id = PlaceInstall(kind, exe);
+    bool here = false;
+    const std::string id = PlaceInstall(kind, exe, here);
     cfg.defaultEmu = id;
     if (cfg.gameDirs.empty()) SeedGameDirs();
     // The first user is the profile it was being used with, which has the
     // saves; its other profiles come in only when asked for (AdoptProfile).
-    LinkFirstUser(*FindEmu(id));
+    // (Not decided again for an emulator that was here: see InstallAdded.)
+    if (!here) LinkFirstUser(*FindEmu(id));
     CurUser();
     SaveConfig();
     SyncEmu(*FindEmu(id), nullptr, true); // and it gets the users it did not have
@@ -2457,7 +2583,7 @@ void LoadConfig() {
         // both, and neither is needed), who in each emulator is the profile it
         // was being used with: the player's saves are that profile's. The id
         // is the one every Ryujinx starts with.
-        cfg.users.push_back({"00000000000000010000000000000000", L"", {}, {}});
+        cfg.users.push_back({kStockUserId, L"", {}, {}});
         DeleteFileW(AvatarPath(cfg.users[0].id).c_str()); // (drawn again below)
         for (const EmuDef* e : EmuDefs())
             if (cfg.emulators.count(e->id)) LinkFirstUser(*e);
