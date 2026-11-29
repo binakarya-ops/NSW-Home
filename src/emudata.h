@@ -92,6 +92,58 @@ Outcome ExportUserSaves(const Root& r, const std::string& userId, const std::wst
 // where it was. `where` is the new file.
 Outcome MoveGameFile(const std::wstring& file, const std::wstring& toDir);
 
+// ---- one game's save, copied from one profile to another (issue #25) ----
+//
+// A COPY: the source is only ever read. Where a game's save of a profile is:
+//   yuzu family  <data>\nand\user\save\0000000000000000\<user>\<title id>: the
+//                folder is the save; nothing else names it (a missing one is
+//                made: the emulator opens a folder that is there). Its
+//                ".yuzu_save_size" (the size the game asked for) goes along
+//                to another of the family only.
+//   Ryujinx      <data>\bis\user\save\<n>, <n> found in the save index (see
+//                UserSaves), with ExtraData0/1 (whose save it is) beside the
+//                game's files in "0" (committed) and "1" (the working copy
+//                LibHac makes again from "0"). A new <n> would need an entry
+//                in the index and its "last published id" moved on, written
+//                behind the emulator's back: not done. A Ryujinx profile
+//                takes a copy only into the save it already has for the game
+//                (NEEDS_LAUNCH otherwise: start the game once with it); only
+//                "0" and "1" are replaced, the ExtraData stays.
+// Device saves (the all-zero user) and every kind but a user's are left out.
+struct GameSave {
+    bool found = false;
+    std::wstring dir;     // the save's folder (yuzu: where it would be, when not found)
+    std::wstring content; // the folder holding the game's files
+    uint64_t bytes = 0;
+    int files = 0;
+    std::wstring changed; // its newest file's time, "2026-11-26 14:32"; "" when none
+};
+// `error`: NO_INDEX (Ryujinx's index cannot be read) or MISSING (bad id).
+GameSave FindGameSave(const Root& r, const std::string& titleId, const std::string& userId, std::string& error);
+
+// Copies the save of (`from`, `fromUser`) to (`to`, `toUser`). Order: the
+// source copied into <job>\incoming and compared with it (every file's size
+// and hash); the target's save, when there is one, copied to <job>\save and
+// compared; only then the target's files replaced, and compared with the
+// incoming copy. Any failure after the target was touched puts the copy in
+// <job>\save back. <job> = <backups>\<to.emu>\<toUser>\<title>\<Stamp()>,
+// kept (as `where`) when it holds a backup, removed otherwise.
+// Errors: MISSING (no source save), SAME, NEEDS_LAUNCH, NO_INDEX, NO_SPACE,
+// IO, VERIFY (the last two: the target is as it was).
+Outcome CopyGameSave(const Root& from, const std::string& fromUser, const Root& to, const std::string& toUser,
+                     const std::string& titleId, const std::wstring& backups);
+
+// The backups CopyGameSave and RestoreGameSave left, newest first.
+struct SaveBackup {
+    std::string emu, user, title;
+    std::wstring stamp, dir; // dir: the <job> folder
+    uint64_t bytes = 0;
+};
+std::vector<SaveBackup> ListSaveBackups(const std::wstring& backups);
+// Puts the backup in `job` back as that profile's save, after backing up the
+// save it has now in the same way (so this, too, can be undone).
+Outcome RestoreGameSave(const Root& to, const SaveBackup& b, const std::wstring& backups);
+
 // Small helpers for the pages: whether a folder is there, making one (with
 // its parents), and the plain files directly inside one (name, size).
 bool IsDir(const std::wstring& dir);

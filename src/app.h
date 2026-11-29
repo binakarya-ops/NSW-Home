@@ -264,6 +264,8 @@ struct FreeProfile {
     std::wstring name, emus;
 };
 std::vector<FreeProfile> FreeProfiles();
+// Every profile in that emulator's own list, in its order (`emus` unused).
+std::vector<FreeProfile> EmuProfileList(const std::string& emuId);
 // Makes one of them a user (with its name and picture). "" or an error code.
 std::string AdoptProfile(const std::string& profileId);
 // One list of profiles of the configured emulators' (those that keep theirs

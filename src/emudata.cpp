@@ -1,10 +1,12 @@
 // See emudata.h.
 #include "emudata.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <system_error>
 
 namespace emudata {
@@ -551,6 +553,370 @@ std::wstring Stamp() {
     swprintf(b, 40, L"%04d-%02d-%02d %02d.%02d.%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
              tm.tm_sec);
     return b;
+}
+
+// ---- one game's save, copied from one profile to another ----
+
+namespace {
+
+const wchar_t kSizeFile[] = L".yuzu_save_size";
+
+std::wstring WidenAscii(const std::string& s) {
+    return std::wstring(s.begin(), s.end());
+}
+
+struct FileSum {
+    uint64_t size = 0, hash = 0;
+    bool operator==(const FileSum& o) const { return size == o.size && hash == o.hash; }
+};
+
+// FNV-1a over the whole file: enough to tell a copy that went wrong.
+bool HashFile(const fs::path& p, FileSum& s) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return false;
+    uint64_t h = 1469598103934665603ull, n = 0;
+    std::vector<char> buf(1 << 16);
+    while (f) {
+        f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize got = f.gcount();
+        for (std::streamsize i = 0; i < got; i++) {
+            h ^= static_cast<unsigned char>(buf[static_cast<size_t>(i)]);
+            h *= 1099511628211ull;
+        }
+        n += static_cast<uint64_t>(got);
+    }
+    if (f.bad()) return false;
+    s.size = n;
+    s.hash = h;
+    return true;
+}
+
+// Every plain file under `dir` by its path below it; `skipSize` leaves out
+// the yuzu family's size file at the top. False when one cannot be read.
+bool SumTree(const fs::path& dir, std::map<std::wstring, FileSum>& out, bool skipSize, const std::wstring& at = L"") {
+    std::error_code ec;
+    if (!PlainDir(dir)) return false;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path p = it->path();
+        const std::wstring name = p.filename().wstring();
+        if (PlainDir(p)) {
+            if (!SumTree(p, out, false, at + name + L"/")) return false;
+        } else if (PlainFile(p)) {
+            if (skipSize && at.empty() && name == kSizeFile) continue;
+            FileSum s;
+            if (!HashFile(p, s)) return false;
+            out[at + name] = s;
+        }
+    }
+    return !ec;
+}
+
+bool SameTree(const fs::path& a, bool skipA, const fs::path& b, bool skipB) {
+    std::map<std::wstring, FileSum> x, y;
+    return SumTree(a, x, skipA) && SumTree(b, y, skipB) && x == y;
+}
+
+std::wstring Newest(const fs::path& dir) {
+    std::error_code ec;
+    bool any = false;
+    fs::file_time_type best{};
+    for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!PlainFile(it->path())) continue;
+        std::error_code te;
+        const fs::file_time_type t = fs::last_write_time(it->path(), te);
+        if (te) continue;
+        if (!any || t > best) best = t;
+        any = true;
+    }
+    if (!any) return {};
+    const auto sys = std::chrono::system_clock::now() +
+                     std::chrono::duration_cast<std::chrono::system_clock::duration>(best - fs::file_time_type::clock::now());
+    const std::time_t tt = std::chrono::system_clock::to_time_t(sys);
+    std::tm tm = {};
+#ifdef _WIN32
+    localtime_s(&tm, &tt);
+#else
+    localtime_r(&tt, &tm);
+#endif
+    wchar_t b[40];
+    swprintf(b, 40, L"%04d-%02d-%02d %02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
+    return b;
+}
+
+// Empties `dir` (made when missing) without following links; `keepSize`
+// leaves the yuzu family's size file where it is.
+bool ClearDir(const fs::path& dir, bool keepSize) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (!PlainDir(dir)) return false;
+    std::vector<fs::path> entries;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) entries.push_back(it->path());
+    if (ec) return false;
+    bool ok = true;
+    for (const fs::path& p : entries) {
+        if (keepSize && p.filename().wstring() == kSizeFile && PlainFile(p)) continue;
+        uint64_t bytes = 0;
+        if (PlainDir(p)) {
+            ok = RemoveTree(p, bytes) && ok;
+        } else {
+            std::error_code re;
+            fs::permissions(p, fs::perms::owner_write, fs::perm_options::add, re);
+            re.clear();
+            ok = fs::remove(p, re) && !re && ok;
+        }
+    }
+    return ok;
+}
+
+// The folders of a save that hold the game's files, as they are replaced.
+std::vector<fs::path> Targets(const Root& to, const fs::path& saveDir) {
+    if (to.family == 'y') return {saveDir};
+    std::vector<fs::path> t = {saveDir / L"0"};
+    if (PlainDir(saveDir / L"1")) t.push_back(saveDir / L"1");
+    return t;
+}
+
+// Replaces the game's files of the save in `saveDir` with those in `from`
+// (one folder of files) and compares them. `keepSize`: see ClearDir.
+bool PutFiles(const Root& to, const fs::path& from, const fs::path& saveDir, bool keepSize) {
+    Outcome scratch;
+    for (const fs::path& t : Targets(to, saveDir)) {
+        if (!ClearDir(t, keepSize) || !CopyTree(from, t, scratch)) return false;
+        if (!SameTree(from, false, t, keepSize)) return false;
+    }
+    return true;
+}
+
+// Puts a backup made by CopyGameSave (a copy of the whole save folder) back.
+bool PutBackup(const Root& to, const fs::path& saved, const fs::path& saveDir) {
+    Outcome scratch;
+    if (to.family == 'y') {
+        return ClearDir(saveDir, false) && CopyTree(saved, saveDir, scratch) && SameTree(saved, false, saveDir, false);
+    }
+    bool any = false;
+    for (const wchar_t* sub : {L"0", L"1"}) {
+        if (!PlainDir(saved / sub)) continue;
+        any = true;
+        if (!ClearDir(saveDir / sub, false) || !CopyTree(saved / sub, saveDir / sub, scratch) ||
+            !SameTree(saved / sub, false, saveDir / sub, false))
+            return false;
+    }
+    return any;
+}
+
+// A new <job> folder for a backup of that profile's save of that game.
+fs::path NewJob(const std::wstring& backups, const Root& to, const std::string& user, const std::string& title) {
+    const fs::path base = P(backups) / WidenAscii(to.emu) / WidenAscii(LowerAscii(WidenAscii(user))) / WidenAscii(title);
+    const std::wstring stamp = Stamp();
+    std::error_code ec;
+    for (int i = 1; i < 100; i++) {
+        const fs::path job = base / (i == 1 ? stamp : stamp + L" (" + std::to_wstring(i) + L")");
+        if (!fs::exists(fs::symlink_status(job, ec))) {
+            fs::create_directories(job, ec);
+            return PlainDir(job) ? job : fs::path();
+        }
+    }
+    return {};
+}
+
+bool RoomFor(const fs::path& dir, uint64_t need) {
+    uint64_t free = 0;
+    return !FreeSpace(W(dir), free) || free >= need + (16u << 20);
+}
+
+} // namespace
+
+GameSave FindGameSave(const Root& r, const std::string& titleId, const std::string& userId, std::string& error) {
+    GameSave s;
+    error.clear();
+    unsigned char id[16];
+    if (r.dir.empty() || !HexBytes(userId, id) || std::all_of(id, id + 16, [](unsigned char c) { return c == 0; }) ||
+        !IsTitleId(WidenAscii(titleId))) {
+        error = "MISSING";
+        return s;
+    }
+    const std::string title = LowerAscii(WidenAscii(titleId));
+    for (const auto& save : UserSaves(r, userId, error))
+        if (save.first == title) {
+            s.found = true;
+            s.dir = save.second;
+        }
+    if (!s.found) {
+        if (r.family == 'y') {
+            std::wstring upper = WidenAscii(title);
+            for (wchar_t& c : upper) c = static_cast<wchar_t>(c >= L'a' && c <= L'f' ? c - L'a' + L'A' : c);
+            s.dir = UserSaveFolder(r, userId) + L"\\" + upper;
+        }
+        s.content = s.dir;
+        return s;
+    }
+    const fs::path d = P(s.dir);
+    s.content = r.family == 'y' ? s.dir : W(PlainDir(d / L"0") || !PlainDir(d / L"1") ? d / L"0" : d / L"1");
+    s.bytes = SizeOfTree(P(s.content), &s.files);
+    s.changed = Newest(P(s.content));
+    return s;
+}
+
+Outcome CopyGameSave(const Root& from, const std::string& fromUser, const Root& to, const std::string& toUser,
+                     const std::string& titleId, const std::wstring& backups) {
+    Outcome out;
+    std::string e1, e2;
+    const GameSave src = FindGameSave(from, titleId, fromUser, e1);
+    if (!src.found || !PlainDir(P(src.content))) {
+        out.error = e1.empty() ? "MISSING" : e1;
+        return out;
+    }
+    const GameSave dst = FindGameSave(to, titleId, toUser, e2);
+    if (to.family == 'r' && !dst.found) {
+        // (An emulator with no save at all has no index yet either.)
+        out.error = e2.empty() || e2 == "NO_INDEX" ? "NEEDS_LAUNCH" : e2;
+        return out;
+    }
+    if (!e2.empty() || dst.dir.empty()) {
+        out.error = e2.empty() ? "MISSING" : e2;
+        return out;
+    }
+    std::error_code ec;
+    if (LowerAscii(src.dir) == LowerAscii(dst.dir) || (dst.found && fs::equivalent(P(src.dir), P(dst.dir), ec))) {
+        out.error = "SAME";
+        return out;
+    }
+    const uint64_t had = dst.found ? SizeOfTree(P(dst.dir)) : 0;
+    if (!RoomFor(P(backups).has_parent_path() ? P(backups).parent_path() : P(backups), src.bytes + had) ||
+        !RoomFor(P(to.dir), src.bytes)) {
+        out.error = "NO_SPACE";
+        return out;
+    }
+    const std::string title = LowerAscii(WidenAscii(titleId));
+    const fs::path job = NewJob(backups, to, toUser, title);
+    if (job.empty()) {
+        out.error = "IO";
+        return out;
+    }
+    uint64_t gone = 0;
+    // 1. The source, copied aside and compared. (Not the yuzu family's size
+    // file for a Ryujinx: it means nothing there.)
+    const bool skipSize = to.family != 'y';
+    const fs::path stage = job / L"incoming";
+    Outcome scratch;
+    if (!CopyTree(P(src.content), stage, scratch)) {
+        RemoveTree(job, gone);
+        out.error = "IO";
+        return out;
+    }
+    if (skipSize) fs::remove(stage / kSizeFile, ec);
+    if (!SameTree(P(src.content), skipSize, stage, false)) {
+        RemoveTree(job, gone);
+        out.error = "VERIFY";
+        return out;
+    }
+    // 2. What the target has, kept.
+    const fs::path saved = job / L"save";
+    if (dst.found && (!CopyTree(P(dst.dir), saved, scratch) || !SameTree(P(dst.dir), false, saved, false))) {
+        RemoveTree(job, gone);
+        out.error = "VERIFY";
+        return out;
+    }
+    // 3. The target's files replaced, and compared with the copy.
+    const bool keepSize = to.family == 'y' && !PlainFile(stage / kSizeFile);
+    if (!PutFiles(to, stage, P(dst.dir), keepSize)) {
+        if (dst.found) {
+            PutBackup(to, saved, P(dst.dir));
+            out.where = W(job);
+        } else {
+            RemoveTree(P(dst.dir), gone);
+            RemoveTree(job, gone);
+        }
+        RemoveTree(stage, gone);
+        out.error = "VERIFY";
+        return out;
+    }
+    RemoveTree(stage, gone);
+    if (dst.found) out.where = W(job);
+    else RemoveTree(job, gone);
+    out.ok = true;
+    out.bytes = src.bytes;
+    out.items = src.files;
+    return out;
+}
+
+std::vector<SaveBackup> ListSaveBackups(const std::wstring& backups) {
+    std::vector<SaveBackup> out;
+    auto dirs = [](const fs::path& d) {
+        std::vector<fs::path> v;
+        std::error_code ec;
+        for (fs::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec))
+            if (PlainDir(it->path())) v.push_back(it->path());
+        return v;
+    };
+    for (const fs::path& e : dirs(P(backups)))
+        for (const fs::path& u : dirs(e))
+            for (const fs::path& t : dirs(u)) {
+                if (!IsTitleId(t.filename().wstring())) continue;
+                for (const fs::path& j : dirs(t)) {
+                    if (!PlainDir(j / L"save")) continue;
+                    SaveBackup b;
+                    b.emu = LowerAscii(e.filename().wstring());
+                    b.user = LowerAscii(u.filename().wstring());
+                    b.title = LowerAscii(t.filename().wstring());
+                    b.stamp = j.filename().wstring();
+                    b.dir = W(j);
+                    b.bytes = SizeOfTree(j / L"save");
+                    out.push_back(b);
+                }
+            }
+    std::sort(out.begin(), out.end(), [](const SaveBackup& a, const SaveBackup& b) { return a.stamp > b.stamp; });
+    return out;
+}
+
+Outcome RestoreGameSave(const Root& to, const SaveBackup& b, const std::wstring& backups) {
+    Outcome out;
+    const fs::path saved = P(b.dir) / L"save";
+    if (!PlainDir(saved) || to.emu != b.emu) {
+        out.error = "MISSING";
+        return out;
+    }
+    std::string e;
+    const GameSave dst = FindGameSave(to, b.title, b.user, e);
+    if (to.family == 'r' && !dst.found) {
+        out.error = e.empty() || e == "NO_INDEX" ? "NEEDS_LAUNCH" : e;
+        return out;
+    }
+    if (!e.empty() || dst.dir.empty()) {
+        out.error = e.empty() ? "MISSING" : e;
+        return out;
+    }
+    const uint64_t need = SizeOfTree(saved), had = dst.found ? SizeOfTree(P(dst.dir)) : 0;
+    if (!RoomFor(P(backups).has_parent_path() ? P(backups).parent_path() : P(backups), had) || !RoomFor(P(to.dir), need)) {
+        out.error = "NO_SPACE";
+        return out;
+    }
+    const fs::path job = NewJob(backups, to, b.user, b.title);
+    if (job.empty()) {
+        out.error = "IO";
+        return out;
+    }
+    uint64_t gone = 0;
+    Outcome scratch;
+    const fs::path now = job / L"save";
+    if (dst.found && (!CopyTree(P(dst.dir), now, scratch) || !SameTree(P(dst.dir), false, now, false))) {
+        RemoveTree(job, gone);
+        out.error = "VERIFY";
+        return out;
+    }
+    if (!PutBackup(to, saved, P(dst.dir))) {
+        if (dst.found) PutBackup(to, now, P(dst.dir));
+        else RemoveTree(P(dst.dir), gone);
+        out.error = "VERIFY";
+        if (dst.found) out.where = W(job);
+        else RemoveTree(job, gone);
+        return out;
+    }
+    if (dst.found) out.where = W(job);
+    else RemoveTree(job, gone);
+    out.ok = true;
+    out.bytes = need;
+    return out;
 }
 
 } // namespace emudata
