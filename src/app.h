@@ -109,6 +109,7 @@ struct Group {
     std::vector<std::string> members; // game ids
 };
 constexpr int kMaxGroups = 100, kMaxGroupTitles = 200, kGroupNameMax = 20;
+constexpr int kGroupSeqMax = 1000000000; // group id numbers stay below this
 
 struct Config {
     bool dark = false;

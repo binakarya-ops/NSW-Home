@@ -2719,18 +2719,34 @@ void LoadConfig() {
         cfg.allSort = sort >= 0 && sort <= 3 ? sort : 0;
     }
     cfg.groups.clear();
-    cfg.groupSeq = (std::max)(1, static_cast<int>(j.number("groupSeq", 1)));
+    {
+        const double seq = j.number("groupSeq", 1);
+        cfg.groupSeq = seq >= 1 && seq < kGroupSeqMax ? static_cast<int>(seq) : 1;
+    }
     if (const Json* a = j.get("groups"))
         for (const Json& g : a->arr) {
             if (g.s("id").empty() || static_cast<int>(cfg.groups.size()) >= kMaxGroups) continue;
-            Group gr{g.s("id"), g.s("created"), Widen(g.s("name")), {}};
+            // (A second group with the same id, from a config edited by hand, is dropped.)
+            const std::string gid = g.s("id");
+            if (std::any_of(cfg.groups.begin(), cfg.groups.end(), [&](const Group& o) { return o.id == gid; })) continue;
+            Group gr{gid, g.s("created"), Widen(g.s("name")), {}};
+            // The name as the keyboard would give it: trimmed, at most kGroupNameMax
+            // characters, and never empty.
+            while (!gr.name.empty() && gr.name.back() == L' ') gr.name.pop_back();
+            while (!gr.name.empty() && gr.name.front() == L' ') gr.name.erase(gr.name.begin());
+            if (gr.name.size() > static_cast<size_t>(kGroupNameMax)) gr.name.resize(kGroupNameMax);
+            if (gr.name.empty()) gr.name = L"Grupo";
             if (const Json* m = g.get("members"))
                 for (const Json& id : m->arr)
                     if (id.type == Json::Str && !id.str.empty() && static_cast<int>(gr.members.size()) < kMaxGroupTitles &&
                         std::find(gr.members.begin(), gr.members.end(), id.str) == gr.members.end())
                         gr.members.push_back(id.str);
             // (An id number at or above the next one is moved past.)
-            if (gr.id.size() > 1 && gr.id[0] == 'g') cfg.groupSeq = (std::max)(cfg.groupSeq, atoi(gr.id.c_str() + 1) + 1);
+            if (gr.id.size() > 1 && gr.id.size() <= 10 && gr.id[0] == 'g' &&
+                std::all_of(gr.id.begin() + 1, gr.id.end(), [](char ch) { return ch >= '0' && ch <= '9'; })) {
+                const long long n = atoll(gr.id.c_str() + 1);
+                if (n + 1 < kGroupSeqMax) cfg.groupSeq = (std::max)(cfg.groupSeq, static_cast<int>(n + 1));
+            }
             cfg.groups.push_back(std::move(gr));
         }
     if (const Json* a = j.get("gameDirs"))

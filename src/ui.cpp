@@ -4041,18 +4041,61 @@ std::vector<int> SortedView(std::vector<int> v, int sort) {
     return v;
 }
 
+// The orders, the id lookup and the groups' views are worked out once per
+// frame (and again when something they depend on changes in it), not for
+// every tile: a library of a thousand games and groups of 200 would otherwise
+// cost millions of comparisons a frame.
+int viewRev = 0; // bumped by every change to the groups or the order
+struct ViewCache {
+    double at = -1;
+    const Game* data = nullptr;
+    size_t n = 0, groups = 0, members = 0;
+    int rev = -1, sort = -1, user = -2;
+    std::unordered_map<std::string, int> index;
+    bool allValid = false;
+    std::vector<int> all;
+    std::map<std::pair<std::string, int>, std::vector<int>> groupView;
+} vcache;
+ViewCache& Views() {
+    size_t members = 0;
+    for (const Group& g : cfg.groups) members += g.members.size();
+    ViewCache& c = vcache;
+    if (c.at != now || c.data != games.data() || c.n != games.size() || c.groups != cfg.groups.size() || c.members != members ||
+        c.rev != viewRev || c.sort != cfg.allSort || c.user != cfg.currentUser) {
+        c.at = now;
+        c.data = games.data();
+        c.n = games.size();
+        c.groups = cfg.groups.size();
+        c.members = members;
+        c.rev = viewRev;
+        c.sort = cfg.allSort;
+        c.user = cfg.currentUser;
+        c.index.clear();
+        for (size_t i = 0; i < games.size(); i++) c.index.emplace(games[i].id, static_cast<int>(i));
+        c.allValid = false;
+        c.groupView.clear();
+    }
+    return c;
+}
+
 std::vector<int> AllOrder() {
-    std::vector<int> v(games.size());
-    for (size_t i = 0; i < v.size(); i++) v[i] = static_cast<int>(i);
-    return SortedView(std::move(v), cfg.allSort);
+    ViewCache& c = Views();
+    if (!c.allValid) {
+        std::vector<int> v(games.size());
+        for (size_t i = 0; i < v.size(); i++) v[i] = static_cast<int>(i);
+        c.all = SortedView(std::move(v), cfg.allSort);
+        c.allValid = true;
+    }
+    return c.all;
 }
 
 int GameIndex(const std::string& id) {
-    for (size_t i = 0; i < games.size(); i++)
-        if (games[i].id == id) return static_cast<int>(i);
-    return -1;
+    const ViewCache& c = Views();
+    auto it = c.index.find(id);
+    return it == c.index.end() ? -1 : it->second;
 }
 
+std::string NewGroupId();
 Group* FindGroup(const std::string& id) {
     for (Group& g : cfg.groups)
         if (g.id == id) return &g;
@@ -4062,12 +4105,18 @@ Group* FindGroup(const std::string& id) {
 // A group's members that the library has (one that is not found, its folder
 // offline, is kept but not shown), in one of the four orders.
 std::vector<int> GroupView(const Group& g, int sort) {
+    ViewCache& c = Views();
+    const auto key = std::make_pair(g.id, sort);
+    auto it = c.groupView.find(key);
+    if (it != c.groupView.end()) return it->second;
     std::vector<int> v;
     for (const std::string& id : g.members) {
         const int i = GameIndex(id);
         if (i >= 0) v.push_back(i);
     }
-    return SortedView(std::move(v), sort);
+    v = SortedView(std::move(v), sort);
+    c.groupView[key] = v;
+    return v;
 }
 
 std::wstring GroupCountText(const Group& g) {
@@ -4189,7 +4238,7 @@ void CreateGroup() {
 // those ticked (the ones still ticked in their order, then the new ones, and
 // any member the library does not have now kept as it was).
 void GroupPickConfirm() {
-    if (gpick.group.empty() && gpick.picked.empty()) {
+    if (gpick.picked.empty()) {
         PlaySfx(Sfx::Bump);
         Info(L"Selecciona al menos un programa.");
         return;
@@ -4198,7 +4247,7 @@ void GroupPickConfirm() {
     if (gpick.group.empty()) {
         if (static_cast<int>(cfg.groups.size()) < kMaxGroups) {
             Group g;
-            g.id = "g" + std::to_string(cfg.groupSeq++);
+            g.id = NewGroupId();
             g.created = NowIso();
             g.name = gpick.name;
             g.members = gpick.picked;
@@ -4214,6 +4263,7 @@ void GroupPickConfirm() {
         if (static_cast<int>(members.size()) > kMaxGroupTitles) members.resize(kMaxGroupTitles);
         g->members = std::move(members);
     }
+    viewRev++;
     SaveConfig();
     Pop();
 }
@@ -4249,10 +4299,29 @@ void GroupPickToggle(const std::string& id) {
     PlaySfx(Sfx::Ok);
 }
 
+// A new group's id: the next number, never one in use (see LoadConfig).
+std::string NewGroupId() {
+    for (;;) {
+        if (cfg.groupSeq < 1 || cfg.groupSeq >= kGroupSeqMax) cfg.groupSeq = 1;
+        std::string id = "g" + std::to_string(cfg.groupSeq++);
+        if (!FindGroup(id)) return id;
+    }
+}
+
 void DeleteGroup(const std::string& id) {
-    for (size_t i = 0; i < cfg.groups.size(); i++)
-        if (cfg.groups[i].id == id) cfg.groups.erase(cfg.groups.begin() + i);
+    cfg.groups.erase(std::remove_if(cfg.groups.begin(), cfg.groups.end(), [&](const Group& g) { return g.id == id; }),
+                     cfg.groups.end());
+    viewRev++;
     SaveConfig();
+    // The deleted group's grid is closed, wherever it is on the stack.
+    if (curGroup == id) {
+        if (stack.back() == Scr::Group) Pop();
+        else {
+            auto it = std::find(stack.begin(), stack.end(), Scr::Group);
+            if (it != stack.end() && it != stack.begin()) stack.erase(it);
+        }
+    }
+    groupsSel = (std::min)(groupsSel, static_cast<int>(cfg.groups.size()));
 }
 
 // A group's options: its software, its name, or the group itself.
@@ -4275,7 +4344,6 @@ void GroupOptions(const std::string& id) {
             Ask(L"¿Borrar este grupo?\nLos programas no se borran.", {L"Cancelar", L"Borrar"}, [id](int b) {
                 if (b != 1) return;
                 DeleteGroup(id);
-                if (stack.back() == Scr::Group && curGroup == id) Pop();
             });
     });
 }
@@ -4298,7 +4366,7 @@ void AddToGroupMenu(const std::string& gameId, int sel = 0) {
             }
             GroupAskName(L"", [gameId](const std::wstring& name) {
                 Group g;
-                g.id = "g" + std::to_string(cfg.groupSeq++);
+                g.id = NewGroupId();
                 g.created = NowIso();
                 g.name = name;
                 g.members = {gameId};
@@ -4315,6 +4383,7 @@ void AddToGroupMenu(const std::string& gameId, int sel = 0) {
             Info(L"Un grupo puede tener hasta 200 programas.");
             return;
         } else g.members.push_back(gameId);
+        viewRev++;
         SaveConfig();
         AddToGroupMenu(gameId, i);
     });
@@ -4334,6 +4403,9 @@ void OpenSortMenu(Scr s) {
         else {
             cfg.allSort = i;
             SaveConfig();
+        }
+        viewRev++;
+        {
         }
         const std::vector<int> after = GridOrder(s);
         for (size_t k = 0; k < after.size(); k++)

@@ -204,5 +204,36 @@ for s in 1 2; do
     expect "style $s: the order's label opens the orders" "$(q "c['allSort']")" "2"
 done
 
+echo "11. configs edited by hand, limits"
+seed "{'menuStyle': 1, 'groups': [{'id': 'g1', 'name': 'Uno', 'members': ['$ALPHA']}, {'id': 'g1', 'name': 'Copia', 'members': ['$ECHO']}], 'groupSeq': 2}"
+run group-opts 90 "DOWN@20,DOWN@25,A@30,A@50"
+expect "a second group with the same id is dropped; deleting leaves none" "$(q "[g['name'] for g in c['groups']]")" "[]"
+seed "{'menuStyle': 1, 'allSort': 0, 'groups': [{'id': 'g7', 'name': '   ', 'members': ['$FOX']}, {'id': 'g8', 'name': 'Un nombre mucho mas largo que veinte', 'members': ['$FOX']}], 'groupSeq': 9}"
+run opts-addgroup 60 "DOWN@20,A@30"
+expect "an empty name becomes Grupo, a long one is cut to 20" "$(q "[g['name'] for g in c['groups']]")" "['Grupo', 'Un nombre mucho mas ']"
+seed "{'menuStyle': 1, 'allSort': 0, 'groups': [{'id': 'g2147483647', 'name': 'Big', 'members': ['$FOX']}, {'id': 'g1', 'name': 'One', 'members': ['$FOX']}], 'groupSeq': 9999999999}"
+run opts-addgroup 90 "A@20,$(typed Nuevo 30)"
+expect "a huge id or counter does not overflow; the new id is not in use" "$(q "[g['id'] for g in c['groups']]")" "['g2147483647', 'g1', 'g2']"
+expect "the counter saved is sane" "$(q "c['groupSeq']")" "3"
+seed "{'menuStyle': 1, 'allSort': 2, $GRP}"
+# title order: alpha, Bravo, Charlie, Delta, Echo, Foxtrot; Uno has alpha, Delta, Foxtrot: all three unticked
+run group-pick 120 "A@20,RIGHT@30,RIGHT@35,RIGHT@40,A@45,RIGHT@50,RIGHT@55,A@60,PLUS@75"
+expect "an existing group cannot be left with no software" "$(q "','.join(name(i) for i in c['groups'][0]['members'])")" "Foxtrot,alpha,Delta"
+
+echo "12. every new string has an English line"
+for st in all groups group-view group-pick group-opts opts-addgroup groups-empty; do
+    for s in 1 2; do
+        seed "{'menuStyle': $s, 'console': {'system.language': 'USen'}, $GRP}"
+        rm -f "$T/miss.txt"
+        NSWHOME_LANGMISS="$(W "$T/miss.txt")" run $st 60 "X@30"
+        # (blank lines and the stand-in dumps' publisher are not menu text)
+        python -c "import sys,os
+p=sys.argv[1]
+b=open(p,'rb').read() if os.path.exists(p) else b''
+t=b.decode('utf-16') if b[:2] in (b'\xff\xfe',b'\xfe\xff') else b.decode('utf-8','replace')
+open(sys.argv[2],'w',encoding='utf-8').write(''.join(l.strip()+'\n' for l in t.splitlines() if l.strip() and l.strip(' |')!='Atlus'))" "$(W "$T/miss.txt")" "$(W "$T/miss2.txt")"
+        if [ -s "$T/miss2.txt" ]; then bad "style $s $st: untranslated: $(tr '\n' '|' < "$T/miss2.txt")"; else ok "style $s $st: nothing untranslated"; fi
+    done
+done
 echo "$fails failure(s); pictures in $T/shots"
 exit $((fails > 0))
