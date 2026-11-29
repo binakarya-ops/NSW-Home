@@ -1667,8 +1667,13 @@ void DrawPackNumeral(wchar_t ch, float cx, float w = 16.0f) {
 bool PcBatteryShown();
 void PcLogError(const std::string& gameId, const std::string& code);
 
+// Set by the quick power panel: the status bar over it is drawn lighter
+// (rec_1129b 2:52, f010314 -> f010315: 211 -> 235).
+bool statusLift = false;
+
 void DrawStatus() {
     Theme T = Th();
+    if (statusLift) T.text = rgb(0xEBE9EA);
     SYSTEMTIME st;
     GetLocalTime(&st);
     wchar_t tb[16];
@@ -17615,6 +17620,7 @@ void CloseDialog(int result) {
 //            0.89 0.72 0.55 0.39 0.25 0.13 0.04 0 left (170.0 s + 54..61).
 // The two rows' wording is 1.16 times the note's (258 px for "Modo de espera").
 constexpr float kQuickRowSize = kDlgMainSize * 1.16f;
+bool QuickButton(Btn b);
 void DrawQuick() {
     if (!quickPanel.open) return;
     float left = 1;
@@ -17633,9 +17639,22 @@ void DrawQuick() {
     auto X = [&](float px) { return R - (1920 - px) / 1.5f; };
     PushLayer(left);
     Rect(X(1196), 0, R - X(1196), H, rgb(0x000000, 0.86f));
-    DrawStatus();
+    {
+        // The panel is black in every theme: its status bar stays light.
+        const bool dark = cfg.dark;
+        cfg.dark = true;
+        statusLift = true;
+        DrawStatus();
+        statusLift = false;
+        cfg.dark = dark;
+    }
     const float cx = X(1225), cy = Px(184), cw = Px(633), ch = Px(109);
     Rect(cx, cy, cw, ch, rgb(0x000000));
+    if (quickPanel.closeAt < 0) {
+        // Mouse / touch: the row goes to sleep, anywhere else closes the panel.
+        AddHit(0, 0, ScreenR(), H, [] { QuickButton(Btn::B); });
+        AddHit(cx, cy, cw, ch, [] { QuickButton(Btn::A); });
+    }
     SysIcon(6, X(1287), Px(237.5f), rgb(0xEBE9EA));
     CapText(lang::Tr(L"Modo de espera"), X(1346), Px(239), Px(500), kQuickRowSize, rgb(0xEBE9EA));
     if (FramesSince(quickPanel.openAt) >= 0.5f && quickPanel.closeAt < 0) Cursor(cx - Px(3), cy - Px(3), cw + Px(6), ch + Px(6), 6.0f);
@@ -20419,6 +20438,10 @@ void SwitchFrame() {
 
 void OnHomePressed() {
     if (A11yHome()) return; // the first of two presses, or the second: the zoom's
+    if (quickPanel.open) { // HOME closes the quick power panel, nothing else
+        QuickButton(Btn::B);
+        return;
+    }
     // Nothing to go back from yet; once the emulator's window is up, Home
     // takes the launch screen away (main.cpp, DropLaunchScreen).
     if (LaunchCovering()) {
