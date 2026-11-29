@@ -1,14 +1,18 @@
 """Cut the menu icons out of YOUR OWN capture of YOUR OWN console into a local
 icon pack that NSW-Home loads if present.
 
-The pack is written to %APPDATA%\\NSW-Home\\pack and stays on this PC: it is not
-part of NSW-Home and must not be committed or redistributed. Without a pack,
-NSW-Home draws its own icons.
+The pack is written to %NSWHOME_DATA%\\pack (or %APPDATA%\\NSW-Home\\pack when
+that variable is unset) and stays on this PC: it is not part of NSW-Home and
+must not be committed or redistributed. Without a pack, NSW-Home draws its own
+icons.
 
-Usage:  python make_icon_pack.py <recording.mp4> [--dark SECONDS] [--light SECONDS]
+Usage:  python make_icon_pack.py <recording.mp4> [--dark SECONDS] [--light SECONDS] [--pads SECONDS]
 
 --dark / --light are timestamps of a frame showing the HOME menu in that theme
 with the cursor on a game (so no system button is highlighted).
+--pads is a moment with the Controllers page up in the dark theme, a Pro
+Controller first and a pair of Joy-Con second under "Controllers" (83.25 in
+walkthrough.mp4): their pictures become pads_pro_d and pads_jc_d.
 Needs ffmpeg on PATH and Pillow.
 """
 import argparse
@@ -30,6 +34,10 @@ PAD_BOX = (46, 654, 114, 708)
 # Status row icons, in layout units (x0, y0, x1, y1).
 WIFI_BOX = (1066.67, 60, 1106.67, 90)
 BATT_BOX = (1192, 61.33, 1237.33, 90.67)
+# The Controllers page's pictures: 100 x 80 units round the first two pads'
+# centres (ui.cpp DrawPadsS2: 199.33 + 152 per pad, 523).
+PADS_BOXES = (("pads_pro", 199.33), ("pads_jc", 351.33))
+PADS_Y, PADS_HALF_W, PADS_HALF_H = 523.0, 50.0, 40.0
 
 
 def grab(video, seconds, out):
@@ -125,11 +133,14 @@ def main():
                     help="timestamp of the black loading screen shown while a game starts")
     ap.add_argument("--loading-anim", type=float,
                     help="timestamp where the loading mark starts to appear (animated, 36 frames)")
+    ap.add_argument("--pads", type=float,
+                    help="timestamp of the Controllers page (dark) with a Pro Controller and a Joy-Con pair")
     args = ap.parse_args()
-    if all(v is None for v in (args.dark, args.light, args.loading, args.loading_anim)):
-        sys.exit("give at least one of --dark, --light, --loading, --loading-anim")
+    if all(v is None for v in (args.dark, args.light, args.loading, args.loading_anim, args.pads)):
+        sys.exit("give at least one of --dark, --light, --loading, --loading-anim, --pads")
 
-    out_dir = os.path.join(os.environ["APPDATA"], "NSW-Home", "pack")
+    base = os.environ.get("NSWHOME_DATA") or os.path.join(os.environ["APPDATA"], "NSW-Home")
+    out_dir = os.path.join(base, "pack")
     os.makedirs(out_dir, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         for tag, seconds in (("d", args.dark), ("l", args.light)):
@@ -151,6 +162,13 @@ def main():
             for i in range(36):
                 frame = Image.open(pattern % i).convert("RGB")
                 color_to_alpha(frame, (0, 0, 0), floor=0.04).save(os.path.join(out_dir, "load_%02d.png" % i))
+        if args.pads is not None:
+            frame = grab(args.video, args.pads, os.path.join(tmp, "pads.png"))
+            for name, x in PADS_BOXES:
+                box = (x - PADS_HALF_W, PADS_Y - PADS_HALF_H, x + PADS_HALF_W, PADS_Y + PADS_HALF_H)
+                crop = frame.crop(tuple(round(v * SCALE) for v in box))
+                bg = median_color(crop, (0, 0, 8, 8))
+                color_to_alpha(crop, bg, floor=0.04).save(os.path.join(out_dir, name + "_d.png"))
     print("pack written to", out_dir)
 
 
