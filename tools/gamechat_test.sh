@@ -53,8 +53,13 @@ PY
 # press: GameChat's button pressed; debug.log and say.log (the message shown) kept.
 press() {
     rm -f "$T/data/debug.log" "$T/say.log"
-    NSWHOME_A11Y_LOG="$(W "$T/say.log")" nsw "$EXE" --no-setup --log --shotseq "a11y:tts=on:gamechat-go" "" 150 "A@4" >/dev/null 2>&1 || bad "press: exit $?"
+    NSWHOME_A11Y_LOG="$(W "$T/say.log")" nsw "$EXE" --no-setup --log --shotseq "a11y:tts=on:gamechat-go" "" 150 "A@4,STATE@140" >/dev/null 2>&1 || bad "press: exit $?"
     touch "$T/data/debug.log" "$T/say.log"
+}
+# said <what> <text>: the message shown, read from the screen reader's log where there is one
+# (Windows); elsewhere only that a message is open (the --log "state:" line, from a STATE step).
+said() {
+    if [ -n "$WINDIR" ]; then has "$1" "$T/say.log" "$2"; else has "$1 (a message is open)" "$T/data/debug.log" "dialog=1"; fi
 }
 typed() { "$PY" -c "import sys; s=sys.argv[1]; print(','.join('CHAR:%s@%d' % (ch, 4 + 2 * i) for i, ch in enumerate(s)) + ',ENTER@%d' % (8 + 2 * len(s)))" "$1"; }
 
@@ -63,6 +68,7 @@ seed "{}"
 press
 has "opens OBS Studio" "$T/data/debug.log" "would open OBS Studio"
 hasnt "nothing else" "$T/data/debug.log" "would run:"
+hasnt "no message" "$T/data/debug.log" "dialog=1"
 hasnt "no GameChat key written" "$CFG" "dockside.gamechat"
 
 echo "2. a program of the user's, with its launch options"
@@ -81,7 +87,7 @@ echo "4. a chosen program that is gone: a message, nothing run"
 seed "{'dockside.gamechat': 'program', 'dockside.gamechat_exe': prog + '.gone', 'dockside.gamechat_args': ''}"
 press
 hasnt "nothing run" "$T/data/debug.log" "would run:"
-has "the message" "$T/say.log" "No se encuentra el programa elegido para GameChat."
+said "the message" "No se encuentra el programa elegido para GameChat."
 
 echo "5. the link's entry"
 seed "{}"
@@ -91,11 +97,11 @@ seed "{}"
 nsw "$EXE" --no-setup --shotseq gamechat-url "" 200 "$(typed 'discord://invite/xyz')" >/dev/null 2>&1 || bad "entry: exit $?"
 expect "an app's own link is kept" "$(q "c['console'].get('dockside.gamechat_url')")" "discord://invite/xyz"
 seed "{}"
-rm -f "$T/say.log"
-NSWHOME_A11Y_LOG="$(W "$T/say.log")" nsw "$EXE" --no-setup --shotseq "a11y:tts=on:gamechat-url" "" 200 "$(typed 'hola')" >/dev/null 2>&1 || bad "entry: exit $?"
-touch "$T/say.log"
+rm -f "$T/say.log" "$T/data/debug.log"
+NSWHOME_A11Y_LOG="$(W "$T/say.log")" nsw "$EXE" --no-setup --log --shotseq "a11y:tts=on:gamechat-url" "" 200 "$(typed 'hola'),STATE@190" >/dev/null 2>&1 || bad "entry: exit $?"
+touch "$T/say.log" "$T/data/debug.log"
 expect "not a link: nothing chosen" "$(q "c.get('console', {}).get('dockside.gamechat')")" "None"
-has "and it says so" "$T/say.log" "Eso no es un enlace."
+said "and it says so" "Eso no es un enlace."
 
 echo "6. the program's launch options entry"
 seed "{'dockside.gamechat': 'program', 'dockside.gamechat_exe': prog}"

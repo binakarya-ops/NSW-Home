@@ -1466,6 +1466,12 @@ static void RunStep(std::wstring what) {
         std::string id = runningId; // the running game ended
         runningId.clear();
         ui::OnGameExit(id, false);
+    } else if (what == L"STATE") {
+        Log("state: %s", ui::DebugState().c_str()); // (--log) for the tests, as on Windows
+    } else if (what.size() == 6 && what.compare(0, 5, L"CHAR:") == 0) {
+        if (ui::WantsText()) ui::OnChar(what[5]); // that key on the keyboard, as on Windows
+    } else if (what == L"BKSP") {
+        if (ui::WantsText()) ui::OnChar(L'\b');
     } else if (ui::WantsText()) {
         // The keyboard while a text box is open: one letter, accept, cancel.
         if (what == L"TYPE") ui::OnChar(L'x');
