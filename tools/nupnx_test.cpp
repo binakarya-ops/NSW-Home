@@ -14,6 +14,9 @@
 //       Reads every file of the folder. Nothing is expected of what they give, only that each
 //       call comes back, soon, and that the program never holds much memory; prints how many
 //       there were, the slowest and the most memory held.
+//   nupnx_test big <file>
+//       Reads one file (the big/ ones of make_fake_nupnx.py, whose fields ask for a lot) and
+//       prints what it gives, the seconds it took and the most memory held.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -196,6 +199,17 @@ static int Fuzz(const fs::path& dir) {
     return slowest < 1.0 && peak < 200 ? 0 : 1;
 }
 
+// One large file, read once in Spanish by a process of its own: what Read gives, the seconds it
+// took and the most memory the process held, "<line> | <seconds> | <MB>".
+static int Big(const fs::path& file) {
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+    const std::string line = Line(file, nsw::LanguageOrder(nsw::LanguageIndex("Spanish")));
+    const double secs = std::chrono::duration<double>(clock::now() - t0).count();
+    printf("%s | %.2f | %d\n", line.c_str(), secs, static_cast<int>(PeakMb() + 0.5));
+    return 0;
+}
+
 // ---- self: the smallest files, written here ---------------------------------------------------
 
 static void W16(std::vector<uint8_t>& b, size_t at, uint16_t v) {
@@ -371,6 +385,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && !strcmp(argv[1], "self")) return Self(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "read")) return Read(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "fuzz")) return Fuzz(argv[2]);
-    printf("usage: nupnx_test names | self <folder> | read <folder> | fuzz <folder>\n");
+    if (argc == 3 && !strcmp(argv[1], "big")) return Big(argv[2]);
+    printf("usage: nupnx_test names | self <folder> | read <folder> | fuzz <folder> | big <file>\n");
     return 2;
 }

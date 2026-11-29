@@ -19,7 +19,8 @@ struct Fail {
 [[noreturn]] void fail(const char* code) { throw Fail{code}; }
 
 // The most that is ever held of a file at once, whatever its fields say.
-constexpr uint64_t kMaxMeta = 64ull << 20;     // one NUP metadata block
+constexpr uint64_t kMaxMeta = 16ull << 20;     // one NUP metadata block (a NACP, an NPDM, a few icons)
+constexpr uint64_t kMaxToc = 128ull << 20;     // a NUP table of contents (some 1.5 million files)
 constexpr uint64_t kMaxIcon = 16ull << 20;     // one icon
 constexpr uint64_t kMaxCatalog = 16ull << 20;  // the NX Catalog (its specification's own limit)
 constexpr uint32_t kMaxPackages = 65536;       // NUP package records
@@ -476,9 +477,13 @@ struct MetaBlock {
 // so at once; so does, at the end of a block read whole, a first record of type 7 that does not
 // have a build id's 32 bytes (in such a block it is the source dump's name). Every type up to 9
 // is then read as one more.
+//
+// Only the first record of each type up to 10 is kept, in the block's order (all that is ever
+// asked for), so that a block of millions of empty records holds no more than eleven.
 void ParseMeta(MetaBlock& m) {
     const std::vector<uint8_t>& b = m.bytes;
     bool zero = false, whole = true;
+    bool kept[11] = {};
     size_t pos = 0;
     while (pos + 8 <= b.size()) {
         const uint16_t type = rd16(&b[pos]);
@@ -488,7 +493,10 @@ void ParseMeta(MetaBlock& m) {
             break;
         }
         if (type == 0) zero = true;
-        m.recs.push_back({type, pos + 8, size});
+        if (type <= 10 && !kept[type]) {
+            kept[type] = true;
+            m.recs.push_back({type, pos + 8, size});
+        }
         pos += 8 + static_cast<size_t>(size);
     }
     const Tlv* seven = m.first(7);
@@ -532,6 +540,7 @@ void ReadNup(Src& s, Raw& raw, Info& info) {
     const uint32_t count = rd32(sb + 0x48);
     if (rd32(sb + 0x4c) != 0) fail("UNSUPPORTED");  // flags: none defined, an unknown one refuses
     if (headerSize < 0x80 || tocOff != headerSize || fileSize != s.size() || !s.has(tocOff, tocSize)) fail("BAD_FORMAT");
+    if (tocSize > kMaxToc) fail("UNSUPPORTED");  // not hashed through, however large the file
     if (blobOff % 16 || blobOff < tocOff + tocSize || blobOff > s.size()) fail("BAD_FORMAT");
     if (count < 1) fail("BAD_FORMAT");
     if (count > kMaxPackages) fail("UNSUPPORTED");
@@ -541,6 +550,8 @@ void ReadNup(Src& s, Raw& raw, Info& info) {
     // The table of contents (its §3): only its head and the package records are kept; the rest
     // (every folder and file of the game) goes through the hash in pieces and is let go.
     std::vector<uint8_t> head = s.read(tocOff, headLen, headLen);
+    // (A head that is no table of contents is refused before the rest is hashed.)
+    if (std::memcmp(head.data(), "TOC\x01", 4) || rd32(&head[4]) != count) fail("BAD_FORMAT");
     {
         Hasher h;
         h.update(head.data(), head.size());
@@ -555,7 +566,6 @@ void ReadNup(Src& s, Raw& raw, Info& info) {
         h.finish(sum);
         if (std::memcmp(sum, sb + 0x18, 32)) fail("BAD_FORMAT");
     }
-    if (std::memcmp(head.data(), "TOC\x01", 4) || rd32(&head[4]) != count) fail("BAD_FORMAT");
 
     struct Pkg {
         uint64_t id = 0, metaOff = 0;
@@ -599,11 +609,17 @@ void ReadNup(Src& s, Raw& raw, Info& info) {
     // from the game's).
     info.id = pkgs[static_cast<size_t>(base >= 0 ? base : firstUpdate >= 0 ? firstUpdate : 0)].id;
 
-    // Metadata blocks: at most a few are read, each no larger than kMaxMeta.
+    // Metadata blocks: at most a few are read, each no larger than kMaxMeta, and two at most
+    // held at once. A block that overlaps one read already is not read (its §6.1.2: regions
+    // do not overlap), so one block named by every package is read once.
     int loads = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> done;  // the ranges read
     auto load = [&](int index, MetaBlock& m) {
         const Pkg& p = pkgs[static_cast<size_t>(index)];
         if (!p.metaOff || !p.metaSize || p.metaSize > kMaxMeta || !s.has(p.metaOff, p.metaSize) || loads >= 8) return false;
+        for (const auto& r : done)
+            if (p.metaOff < r.first + r.second && r.first < p.metaOff + p.metaSize) return false;
+        done.push_back({p.metaOff, p.metaSize});
         loads++;
         try {
             m.bytes = s.read(p.metaOff, p.metaSize, kMaxMeta);
