@@ -2802,6 +2802,99 @@ void AskShopUrl(bool thenOpen) {
     };
 }
 
+// What the bar's GameChat button opens (Settings > NSW-Home): OBS Studio when
+// nothing was chosen (console "dockside.gamechat" absent, as in every older
+// config), "program" a program of the user's with its words for the command
+// line, "url" a web page or an app's link (a Discord invite...).
+void AskArgs(const std::wstring& title, const std::wstring& text, std::function<void(const std::wstring&)> done);
+std::wstring GameChatValue() {
+    const std::string kind = Cos("dockside.gamechat", "");
+    if (kind == "program") {
+        std::wstring exe = Widen(Cos("dockside.gamechat_exe", ""));
+        const size_t cut = exe.find_last_of(L"\\/");
+        if (cut != std::wstring::npos) exe = exe.substr(cut + 1);
+        lang::Ignore(exe);
+        return exe;
+    }
+    if (kind == "url") {
+        std::wstring url = Widen(Cos("dockside.gamechat_url", ""));
+        lang::Ignore(url);
+        return url;
+    }
+    return L"OBS Studio";
+}
+void OpenGameChat() {
+    const std::string kind = Cos("dockside.gamechat", "");
+    if (kind == "program") {
+        const int r = OpenProgram(Widen(Cos("dockside.gamechat_exe", "")), Widen(Cos("dockside.gamechat_args", "")));
+        if (r == 0) Info(L"No se encuentra el programa elegido para GameChat.\nElige otro en Configuración > NSW-Home.");
+        else if (r < 0) Info(L"No se ha podido abrir el programa elegido para GameChat.");
+        return;
+    }
+    if (kind == "url") {
+        if (!OpenUrl(Widen(Cos("dockside.gamechat_url", "")))) Info(L"No se ha podido abrir el navegador.");
+        return;
+    }
+    const int r = OpenObs();
+    if (r == 0)
+        Info(L"Para usar GameChat, instala OBS Studio.\n"
+             L"NSW-Home lo abrirá desde aquí cuando esté en este PC.");
+    else if (r < 0)
+        Info(L"No se ha podido abrir OBS Studio.");
+}
+// A link for GameChat, typed: a web address gets https:// when it has none;
+// an app's own link (discord://, steam://...) is kept as it is.
+void AskGameChatUrl() {
+    entry.Plain();
+    entry.open = true;
+    entry.max = 200;
+    entry.title = L"Enlace para GameChat";
+    entry.text = Widen(Cos("dockside.gamechat_url", ""));
+    lang::Ignore(entry.text);
+    entry.done = [](std::wstring s) {
+        while (!s.empty() && iswspace(s.back())) s.pop_back();
+        while (!s.empty() && iswspace(s.front())) s.erase(s.begin());
+        if (s.empty()) return; // nothing typed: the choice stays as it was
+        const size_t sep = s.find(L"://");
+        bool scheme = sep != std::wstring::npos && sep > 0;
+        for (size_t i = 0; scheme && i < sep; i++)
+            scheme = iswalpha(s[i]) || (i > 0 && (iswdigit(s[i]) || s[i] == L'+' || s[i] == L'-' || s[i] == L'.'));
+        if (s.find(L' ') != std::wstring::npos || (!scheme && (sep != std::wstring::npos || s.find(L'.') == std::wstring::npos))) {
+            Info(L"Eso no es un enlace.\nEscribe algo como discord.gg/ejemplo o www.ejemplo.com.");
+            return;
+        }
+        if (!scheme) s = L"https://" + s;
+        SetCos("dockside.gamechat_url", Narrow(s));
+        SetCos("dockside.gamechat", "url");
+    };
+}
+void AskGameChatArgs() {
+    AskArgs(L"Opciones de inicio del programa", Widen(Cos("dockside.gamechat_args", "")), [](const std::wstring& s) {
+        SetCos("dockside.gamechat_args", Narrow(s));
+    });
+}
+void ChooseGameChat() {
+    const std::string kind = Cos("dockside.gamechat", "");
+    const bool prog = kind == "program";
+    std::vector<std::wstring> items = {L"OBS Studio", L"Elegir programa…", L"Escribir un enlace…"};
+    if (prog) items.push_back(L"Opciones de inicio…");
+    Pick(L"GameChat abre", items, prog ? 1 : kind == "url" ? 2 : 0, [prog](int i) {
+        if (i == 0) {
+            SetCos("dockside.gamechat", "");
+        } else if (i == 1) {
+            const std::wstring exe = PickExe();
+            if (exe.empty()) return;
+            SetCos("dockside.gamechat_exe", Narrow(exe));
+            SetCos("dockside.gamechat_args", "");
+            SetCos("dockside.gamechat", "program");
+        } else if (i == 2) {
+            AskGameChatUrl();
+        } else if (i == 3 && prog) {
+            AskGameChatArgs();
+        }
+    });
+}
+
 // The library's folder, from the virtual game cards' screen (Y): a dialog,
 // since the choice list is only drawn on the list pages. Open it, or choose
 // another (it takes the first place; other folders stay, and are managed in
@@ -2903,14 +2996,8 @@ void SysAction(int i) {
     case 10: {
         // GameChat: talking, streaming and recording are OBS Studio's on a PC,
         // when it is installed.
-        auto open = [] {
-            const int r = OpenObs();
-            if (r == 0)
-                Info(L"Para usar GameChat, instala OBS Studio.\n"
-                     L"NSW-Home lo abrirá desde aquí cuando esté en este PC.");
-            else if (r < 0)
-                Info(L"No se ha podido abrir OBS Studio.");
-        };
+        // Or what the user chose for it instead (Settings > NSW-Home > GameChat).
+        auto open = [] { OpenGameChat(); };
         if (s2) StartDelay(21 * kFrame, open);
         else open();
         break;
@@ -12645,6 +12732,8 @@ std::vector<Row> NSWHomeRows() {
         const std::wstring url = Widen(Cos("dockside.shop_url", ""));
         rows.push_back(ValRow(L"Página de la tienda", url.empty() ? L"Sin elegir" : url, [] { AskShopUrl(false); }));
     }
+    if (!OnAndroid()) // [android] there the button keeps opening what it always has
+    rows.push_back(ValRow(L"GameChat abre", GameChatValue(), [] { ChooseGameChat(); }));
     rows.push_back(ActRow(L"Volver a ejecutar el asistente inicial", [] { OpenSetup(); }));
 
     rows.push_back(HeadRow(L"Emuladores"));
@@ -17219,6 +17308,19 @@ bool DebugOverlays(const std::wstring& full) {
             for (int i = 0; i < SysCount(); i++)
                 if (SysList()[i].action == 3) si = i;
         }
+        return true;
+    } else if (name == L"gamechat-go") {
+        // The cursor on the bar's GameChat button (second console's style), so
+        // that A at frame 0 presses it (tools/gamechat_test.sh).
+        homeRow = 2;
+        for (int i = 0; i < SysCount(); i++)
+            if (SysList()[i].action == 10) si = i;
+        return true;
+    } else if (name == L"gamechat-url") {
+        AskGameChatUrl(); // the link's entry, as Settings > NSW-Home > GameChat abre opens it
+        return true;
+    } else if (name == L"gamechat-args") {
+        AskGameChatArgs(); // the program's words, as "GameChat abre" > "Opciones de inicio…" asks them
         return true;
     } else if (name == L"pads-on") {
         debugPads = 0b0101; // players 1 and 3

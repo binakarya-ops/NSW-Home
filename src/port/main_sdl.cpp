@@ -1264,8 +1264,34 @@ bool OpenUrl(const std::wstring& url) {
     return true;
 #endif
 }
+int OpenProgram(const std::wstring& exe, const std::wstring& args) {
+    const std::string path = port::NativePath(exe);
+    struct stat st;
+    if (path.empty() || stat(path.c_str(), &st) != 0) return 0;
+#ifdef __APPLE__
+    const bool bundle = S_ISDIR(st.st_mode) && path.size() > 4 && path.compare(path.size() - 4, 4, ".app") == 0;
+#else
+    const bool bundle = false;
+#endif
+    if (!bundle && (S_ISDIR(st.st_mode) || !IsExecutableFile(path))) return 0;
+    std::vector<std::string> run;
+    if (bundle) run = {"/usr/bin/open", "-a", path, "--args"};
+    else run = {path};
+    for (std::string& a : port::SplitCommandLine(args)) run.push_back(std::move(a));
+    if (simulate) { // offscreen or scripted run: nothing may open on the desktop
+        std::string line;
+        for (const std::string& a : run) line += (line.empty() ? "" : " ") + a;
+        Log("would run: %s", line.c_str());
+        return 1;
+    }
+    RunDetached(run);
+    return 1;
+}
 int OpenObs() {
-    if (simulate) return 1;
+    if (simulate) {
+        Log("would open OBS Studio");
+        return 1;
+    }
 #ifdef __APPLE__
     if (!IsExecutableFile("/Applications/OBS.app/Contents/MacOS/OBS")) return 0;
     RunDetached({"/usr/bin/open", "-a", "OBS"});
