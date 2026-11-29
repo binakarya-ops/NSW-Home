@@ -9999,8 +9999,29 @@ void RemapButton(Btn b) {
 // Once a frame, whatever page is up: HOME held for a second on a pad opens the
 // remapping, when the console's "configuración de acceso rápido" row is on
 // (the console opens its quick settings that way; NSW-Home has no such panel).
+// The second console's quick settings (HOME held, rec_1129b 2:52, 3:56): a
+// panel down the right of the screen with "Modo de espera" and "Modo avión".
+// Drawn by DrawQuick, with the dialogs.
+struct QuickPanel {
+    bool open = false;
+    double closeAt = -1; // B / HOME: the panel fades from this frame on
+    double openAt = 0;
+} quickPanel;
+
+void OpenQuick() {
+    quickPanel.open = true;
+    quickPanel.closeAt = -1;
+    quickPanel.openAt = now;
+    PlaySfx(Sfx::Dialog);
+}
+
 void PadsFrame() {
-    if (!pads::TakeHomeHold() || Cos("accessibility.remap_quick", "off") != "on") return;
+    if (!pads::TakeHomeHold()) return;
+    if (Cos("accessibility.remap_quick", "off") != "on") {
+        // (NSW-Home's first style has no such panel: the hold does nothing there.)
+        if (S2() && stack.back() == Scr::Home && !trans.on && !dlg.open && !entry.open && !quickPanel.open) OpenQuick();
+        return;
+    }
     const Scr top = stack.back();
     if (trans.on || dlg.open || entry.open || top == Scr::Remap || top == Scr::Setup || top == Scr::Launch || top == Scr::Sleep ||
         top == Scr::Who || top == Scr::Viewer)
@@ -17459,6 +17480,9 @@ bool DebugOverlays(const std::wstring& full) {
     } else if (name == L"dlg-close" && !games.empty()) {
         Ask(L"¿Quieres cerrar el programa suspendido?\nSe perderán los datos no guardados.", {L"Cancelar", L"Cerrar"});
         dlg.iconGame = games[0].id;
+    } else if (name == L"qpanel") {
+        if (S2()) OpenQuick(); // the quick settings, as HOME held on the home menu (second style only)
+        return true;
     } else if (name == L"dlg-power") {
         homeRow = 2;
         si = SysCount() - 1; // the power button: A opens NSW-Home's three-choice dialog
@@ -17574,6 +17598,73 @@ void CloseDialog(int result) {
     dlg.done = nullptr;
     if (done) done(result);
     Touch();
+}
+
+// The quick settings panel, measured on rec_1129b (frames60\02-52, f010315
+// on; 1080p pixels):
+//   opening: all there on the first frame, no motion; the focus outline on
+//            the second.
+//   panel:   columns 1196 to the right edge, full height, black at 86 %
+//            (the page's 31 becomes 4). The status bar stays over it, bright.
+//   row:     "Modo de espera", black, cell 1225-1858 x 184-293 (its outline
+//            181-296); power mark centred on 1287,237; wording from 1346.
+//   below:   "Modo avión" from 1260 (grey 124: not available, the switch
+//            off, right end 1823) on row 344; a 1 px rule (143) on row 396
+//            from 1236 to 1847; the note from 1257, lines on 427 and 468.
+//   closing: everything fades, 8 frames after the press:
+//            0.89 0.72 0.55 0.39 0.25 0.13 0.04 0 left (170.0 s + 54..61).
+// The two rows' wording is 1.16 times the note's (258 px for "Modo de espera").
+constexpr float kQuickRowSize = kDlgMainSize * 1.16f;
+void DrawQuick() {
+    if (!quickPanel.open) return;
+    float left = 1;
+    if (quickPanel.closeAt >= 0) {
+        static const float fadeLeft[] = {1, 0.89f, 0.72f, 0.55f, 0.39f, 0.25f, 0.13f, 0.04f, 0};
+        float k = FramesSince(quickPanel.closeAt);
+        if (k >= 8) {
+            quickPanel.open = false;
+            return;
+        }
+        left = Lerp(fadeLeft, 9, (std::max)(0.0f, k + 1));
+    }
+    Touch();
+    hits.clear();
+    const float R = ScreenR();
+    auto X = [&](float px) { return R - (1920 - px) / 1.5f; };
+    PushLayer(left);
+    Rect(X(1196), 0, R - X(1196), H, rgb(0x000000, 0.86f));
+    DrawStatus();
+    const float cx = X(1225), cy = Px(184), cw = Px(633), ch = Px(109);
+    Rect(cx, cy, cw, ch, rgb(0x000000));
+    SysIcon(6, X(1287), Px(237.5f), rgb(0xEBE9EA));
+    CapText(lang::Tr(L"Modo de espera"), X(1346), Px(239), Px(500), kQuickRowSize, rgb(0xEBE9EA));
+    if (FramesSince(quickPanel.openAt) >= 0.5f && quickPanel.closeAt < 0) Cursor(cx - Px(3), cy - Px(3), cw + Px(6), ch + Px(6), 6.0f);
+    CapText(lang::Tr(L"Modo avión"), X(1260), Px(343), Px(400), kQuickRowSize, rgb(0x7C7A7C));
+    DrawSwitch(X(1824), Px(344), false, 0.5f);
+    HRule(X(1236), X(1848), Px(396), rgb(0x8F8E91));
+    const std::vector<std::wstring> note =
+        WrapText(L"Esta función no está disponible con la consola conectada al televisor.", kDlgMainSize, Px(600));
+    float mid = Px(427);
+    for (auto& l : note) {
+        CapText(l, X(1257), mid, Px(600), kDlgMainSize, rgb(0xA7A5A8));
+        mid += Px(41);
+    }
+    PopLayer();
+}
+
+// A, B, HOME while the panel is up. True when it took the press.
+bool QuickButton(Btn b) {
+    if (!quickPanel.open) return false;
+    if (quickPanel.closeAt >= 0) return true;
+    if (b == Btn::A) {
+        quickPanel.open = false;
+        PlaySfx(Sfx::Sleep);
+        Push(Scr::Sleep);
+    } else if (b == Btn::B || b == Btn::Home) {
+        PlaySfx(Sfx::Back);
+        quickPanel.closeAt = NextFrame();
+    }
+    return true;
 }
 
 void DrawDialogClassic(float dt) {
@@ -20046,12 +20137,15 @@ void DrawScreen(Scr s, float dt) {
     }
 }
 
+bool QuickButton(Btn b);
+void DrawQuick();
 void OnButtonImpl(Btn b) {
     if (PcInput()) return;
     Touch();
     if (A11yButton(b)) return;
     if (EntryButton(b)) return;
     if (entry.open || trans.on) return;
+    if (QuickButton(b)) return;
     if (b == Btn::A) StartPress();
     if (dlg.open) {
         DialogButton(b);
@@ -20183,6 +20277,7 @@ void Draw(double t, float dt) {
         hits.clear(); // a dialog blocks everything under it
         DrawDialog(dt);
     }
+    DrawQuick();
     if (entry.open) {
         hits.clear();
         DrawEntry();
