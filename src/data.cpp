@@ -968,12 +968,14 @@ bool DefaultAvatar(const User& u, size_t index) {
 //     "Jugador" for a user without a name, since an emulator's profile needs
 //     one) and follows the user's nickname and picture; while the user has no
 //     name, the name it already has is kept.
-// Entries are made in two ways only: for the first user, when the
+// Entries are made in three ways only: for the first user, when the
 // configuration is made from nothing or an emulator is added (LinkFirstUser:
 // the profile that emulator was last used with, so the saves made before
-// NSW-Home stay where the player finds them), and by AdoptProfile, which is
-// how an emulator's other profiles become users: when asked for, never by
-// themselves. Users of an install older than this rule have no entries and go
+// NSW-Home stay where the player finds them), by AdoptProfile, which is
+// how an emulator's other profiles become users, and by LinkUserProfile, which
+// points a user there already at one of them (or back at the user's own): when
+// asked for, never by themselves. No two users are the same profile of an
+// emulator. Users of an install older than this rule have no entries and go
 // on being the profile with their own id, kept up to date as before.
 // A profile no user is, is left exactly as it is; so is an entry's profile
 // when its user is removed here.
@@ -1607,6 +1609,60 @@ std::string AdoptProfile(const std::string& profileId) {
 std::string UserProfileId(const User& u, const std::string& emuId) {
     const EmuDef* e = FindEmu(emuId);
     return e ? ProfileOf(u, *e) : u.id;
+}
+
+std::vector<ProfileStore> ProfileStores(int idx) {
+    std::vector<ProfileStore> out;
+    if (idx < 0 || idx >= static_cast<int>(cfg.users.size())) return out;
+    const User& u = cfg.users[idx];
+    std::map<std::wstring, size_t> at;
+    for (const EmuDef* def : EmuDefs()) {
+        const EmuDef& e = *def;
+        if (!cfg.emulators.count(e.id) || NoFiles(e)) continue;
+        const auto had = at.find(Lower(ProfilesPath(e)));
+        if (had != at.end()) {
+            out[had->second].emus += std::wstring(L", ") + EmuName(e.id);
+            continue;
+        }
+        at[Lower(ProfilesPath(e))] = out.size();
+        ProfileStore s;
+        s.emu = e.id;
+        s.emus = EmuName(e.id);
+        if (Adopted(u, e)) s.linked = ProfileOf(u, e);
+        s.own = !ProfileTaken(u.id, e, idx);
+        for (const EmuProfile& p : ReadProfiles(e, EmuFiles(e))) {
+            if (p.id == s.linked) {
+                s.found = true;
+                s.name = p.name;
+            }
+            // (The one with the user's id is "the user's own", not one of the list.)
+            if (ProfileTaken(p.id, e, idx) || (p.id == u.id && s.linked != u.id)) continue;
+            s.free.push_back({p.id, p.name, {}});
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+std::string LinkUserProfile(int idx, const std::string& emuId, const std::string& profileId) {
+    const EmuDef* e = FindEmu(emuId);
+    if (!e || !cfg.emulators.count(emuId) || NoFiles(*e) || idx < 0 || idx >= static_cast<int>(cfg.users.size())) return "IO";
+    User& u = cfg.users[idx];
+    if (ProfileTaken(profileId.empty() ? u.id : profileId, *e, idx)) return "PROFILE_TAKEN";
+    if (!profileId.empty()) {
+        bool there = false;
+        for (const EmuProfile& p : ReadProfiles(*e, EmuFiles(*e))) there = there || p.id == profileId;
+        if (!there) return "NO_PROFILE";
+    }
+    for (const EmuDef* o : SameProfiles(*e)) {
+        if (profileId.empty()) u.emu.erase(o->id);
+        else u.emu[o->id] = profileId;
+    }
+    SaveConfig();
+    // One of the emulator's own is never written, so there is nothing to
+    // mirror; the user's own is made when missing and follows the user again.
+    // (The profile the user was before stays in the emulator's list either way.)
+    return profileId.empty() && !SyncProfiles() ? "IO" : "";
 }
 
 std::wstring AdoptedProfileName(int idx, const std::string& emuId) {

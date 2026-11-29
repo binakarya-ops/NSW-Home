@@ -5370,12 +5370,88 @@ void UserReport(const std::string& err) {
 void UserAdd() {
     UsersGuard([] { StartAddUser(nullptr); });
 }
+
+// Which of each emulator's profiles a user is (data.cpp: ProfileStores), for
+// the rows that say so: read from the emulators' files once a second at most.
+struct UserStoresNow {
+    double at = -100;
+    int user = -1;
+    std::vector<ProfileStore> list;
+} userStores;
+
+const std::vector<ProfileStore>& UserStores(int u) {
+    UserStoresNow& s = userStores;
+    if (s.user != u || now - s.at > 1 || now < s.at) {
+        s.at = now;
+        s.user = u;
+        s.list = ProfileStores(u);
+    }
+    return s.list;
+}
+
+std::wstring UserStoreLabel(const ProfileStore& s) {
+    return L"Perfil en " + s.emus;
+}
+
+// A profile's name in an emulator is the player's wording, and may be none.
+std::wstring ProfileLabel(const std::wstring& name, const std::string& id) {
+    const std::wstring label = name.empty() ? Widen(id.substr(0, 8)) : name;
+    lang::Name(label);
+    return label;
+}
+
+std::wstring UserStoreValue(const ProfileStore& s) {
+    if (s.linked.empty()) return L"El de NSW-Home";
+    return s.found ? ProfileLabel(s.name, s.linked) : std::wstring(L"No encontrado");
+}
+
+void UserLinkSet(int u, const std::string& emu, const std::string& profile) {
+    UsersGuard([u, &emu, &profile] {
+        UserReport(LinkUserProfile(u, emu, profile).empty() ? "" : "IO");
+        userStores.at = -100;
+    });
+}
+
+// The row's list: the profile NSW-Home keeps for the user, then the
+// emulator's own that no other user is. Only who the user is changes; a
+// profile of the emulator's is never written.
+void UserLinkPick(int u, size_t k) {
+    UsersGuard([u, k] {
+        const std::vector<ProfileStore> stores = ProfileStores(u);
+        if (k >= stores.size()) return;
+        const ProfileStore s = stores[k];
+        std::vector<std::wstring> items;
+        std::vector<std::string> ids;
+        int cur = -1;
+        if (s.own) {
+            if (s.linked.empty()) cur = 0;
+            items.push_back(L"El de NSW-Home");
+            ids.push_back({});
+        }
+        for (const FreeProfile& p : s.free) {
+            if (!s.linked.empty() && p.id == s.linked) cur = static_cast<int>(items.size());
+            items.push_back(ProfileLabel(p.name, p.id));
+            ids.push_back(p.id);
+        }
+        Pick(UserStoreLabel(s), items, cur, [u, s, ids, cur](int i) {
+            if (i >= 0 && i < static_cast<int>(ids.size()) && i != cur) UserLinkSet(u, s.emu, ids[i]);
+        });
+    });
+}
+
 // A on a user's tile: what can be changed about that user.
 void UserMenu(int u) {
     if (u < 0 || u >= static_cast<int>(cfg.users.size())) return;
     std::vector<std::wstring> items = {L"Cambiar apodo", L"Cambiar icono"};
+    for (const ProfileStore& s : ProfileStores(u)) items.push_back(UserStoreLabel(s) + L"  ·  " + UserStoreValue(s));
+    const int links = static_cast<int>(items.size()) - 2;
     if (cfg.users.size() > 1) items.push_back(L"Eliminar usuario");
-    Pick(UserLabel(u), items, -1, [u](int choice) {
+    Pick(UserLabel(u), items, -1, [u, links](int picked) {
+        if (picked >= 2 && picked < 2 + links) {
+            UserLinkPick(u, static_cast<size_t>(picked - 2));
+            return;
+        }
+        const int choice = picked < 2 ? picked : picked - links;
         UsersGuard([u, choice] {
             if (u >= static_cast<int>(cfg.users.size())) return;
             if (choice == 0) {
@@ -7034,7 +7110,7 @@ void A11yRead() {
     } else if (entry.open) {
         overlay = entry.title;
         item = entry.text;
-    } else if (picker.open && (top == Scr::Settings || top == Scr::Options || top == Scr::Setup)) {
+    } else if (picker.open && (top == Scr::Settings || top == Scr::Options || top == Scr::Setup || top == Scr::User)) {
         overlay = picker.title;
         if (picker.sel >= 0 && picker.sel < static_cast<int>(picker.items.size()))
             item = A11yJoin(picker.items[picker.sel], picker.sel == picker.cur ? L"seleccionado" : L"", L", ");
@@ -14041,6 +14117,14 @@ std::vector<URow> UserRows(const std::string& section, int u) {
     };
     auto nickname = [&] { item(L"Apodo", cfg.users[u].name, [u] { UserRename(u); }); };
     auto remove = [&] { item(L"Eliminar usuario", L"", [u] { UserDelete(u); }); };
+    // Not console rows: which profile of each emulator's the user is (one row
+    // for each list of profiles; the explanation under the last).
+    auto profiles = [&] {
+        const std::vector<ProfileStore>& stores = UserStores(u);
+        for (size_t k = 0; k < stores.size(); k++)
+            item(UserStoreLabel(stores[k]), UserStoreValue(stores[k]), [u, k] { UserLinkPick(u, k); },
+                 k + 1 < stores.size() ? L"" : L"El usuario juega con ese perfil del emulador y con sus datos de guardado. NSW-Home no cambia los perfiles que ya tenía el emulador.");
+    };
     auto ownCode = [&](const std::wstring& label) {
         URow r;
         r.kind = URow::Small;
@@ -14076,6 +14160,7 @@ std::vector<URow> UserRows(const std::string& section, int u) {
         item(L"Ajustar imagen", L"", [u] { UserReframe(u); });
         nickname();
         head(L"Usuario");
+        profiles();
         remove();
         return rows;
     }
@@ -14119,6 +14204,7 @@ std::vector<URow> UserRows(const std::string& section, int u) {
         // Not on the console's page (it deletes users from its settings):
         // kept under a heading of its own, after everything the console lists.
         head(L"NSW-Home");
+        profiles();
         remove();
     }
     return rows;
@@ -15228,6 +15314,10 @@ void PlainUserAct(int row) {
 }
 
 void UserButton(Btn b) {
+    if (picker.open) {
+        PickerButton(b);
+        return;
+    }
     if (uSub != USub::None) {
         UserSubButton(b);
         return;
@@ -15389,6 +15479,8 @@ void DrawUser() {
 //   user-row:<n>:<r>    section n with its row r focused (r counts every row of
 //                       a list section, headings included; one that cannot
 //                       take the cursor gives the next one that can)
+//   user-link:<k>       the profile's settings with the list of row k of "Perfil en ..." open
+//   user-link:<k>=<id>  ... with that profile chosen instead (none: NSW-Home's), be it in the list or not
 //   user-icon           the picture chooser
 //   user-new            the "new user" steps from the start
 //   user-plus           the HOME menu with the cursor on its "+"
@@ -15422,6 +15514,20 @@ bool DebugUser(const std::wstring& full) {
     } else if (name.rfind(L"user-row:", 0) == 0) {
         size_t colon = name.find(L':', 9);
         open(static_cast<int>(wcstol(name.c_str() + 9, nullptr, 10)), colon == std::wstring::npos ? 0 : static_cast<int>(wcstol(name.c_str() + colon + 1, nullptr, 10)), true);
+    } else if (name.rfind(L"user-link:", 0) == 0) {
+        const size_t k = static_cast<size_t>(wcstol(name.c_str() + 10, nullptr, 10));
+        const std::vector<USection> secs = UserSections();
+        const std::vector<ProfileStore> stores = ProfileStores(pageUser);
+        int sec = 0, row = 0;
+        for (size_t i = 0; i < secs.size(); i++)
+            if (secs[i].id == "user_settings") sec = static_cast<int>(i);
+        const std::vector<URow> rows = UserRows("user_settings", pageUser);
+        for (size_t i = 0; i < rows.size(); i++)
+            if (k < stores.size() && rows[i].label == UserStoreLabel(stores[k])) row = static_cast<int>(i);
+        open(sec, row, true);
+        const size_t eq = name.find(L'=');
+        if (eq == std::wstring::npos) UserLinkPick(pageUser, k);
+        else if (k < stores.size()) UserLinkSet(pageUser, stores[k].emu, Narrow(name.substr(eq + 1)));
     } else if (name == L"user-icon") {
         open(0, 0, false);
         uSub = USub::Icon;
@@ -17993,7 +18099,18 @@ void DrawScreen(Scr s, float dt) {
     case Scr::Album: DrawAlbum(dt); break;
     case Scr::Viewer: DrawViewer(); break;
     case Scr::Pads: DrawPads(); break;
-    case Scr::User: DrawUser(); break;
+    case Scr::User: {
+        // "Perfil en ...": the list of choices blocks the page under it and has the cursor.
+        const bool was = suppressCursor;
+        suppressCursor = was || picker.open;
+        DrawUser();
+        suppressCursor = was;
+        if (picker.open) {
+            hits.clear();
+            DrawPicker();
+        }
+        break;
+    }
     case Scr::Who: DrawWho(); break;
     case Scr::Launch: DrawLaunch(); break;
     case Scr::Sleep: DrawSleep(); break;
