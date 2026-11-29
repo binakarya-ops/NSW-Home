@@ -254,7 +254,7 @@ struct ProfileStore {
     std::string linked; // the profile of the emulator's own the user stands for; empty: the one NSW-Home keeps for them
     bool found = false; // ... and whether the list still has it,
     std::wstring name;  // and its name there
-    bool own = true;    // nobody else is the profile with the user's id: the user's own can be gone back to
+    bool own = true;    // the user's own can be chosen: nobody else is the profile with the user's id, nor does the user stand for that very one
     std::vector<FreeProfile> free; // the list's profiles the user may be: those no other user is (`emus` unused)
 };
 std::vector<ProfileStore> ProfileStores(int idx);
