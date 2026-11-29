@@ -35,6 +35,17 @@ expect "save data folder" "$(show "$S")" "open folder: $S"
 expect "missing folder: nearest above" "$(show "$R\bis\user\save\0000000000000002\x")" "open folder: $R\bis\user\save"
 F="$(W "$T/files/shot.jpg")"
 expect "a file is selected" "$(show "$F")" "select: $F"
+# A junction to a folder is a folder: opened itself, not its parent (review of #19).
+J="$(W "$T/appdata")\RyuLink"
+powershell -NoProfile -c "New-Item -ItemType Junction -Path '$J' -Target '$R' | Out-Null" >/dev/null 2>&1
+if [ -d "$T/appdata/RyuLink" ]; then
+    expect "junction folder" "$(show "$J")" "open folder: $J"
+else bad "junction could not be made"; fi
+# A relative path is taken from the current folder.
+EXEA="$(cd "$(dirname "$EXE")" && pwd)/$(basename "$EXE")"
+rel=$(cd "$T/appdata" && rm -f "$T/data/debug.log" && nsw "$EXEA" --no-setup --log --shot "showfolder:Ryujinx" "$(W "$T/seq/s.png")" >/dev/null 2>&1; opened)
+expect "relative folder" "$rel" "open folder: $R"
+cmd //c rmdir "$J" >/dev/null 2>&1
 
 echo "#20 news"
 CODES="JPja USen EUen EUfr USfr EUde EUit EUes USes CNzh TWzh KRko EUnl EUpt USpt EUru"

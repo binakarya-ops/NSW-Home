@@ -2244,21 +2244,28 @@ uint32_t WebGround() {
     return b(c.r) << 16 | b(c.g) << 8 | b(c.b);
 }
 
-// Opens the page for the bar's action 8 or 9 at `url`: false when there is no
-// web view on this system (the caller opens the browser instead).
-// `afterPress`: the bar button is playing its 21-frame reaction first.
 // A folder shown in the file manager: the folder itself, opened (#19: "explorer /select" showed
 // its parent with it selected). One not made yet opens the nearest folder above it that is
-// there, and says so; a file is shown selected in its folder (RevealFile).
+// there, and says so; a file is shown selected in its folder (RevealFile). Junctions and
+// symlinks to folders count as folders (followed), and a relative path is made absolute.
 void ShowFolder(const std::wstring& path) {
     std::wstring dir = path;
+    if (!dir.empty()) {
+        std::error_code aec;
+        const std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(dir), aec);
+        if (!aec) dir = abs.wstring();
+    }
+    auto isDir = [](const std::wstring& p) {
+        std::error_code ec;
+        return std::filesystem::is_directory(std::filesystem::path(p), ec);
+    };
     while (dir.size() > 1 && (dir.back() == L'\\' || dir.back() == L'/') && !(dir.size() == 3 && dir[1] == L':'))
         dir.pop_back();
     if (dir.empty()) {
         Info(L"No se ha podido abrir la carpeta.");
         return;
     }
-    if (!emudata::IsDir(dir)) {
+    if (!isDir(dir)) {
         std::error_code ec;
         if (std::filesystem::is_regular_file(std::filesystem::path(dir), ec)) {
             RevealFile(dir);
@@ -2278,7 +2285,7 @@ void ShowFolder(const std::wstring& path) {
                 break;
             }
             up = next;
-            if (emudata::IsDir(up)) break;
+            if (isDir(up)) break;
         }
         if (up.empty() || !OpenFolder(up)) {
             Info(L"No se ha podido abrir la carpeta.");
@@ -2290,6 +2297,9 @@ void ShowFolder(const std::wstring& path) {
     if (!OpenFolder(dir)) Info(L"No se ha podido abrir la carpeta.");
 }
 
+// Opens the page for the bar's action 8 or 9 at `url`: false when there is no
+// web view on this system (the caller opens the browser instead).
+// `afterPress`: the bar button is playing its 21-frame reaction first.
 bool WebGo(int action, const std::wstring& url, bool afterPress) {
     if (!web::Available() || url.empty()) return false;
     webp.snap.reset();
