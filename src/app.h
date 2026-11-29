@@ -97,6 +97,9 @@ struct PcGame {
     std::string id;
     std::wstring exe, name;
     std::wstring args; // extra words for its command line, put after the program's quoted path as typed (SetPcGameArgs)
+    // A Microsoft Store (packaged) app or game: its Application User Model ID
+    // ("<package family>!<app>"); `exe` is then "shell:AppsFolder\<aumid>". Windows only.
+    std::wstring aumid;
 };
 
 struct Config {
@@ -158,6 +161,7 @@ struct Game {
     std::string id; // title ID, "file:<path>" when it could not be read, or a PcGame's id
     bool pc = false; // a program of this system: started directly, no emulator (`file` is the program)
     std::wstring args; // pc: see PcGame
+    std::wstring aumid; // pc: a Store app's (see PcGame); `file` is then "shell:AppsFolder\<aumid>"
     std::string titleId;
     std::wstring name, publisher, version, file;
     // The title and publisher in every language the dump has them in (`lang`: the dump's own
@@ -210,6 +214,9 @@ void RenamePcGame(const std::string& id, const std::wstring& name);
 void SetPcGameArgs(const std::string& id, const std::wstring& args);
 std::string SetPcGameImage(const std::string& id, const std::wstring& imageFile);
 void RemovePcGame(const std::string& id);
+// A Microsoft Store app or game as a PC game, by its AUMID (see PcGame::aumid).
+// Returns "" or PC_EXISTS / PC_MISSING (an AUMID that is not one).
+std::string AddStoreGame(const std::wstring& aumid, const std::wstring& name);
 // Turns off the emulator's own start-up windows (log console, update check)
 // and makes it open at (screenX, screenY), i.e. behind the launch screen, so
 // nothing of it shows before the game does.
@@ -487,6 +494,26 @@ bool RequestCapture();
 // that is not empty, its own icon at the largest size it carries. Windows
 // only: elsewhere nothing is found and false is returned.
 bool ProgramInfo(const std::wstring& exe, std::wstring& name, const std::wstring& iconPng);
+// The installed Microsoft Store (packaged) apps, read only from the Start menu's
+// app list (shell:AppsFolder): name, AUMID, the package's largest square logo
+// file (may be empty) and whether it looks like a game (an Xbox/GDK game: a
+// MicrosoftGame.config in its package, installed under XboxGames, or the Xbox
+// game capabilities in its manifest). Games first, then by name. Windows only:
+// elsewhere empty. NSWHOME_FAKESTORE=<file> (tests): the list is read from that
+// file instead, one app per line: aumid<TAB>name<TAB>logo<TAB>0|1.
+struct StoreApp {
+    std::wstring aumid, name, logo;
+    bool game = false;
+};
+std::vector<StoreApp> ListStoreApps();
+bool StoreAppsSupported();
+// The app is installed for this user (its package is registered; with
+// NSWHOME_FAKESTORE: it is in that list). Read only.
+bool StoreAppInstalled(const std::wstring& aumid);
+// Writes a Store app's picture as a square PNG at `iconPng` (its logo, scaled to
+// at most 256 and put on the tiles' dark ground; else the shell's own image of
+// it). False when there is none.
+bool StoreAppIcon(const StoreApp& app, const std::wstring& iconPng);
 // Gamepad slots currently connected (XInput 0-3).
 std::vector<bool> ConnectedPads();
 

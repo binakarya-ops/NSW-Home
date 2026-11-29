@@ -12,6 +12,8 @@
 #include "update.h"
 #include "webview.h"
 #include <mmsystem.h>
+#include <appmodel.h>
+#include <tlhelp32.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shobjidl.h>
@@ -101,6 +103,73 @@ HWND gameHwnd = nullptr;    // the emulator's main window, once found
 // window of its own (RenderSurface): when that closes, the game is this again.
 HWND gameMainHwnd = nullptr;
 bool gamePc = false;        // what is running is a PC game, not an emulator (see "PC games" below)
+// A Microsoft Store app or game running: its package family. Its processes are the
+// game's (it has no job of ours), and a UWP app's window is the frame the shell's
+// ApplicationFrameHost draws around it (see GameWindowPid).
+std::wstring gameFamily;
+bool ProcessOfFamily(HANDLE h, const std::wstring& family) {
+    wchar_t buf[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    UINT32 len = ARRAYSIZE(buf);
+    return h && GetPackageFamilyName(h, &len, buf) == ERROR_SUCCESS && !_wcsicmp(buf, family.c_str());
+}
+// When a process was created (FILETIME ticks); 0 when it cannot be asked.
+ULONGLONG ProcessCreated(HANDLE h) {
+    FILETIME c, e, k, u;
+    if (!h || !GetProcessTimes(h, &c, &e, &k, &u)) return 0;
+    return static_cast<ULONGLONG>(c.dwHighDateTime) << 32 | c.dwLowDateTime;
+}
+// The Store game's processes: those of its package started with this launch (not
+// what of the package was already running, such as a background task), and what
+// they started even without a package (a GDK game's launcher starting the real
+// exe). Keyed by process number, with its creation time so a reused number is
+// not taken for the game.
+ULONGLONG storeLaunchFt = 0;
+std::map<DWORD, ULONGLONG> storePids;
+bool StoreProcessOurs(HANDLE h, DWORD pid, DWORD parent) {
+    if (!h || gameFamily.empty()) return false;
+    const ULONGLONG created = ProcessCreated(h);
+    if (auto it = storePids.find(pid); it != storePids.end()) return it->second == created;
+    if (!created || created + 20000000ULL < storeLaunchFt) return false; // older than the launch (2 s margin)
+    bool parentOurs = false;
+    if (auto it = storePids.find(parent); parent && it != storePids.end()) parentOurs = it->second <= created;
+    if (!parentOurs && !ProcessOfFamily(h, gameFamily)) return false;
+    storePids[pid] = created;
+    return true;
+}
+// Looks over the running processes for new ones of the Store game; with `end`,
+// ends every one of them (closing the game: a package may run several).
+void StoreRefresh(bool end) {
+    if (gameFamily.empty()) return;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    std::vector<PROCESSENTRY32W> all;
+    PROCESSENTRY32W e = {sizeof(e)};
+    for (BOOL more = Process32FirstW(snap, &e); more; more = Process32NextW(snap, &e))
+        if (e.th32ProcessID) all.push_back(e);
+    CloseHandle(snap);
+    for (int pass = 0; pass < 3; pass++) // children after their parents, whatever the order
+        for (const PROCESSENTRY32W& p : all) {
+            HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | (end ? PROCESS_TERMINATE : 0), FALSE,
+                                   p.th32ProcessID);
+            if (!h) continue;
+            if (StoreProcessOurs(h, p.th32ProcessID, p.th32ParentProcessID) && end && pass == 2 &&
+                WaitForSingleObject(h, 0) == WAIT_TIMEOUT) {
+                Log(L"closing the Store game: ending %lu (%s)", p.th32ProcessID, p.szExeFile);
+                TerminateProcess(h, 0);
+            }
+            CloseHandle(h);
+        }
+}
+// The process a window belongs to, as the game's windows are looked for: for a
+// running Store app, the frame of a UWP window counts as the app's own.
+DWORD GameWindowPid(HWND h) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    wchar_t cls[32];
+    if (!gameFamily.empty() && GetClassNameW(h, cls, ARRAYSIZE(cls)) && !wcscmp(cls, L"ApplicationFrameWindow"))
+        if (HWND core = FindWindowExW(h, nullptr, L"Windows.UI.Core.CoreWindow", nullptr)) GetWindowThreadProcessId(core, &pid);
+    return pid;
+}
 HWND PcWindow(bool hidden);
 // Invisible window that owns the emulator's windows. An owned window gets no
 // taskbar button and no Alt+Tab entry, and unlike hiding, changing the owner
@@ -765,7 +834,7 @@ bool InPcGame(DWORD pid); // with the PC games, below
 BOOL CALLBACK FindWindowProc(HWND h, LPARAM lp) {
     auto* ctx = reinterpret_cast<FindCtx*>(lp);
     DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
+    pid = GameWindowPid(h);
     // Visibility is not required: we hide the window ourselves as soon as it
     // appears, so only ever having seen it shown would mean never finding it.
     // It must have been shown at least once though (WS_CAPTION-less helper
@@ -819,7 +888,7 @@ void HideGameWindow(HWND game) {
 
 BOOL CALLBACK HideAllProc(HWND h, LPARAM lp) {
     DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
+    pid = GameWindowPid(h);
     // Owned windows are the emulator's dialogs; those are left alone so an
     // error can still be noticed and shown.
     if ((pid == static_cast<DWORD>(lp) || InPcGame(pid)) && IsWindowVisible(h) && IsEmulatorTopLevel(h)) HideGameWindow(h);
@@ -847,7 +916,7 @@ void ConcealGameWindow(HWND h) {
 
 BOOL CALLBACK ConcealAllProc(HWND h, LPARAM lp) {
     DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
+    pid = GameWindowPid(h);
     if ((pid == static_cast<DWORD>(lp) || InPcGame(pid)) && IsWindowVisible(h) && IsEmulatorTopLevel(h)) ConcealGameWindow(h);
     return TRUE;
 }
@@ -962,12 +1031,56 @@ static int launchTries = 0;      // how many times the game now starting has bee
 static bool relaunching = false; // LaunchGame is being called for such a new try
 static bool closeAsked = false;  // the end of the running program was asked for from the menu
 
+// Ends the started program with no job of ours: for a Store game, all of its launch
+// (what is left after its own process is gone is ended by FollowStoreGame, as
+// closing was asked for).
+void EndGameProcesses() {
+    closeAsked = closeAsked || !gameFamily.empty();
+    StoreRefresh(true);
+    TerminateProcess(gameProc, 0);
+}
+
 bool InPcGame(DWORD pid); // with the PC games, below
 
 // The started program of a PC game ended while another process of its job is
 // still running (a launcher that has started the real game): that one is the
 // game from now on. True when the game goes on.
+static bool FollowStoreGame() {
+    // The same for a Store app, which has no job of ours: any other process of its
+    // package that is still running. (A packaged game may start through a helper
+    // that hands over and ends, or start an exe of its own without a package.)
+    // Only what started with this launch counts (StoreProcessOurs).
+    if (closeAsked) { // closing was asked for: what the package left running goes too
+        StoreRefresh(true);
+        return false;
+    }
+    StoreRefresh(false);
+    bool followed = false;
+    const std::map<DWORD, ULONGLONG> ours = storePids;
+    for (const auto& [pid, created] : ours) {
+        if (followed) break;
+        if (pid == gamePid) continue;
+        HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+        if (!h) continue;
+        if (ProcessCreated(h) != created || WaitForSingleObject(h, 0) != WAIT_TIMEOUT) {
+            CloseHandle(h);
+            continue;
+        }
+        Log(L"the Store app's process (%lu) has ended; following another of its launch (%lu)", gamePid, pid);
+        CloseHandle(gameProc);
+        gameProc = h;
+        gamePid = pid;
+        pcsys::GameStarted(gamePid);
+        if (showHook) UnhookWinEvent(showHook);
+        showHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, OnEmulatorShow, gamePid, 0,
+                                   WINEVENT_OUTOFCONTEXT);
+        followed = true;
+    }
+    return followed;
+}
+
 static bool FollowLaunchedGame() {
+    if (gamePc && !gameFamily.empty()) return FollowStoreGame();
     if (!gamePc || !gameJob) return false;
     if (closeAsked) {
         // Closing was asked for: whatever the launcher left running goes with it.
@@ -1012,6 +1125,8 @@ void OnGameExited() {
     gameProc = gameJob = nullptr;
     gameHwnd = gameMainHwnd = nullptr;
     gamePc = false;
+    gameFamily.clear();
+    storePids.clear();
     if (showHook) UnhookWinEvent(showHook);
     showHook = nullptr;
     UnregisterHotKey(hwnd, HOTKEY_HOME);
@@ -1137,7 +1252,7 @@ HWND RenderSurface(HWND game) {
         [](HWND h, LPARAM lp) -> BOOL {
             auto* o = reinterpret_cast<Other*>(lp);
             DWORD pid = 0;
-            GetWindowThreadProcessId(h, &pid);
+            pid = GameWindowPid(h);
             if (h == gameHwnd || !(pid == gamePid || InPcGame(pid)) || !IsWindowVisible(h) || !LooksLikeMainWindow(h)) return TRUE;
             o->child.top = h;
             EnumChildWindows(h, ChildProc, reinterpret_cast<LPARAM>(&o->child));
@@ -1515,7 +1630,7 @@ void GuardGame() {
     int looked = 0;
     for (HWND h = GetWindow(hwnd, GW_HWNDPREV); h && looked < 400; h = GetWindow(h, GW_HWNDPREV), looked++) {
         DWORD pid = 0;
-        GetWindowThreadProcessId(h, &pid);
+        pid = GameWindowPid(h);
         if (pid == gamePid && IsWindowVisible(h))
             SetWindowPos(h, hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
@@ -1548,7 +1663,7 @@ struct DialogFind {
 BOOL CALLBACK DialogFindProc(HWND h, LPARAM lp) {
     auto* ctx = reinterpret_cast<DialogFind*>(lp);
     DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
+    pid = GameWindowPid(h);
     // (Also a window of a process the emulator started: its start-up check's
     // error box. Not the game list's window while the game is in its own.)
     if (!(pid == ctx->pid || InPcGame(pid)) || h == ctx->main || h == gameMainHwnd || !IsWindowVisible(h)) return TRUE;
@@ -2603,7 +2718,7 @@ void TrackEmuDialog(ULONGLONG now) {
 
 BOOL CALLBACK AdoptNewProc(HWND h, LPARAM lp) {
     DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
+    pid = GameWindowPid(h);
     if ((pid == static_cast<DWORD>(lp) || InPcGame(pid)) && IsWindowVisible(h) && !GetWindow(h, GW_OWNER)) ConcealGameWindow(h);
     return TRUE;
 }
@@ -2911,7 +3026,7 @@ struct PcFind {
 // is asked about again.)
 bool InPcGame(DWORD pid) {
     if (pid == gamePid) return true;
-    if (!pid || !gameJob) return false;
+    if (!pid || (!gameJob && gameFamily.empty())) return false;
     static std::map<DWORD, bool> known;
     // (Keyed by the started process too: a new job's handle often has the
     // value of the one just closed.)
@@ -2923,11 +3038,12 @@ bool InPcGame(DWORD pid) {
         knownFor = gameJob;
         knownPid = gamePid;
         knownAt = GetTickCount64();
+        StoreRefresh(false); // a Store game's new processes, its children without a package too
     }
     if (auto it = known.find(pid); it != known.end()) return it->second;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     BOOL in = FALSE;
-    const bool ok = h && IsProcessInJob(h, gameJob, &in) && in;
+    const bool ok = h && ((gameJob && IsProcessInJob(h, gameJob, &in) && in) || StoreProcessOurs(h, pid, 0));
     if (h) CloseHandle(h);
     known[pid] = ok;
     return ok;
@@ -2936,7 +3052,7 @@ bool InPcGame(DWORD pid) {
 BOOL CALLBACK PcFindProc(HWND h, LPARAM lp) {
     auto* ctx = reinterpret_cast<PcFind*>(lp);
     DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
+    pid = GameWindowPid(h);
     RECT rc;
     if (!(pid == ctx->pid || InPcGame(pid)) || !LooksLikeMainWindow(h) || (!ctx->hidden && !IsWindowVisible(h)) ||
         !GetWindowRect(h, &rc))
@@ -3011,6 +3127,13 @@ bool PcSettled(HWND& game, ULONGLONG now) {
 std::string GameCommand(const Game& game, bool dry, const EmuDef*& def, std::wstring& exe, std::wstring& cmd,
                         std::wstring& cwd) {
     def = nullptr;
+    if (game.pc && !game.aumid.empty()) {
+        // A Store app: started by its AUMID (LaunchGame), its words given to it as they are.
+        exe = game.file;
+        cmd = game.file + (game.args.empty() ? L"" : L" " + game.args);
+        cwd.clear();
+        return {};
+    }
     if (game.pc) {
         exe = game.file;
         if (!dry && GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return "PROGRAM_MISSING";
@@ -3047,7 +3170,7 @@ void TrackGameWindow() {
         pcCloseAt = 0;
         Log(L"did not close when asked: ended");
         if (gameJob) TerminateJobObject(gameJob, 0);
-        else TerminateProcess(gameProc, 0);
+        else EndGameProcesses();
     }
     if (viewing) {
         ViewerTrack();
@@ -3627,6 +3750,17 @@ void PlaySfx(Sfx s) {
     if (mixThread) SetEvent(mixWake);
 }
 
+// How a Store app's start goes on from what ActivateApplication said: "" started
+// and followed, "FALLBACK" no activation manager at all (through Explorer), or
+// the error the player is shown ("ACTIVATE 0x...", with the app's own HRESULT).
+std::string StoreStartWay(bool com, HRESULT hr) {
+    if (!com) return "FALLBACK";
+    if (SUCCEEDED(hr)) return {};
+    char text[32];
+    snprintf(text, sizeof text, "ACTIVATE 0x%08lX", static_cast<unsigned long>(hr));
+    return text;
+}
+
 std::string LaunchGame(const std::string& id) {
     const Game* game = nullptr;
     for (const auto& g : games)
@@ -3634,6 +3768,23 @@ std::string LaunchGame(const std::string& id) {
     const EmuDef* def = nullptr;
     std::wstring exe, cmd, cwd;
     if (simulate) { // offscreen test run: pretend it started
+        if (game && game->pc && !game->aumid.empty()) {
+            // A Store app: the same checks and choice of way as a real start, with
+            // ActivateApplication's answer made up (NSWHOME_FAKEACTIVATE: an HRESULT
+            // in hex, or "nocom" for no activation manager).
+            if (!StoreAppInstalled(game->aumid)) {
+                Log(L"would not launch: %s is not installed", game->aumid.c_str());
+                return "STORE_MISSING";
+            }
+            wchar_t fake[32] = L"";
+            GetEnvironmentVariableW(L"NSWHOME_FAKEACTIVATE", fake, ARRAYSIZE(fake));
+            const bool com = wcscmp(fake, L"nocom") != 0;
+            const HRESULT hr = com && fake[0] ? static_cast<HRESULT>(wcstoul(fake, nullptr, 16)) : S_OK;
+            const std::string way = StoreStartWay(com, hr);
+            Log(L"would activate: %s [%s] -> %hs", game->aumid.c_str(), game->args.c_str(),
+                way.empty() ? "followed" : way.c_str());
+            if (way != "" && way != "FALLBACK") return way;
+        }
         // (--log: what would have been run, for the tests of who a game starts as)
         if (game && GameCommand(*game, true, def, exe, cmd, cwd).empty()) Log(L"would launch: %s", cmd.c_str());
         runningId = id;
@@ -3647,18 +3798,69 @@ std::string LaunchGame(const std::string& id) {
 
     STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, cwd.c_str(),
-                        &si, &pi))
-        return "SPAWN";
-    // The job lets "close software" end the emulator together with anything
-    // it started.
-    gameJob = CreateJobObjectW(nullptr, nullptr);
-    if (gameJob && !AssignProcessToJobObject(gameJob, pi.hProcess)) {
-        CloseHandle(gameJob);
-        gameJob = nullptr;
+    if (!game->aumid.empty()) {
+        // A Store app is not a file to run: the shell starts it by its AUMID and says
+        // which process it became. Its process is followed as a PC game's (no job of
+        // ours: by its package and what it starts, see StoreProcessOurs).
+        if (!StoreAppInstalled(game->aumid)) return "STORE_MISSING"; // uninstalled since it was added
+        IApplicationActivationManager* am = nullptr;
+        DWORD pid = 0;
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        const ULONGLONG launchFt = static_cast<ULONGLONG>(now.dwHighDateTime) << 32 | now.dwLowDateTime;
+        HRESULT hr = CoCreateInstance(CLSID_ApplicationActivationManager, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&am));
+        const bool com = SUCCEEDED(hr);
+        if (com) {
+            hr = am->ActivateApplication(game->aumid.c_str(), game->args.empty() ? nullptr : game->args.c_str(), AO_NONE, &pid);
+            am->Release();
+            if (SUCCEEDED(hr) && !pid) hr = E_UNEXPECTED;
+        }
+        const std::string way = StoreStartWay(com, hr);
+        if (way == "FALLBACK") {
+            // No activation manager to ask (it is there on every Windows 8 and later,
+            // so hardly ever): through Explorer, which starts it but says nothing of
+            // which process it is.
+            Log(L"no ApplicationActivationManager (0x%08lx): started through shell:AppsFolder, not followed",
+                static_cast<unsigned long>(hr));
+            const std::wstring target = L"shell:AppsFolder\\" + game->aumid;
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", L"explorer.exe", target.c_str(), nullptr, SW_SHOWNORMAL)) <= 32)
+                return "SPAWN";
+            return "UNTRACKED";
+        }
+        if (!way.empty()) { // the app said no: that is what the player is told, not a second try elsewhere
+            Log(L"ActivateApplication of %s failed (0x%08lx)", game->aumid.c_str(), static_cast<unsigned long>(hr));
+            return way;
+        }
+        pi.hProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+        if (!pi.hProcess) {
+            Log(L"Store app started as %lu, which cannot be followed", pid);
+            return "UNTRACKED";
+        }
+        pi.dwProcessId = pid;
+        gameFamily = game->aumid.substr(0, game->aumid.find(L'!'));
+        storePids.clear();
+        storeLaunchFt = launchFt;
+        const ULONGLONG created = ProcessCreated(pi.hProcess);
+        storePids[pid] = created;
+        if (created && created + 20000000ULL < launchFt)
+            // An app that was already open is brought forward as it is: its time is
+            // counted from now, and closing it closes what was open.
+            Log(L"Store app %s was already running (%lu): followed from now", game->aumid.c_str(), pid);
+        Log(L"launch store: %s as %lu", cmd.c_str(), pid);
+    } else {
+        if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr,
+                            cwd.c_str(), &si, &pi))
+            return "SPAWN";
+        // The job lets "close software" end the emulator together with anything
+        // it started.
+        gameJob = CreateJobObjectW(nullptr, nullptr);
+        if (gameJob && !AssignProcessToJobObject(gameJob, pi.hProcess)) {
+            CloseHandle(gameJob);
+            gameJob = nullptr;
+        }
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
     }
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
 
     gameProc = pi.hProcess;
     gamePid = pi.dwProcessId;
@@ -3748,7 +3950,7 @@ void CloseGame() {
         }
     }
     if (gameJob) TerminateJobObject(gameJob, 0);
-    else TerminateProcess(gameProc, 0);
+    else EndGameProcesses();
 }
 
 void RescanAsync() {
@@ -4080,6 +4282,375 @@ bool ProgramInfo(const std::wstring& exe, std::wstring& name, const std::wstring
     DestroyIcon(icon);
     if (!ok) DeleteFileW(iconPng.c_str());
     return found || ok;
+}
+
+// ---- Microsoft Store apps -----------------------------------------------------
+// Packaged apps (MSIX/UWP, and the Xbox/GDK games under XboxGames) have no program
+// file one can start: they are listed from the Start menu's app list (the
+// shell:AppsFolder namespace), told apart from desktop programs by having a
+// package, and started by their AUMID (LaunchGame). Nothing here starts,
+// changes or writes anything of theirs: their folder and manifest are only read.
+
+bool StoreAppsSupported() {
+    return true;
+}
+
+namespace {
+
+std::wstring StoreLower(std::wstring s) {
+    for (wchar_t& c : s) c = static_cast<wchar_t>(towlower(c));
+    return s;
+}
+
+std::wstring ReadTextFile(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER size = {};
+    std::string bytes;
+    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (8 << 20)) {
+        bytes.resize(static_cast<size_t>(size.QuadPart));
+        DWORD got = 0;
+        if (!ReadFile(f, bytes.data(), static_cast<DWORD>(bytes.size()), &got, nullptr)) got = 0;
+        bytes.resize(got);
+    }
+    CloseHandle(f);
+    if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFF && static_cast<unsigned char>(bytes[1]) == 0xFE)
+        return std::wstring(reinterpret_cast<const wchar_t*>(bytes.data() + 2), (bytes.size() - 2) / 2);
+    if (bytes.size() >= 4 && bytes[0] && !bytes[1] && bytes[2] && !bytes[3]) // UTF-16 with no BOM ("<\0?\0")
+        return std::wstring(reinterpret_cast<const wchar_t*>(bytes.data()), bytes.size() / 2);
+    if (bytes.size() >= 3 && bytes.compare(0, 3, "\xEF\xBB\xBF") == 0) bytes.erase(0, 3);
+    return Widen(bytes);
+}
+
+// XML text with its <!-- comments --> taken out, so that what is looked for in a
+// manifest is only what it says, not what it leaves commented.
+std::wstring XmlNoComments(std::wstring text) {
+    for (size_t at = text.find(L"<!--"); at != std::wstring::npos; at = text.find(L"<!--", at)) {
+        const size_t end = text.find(L"-->", at + 4);
+        text.erase(at, end == std::wstring::npos ? std::wstring::npos : end + 3 - at);
+    }
+    return text;
+}
+
+// The side of a PNG file (the smaller of width and height), from its header; 0
+// when it is not one or is far from square.
+int PngSide(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    unsigned char h[24] = {};
+    DWORD got = 0;
+    const bool read = ReadFile(f, h, sizeof h, &got, nullptr) && got == sizeof h;
+    CloseHandle(f);
+    if (!read) return 0;
+    int w = 0, hh = 0;
+    if (h[1] == 'P' && h[2] == 'N' && h[3] == 'G') {
+        w = h[16] << 24 | h[17] << 16 | h[18] << 8 | h[19];
+        hh = h[20] << 24 | h[21] << 16 | h[22] << 8 | h[23];
+    } else if (h[0] == 0xFF && h[1] == 0xD8) { // a JPEG (some games' MicrosoftGame.config names one): WIC says its size
+        IWICImagingFactory* wic = nullptr;
+        IWICBitmapDecoder* dec = nullptr;
+        IWICBitmapFrameDecode* frame = nullptr;
+        UINT uw = 0, uh = 0;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) &&
+            SUCCEEDED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
+            SUCCEEDED(dec->GetFrame(0, &frame)) && SUCCEEDED(frame->GetSize(&uw, &uh))) {
+            w = static_cast<int>(uw);
+            hh = static_cast<int>(uh);
+        }
+        if (frame) frame->Release();
+        if (dec) dec->Release();
+        if (wic) wic->Release();
+    }
+    if (w <= 0 || hh <= 0 || w > 4 * hh || hh > 4 * w || std::abs(w - hh) * 5 > (std::max)(w, hh)) return 0;
+    return (std::min)(w, hh);
+}
+
+// The largest square picture among a package's logos. A manifest names a logo as
+// "Assets\Square150x150Logo.png"; the files are that name with qualifiers in it
+// (".scale-200", ".targetsize-256_altform-unplated"...). High-contrast ones and
+// those for a light taskbar are left out.
+std::wstring BestLogo(const std::wstring& root, const std::wstring& text) {
+    std::wstring best;
+    int bestSide = 0;
+    bool bestPlated = false;
+    for (const wchar_t* key : {L"Square480x480Logo", L"Square310x310Logo", L"Square150x150Logo", L"Square71x71Logo",
+                               L"Square44x44Logo", L"StoreLogo", L"Logo"}) {
+        for (size_t at = text.find(key); at != std::wstring::npos; at = text.find(key, at + 1)) {
+            if (at && iswalnum(text[at - 1])) continue; // part of a longer name
+            size_t v = at + wcslen(key);
+            while (v < text.size() && iswspace(text[v])) v++;
+            wchar_t end;
+            if (v < text.size() && text[v] == L'=') { // an attribute: Square150x150Logo="Assets\x.png"
+                v++;
+                while (v < text.size() && iswspace(text[v])) v++;
+                if (v >= text.size() || (text[v] != L'"' && text[v] != L'\'')) continue;
+                end = text[v++];
+            } else if (v < text.size() && text[v] == L'>') { // an element: <Logo>Assets\x.png</Logo>
+                v++;
+                end = L'<';
+            } else {
+                continue;
+            }
+            const size_t stop = text.find(end, v);
+            if (stop == std::wstring::npos || stop - v > 260) continue;
+            std::wstring rel = text.substr(v, stop - v);
+            for (wchar_t& c : rel)
+                if (c == L'/') c = L'\\';
+            if (rel.empty() || rel.find(L"..") != std::wstring::npos || rel.find(L':') != std::wstring::npos) continue;
+            const size_t slash = rel.find_last_of(L'\\'), dot = rel.find_last_of(L'.');
+            const std::wstring dir = root + L"\\" + (slash == std::wstring::npos ? L"" : rel.substr(0, slash + 1));
+            const size_t nameAt = slash == std::wstring::npos ? 0 : slash + 1;
+            const std::wstring stem = rel.substr(nameAt, (dot == std::wstring::npos || dot < nameAt ? rel.size() : dot) - nameAt);
+            // Beside the named file, and in qualifier folders next to it
+            // ("Assets\scale-200\Logo.png", "Assets\en-us\Logo.png"); PNG or JPEG.
+            std::vector<std::wstring> dirs{dir};
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW((dir + L"*").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != L'.' &&
+                        (wcschr(fd.cFileName, L'-') || wcslen(fd.cFileName) == 2))
+                        dirs.push_back(dir + fd.cFileName + L"\\");
+                } while (FindNextFileW(h, &fd) && dirs.size() < 64);
+                FindClose(h);
+            }
+            for (const std::wstring& d : dirs)
+                for (const wchar_t* ext : {L"*.png", L"*.jpg", L"*.jpeg"}) {
+                    h = FindFirstFileW((d + stem + ext).c_str(), &fd);
+                    if (h == INVALID_HANDLE_VALUE) continue;
+                    do {
+                        const std::wstring name = StoreLower(fd.cFileName);
+                        if (name.find(L"contrast-") != std::wstring::npos || name.find(L"lightunplated") != std::wstring::npos)
+                            continue;
+                        const int side = PngSide(d + fd.cFileName);
+                        // Of two the same size, the plated one: it is what the Start menu shows.
+                        const bool plated = name.find(L"altform-") == std::wstring::npos;
+                        if (side > bestSide || (side && side == bestSide && plated && !bestPlated)) {
+                            bestSide = side;
+                            bestPlated = plated;
+                            best = d + fd.cFileName;
+                        }
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                }
+        }
+    }
+    return best;
+}
+
+std::wstring PackagePath(const std::wstring& family) {
+    UINT32 count = 0, length = 0;
+    if (GetPackagesByPackageFamily(family.c_str(), &count, nullptr, &length, nullptr) != ERROR_INSUFFICIENT_BUFFER || !count)
+        return {};
+    std::vector<PWSTR> names(count);
+    std::vector<wchar_t> buffer(length);
+    if (GetPackagesByPackageFamily(family.c_str(), &count, names.data(), &length, buffer.data()) != ERROR_SUCCESS || !count)
+        return {};
+    UINT32 len = 0;
+    if (GetPackagePathByFullName(names[0], &len, nullptr) != ERROR_INSUFFICIENT_BUFFER || !len) return {};
+    std::wstring path(len, L'\0');
+    if (GetPackagePathByFullName(names[0], &len, path.data()) != ERROR_SUCCESS) return {};
+    path.resize(wcslen(path.c_str()));
+    return path;
+}
+
+} // namespace
+
+// Whether a package is a game, and its best logo, from its folder (read only).
+void StoreReadPackage(const std::wstring& root, const std::wstring& family, StoreApp& app) {
+    const std::wstring config = XmlNoComments(ReadTextFile(root + L"\\MicrosoftGame.config"));
+    const std::wstring manifest = XmlNoComments(ReadTextFile(root + L"\\AppxManifest.xml"));
+    const std::wstring lower = StoreLower(root), lowFamily = StoreLower(family);
+    // A game: a GDK game's MicrosoftGame.config, the XboxGames folder, or (in what
+    // the manifest says, comments left out) the Xbox game runtime as a dependency.
+    // Microsoft's own Xbox apps (Xbox, Game Bar, their helpers) use the same
+    // services and are not games.
+    const bool xboxApp = lowFamily.rfind(L"microsoft.xbox", 0) == 0 || lowFamily.rfind(L"microsoft.gaming", 0) == 0;
+    app.game = !xboxApp && (config.find(L"<Game") != std::wstring::npos || lower.find(L"\\xboxgames\\") != std::wstring::npos ||
+                            manifest.find(L"Name=\"Microsoft.GameCore") != std::wstring::npos ||
+                            manifest.find(L"Name=\"Microsoft.Xbox.Services") != std::wstring::npos ||
+                            manifest.find(L"Name=\"Microsoft.GamingServices") != std::wstring::npos ||
+                            manifest.find(L"xboxGameServices") != std::wstring::npos);
+    app.logo = BestLogo(root, config);
+    if (app.logo.empty() || PngSide(app.logo) < 150) {
+        const std::wstring fromManifest = BestLogo(root, manifest);
+        if (PngSide(fromManifest) > PngSide(app.logo)) app.logo = fromManifest;
+    }
+}
+
+bool StoreAppInstalled(const std::wstring& aumid) {
+    const size_t bang = aumid.find(L'!');
+    if (bang == std::wstring::npos || bang == 0 || bang + 1 == aumid.size()) return false;
+    wchar_t fake[MAX_PATH];
+    if (GetEnvironmentVariableW(L"NSWHOME_FAKESTORE", fake, MAX_PATH)) {
+        for (const StoreApp& a : ListStoreApps())
+            if (!_wcsicmp(a.aumid.c_str(), aumid.c_str())) return true;
+        return false;
+    }
+    // (Per user, as starting it is: a package another user has is not this one's.)
+    return !PackagePath(aumid.substr(0, bang)).empty();
+}
+
+std::vector<StoreApp> ListStoreApps() {
+    std::vector<StoreApp> out;
+    wchar_t fake[MAX_PATH];
+    if (GetEnvironmentVariableW(L"NSWHOME_FAKESTORE", fake, MAX_PATH)) {
+        // (tests: aumid<TAB>name<TAB>logo<TAB>0|1 per line)
+        const std::wstring text = ReadTextFile(fake);
+        size_t at = 0;
+        while (at < text.size()) {
+            size_t nl = text.find(L'\n', at);
+            if (nl == std::wstring::npos) nl = text.size();
+            std::wstring line = text.substr(at, nl - at);
+            at = nl + 1;
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            std::vector<std::wstring> f;
+            for (size_t s = 0;;) {
+                const size_t t = line.find(L'\t', s);
+                f.push_back(line.substr(s, t == std::wstring::npos ? std::wstring::npos : t - s));
+                if (t == std::wstring::npos) break;
+                s = t + 1;
+            }
+            if (f.size() >= 4 && !f[0].empty()) out.push_back({f[0], f[1], f[2], f[3] == L"1"});
+        }
+    } else {
+        // (Read on a thread of its own when the menu asks: COM is set up here for it.)
+        const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        struct CoEnd {
+            HRESULT co;
+            ~CoEnd() {
+                if (SUCCEEDED(co)) CoUninitialize();
+            }
+        } coEnd{co};
+        IShellItem* folder = nullptr;
+        IEnumShellItems* items = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&folder))) &&
+            SUCCEEDED(folder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&items)))) {
+            // PKEY_AppUserModel_ID, spelt out (no propkey.h GUIDs to link).
+            static const PROPERTYKEY kAumidKey = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5};
+            std::map<std::wstring, std::wstring> paths; // package family -> its folder ("" when it is no package)
+            IShellItem* item = nullptr;
+            while (items->Next(1, &item, nullptr) == S_OK) {
+                StoreApp app;
+                IShellItem2* item2 = nullptr;
+                LPWSTR s = nullptr;
+                if (SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(&item2)))) {
+                    if (SUCCEEDED(item2->GetString(kAumidKey, &s))) {
+                        app.aumid = s;
+                        CoTaskMemFree(s);
+                    }
+                    item2->Release();
+                }
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &s))) {
+                    app.name = s;
+                    CoTaskMemFree(s);
+                }
+                item->Release();
+                const size_t bang = app.aumid.find(L'!');
+                if (bang == std::wstring::npos || bang == 0 || app.name.empty()) continue;
+                const std::wstring family = app.aumid.substr(0, bang);
+                auto p = paths.find(family);
+                if (p == paths.end()) p = paths.emplace(family, PackagePath(family)).first;
+                const std::wstring& root = p->second;
+                if (root.empty()) continue; // not a package: a desktop program's shortcut
+                StoreReadPackage(root, family, app);
+                out.push_back(std::move(app));
+            }
+        }
+        if (items) items->Release();
+        if (folder) folder->Release();
+    }
+    std::stable_sort(out.begin(), out.end(), [](const StoreApp& a, const StoreApp& b) {
+        if (a.game != b.game) return a.game;
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    return out;
+}
+
+bool StoreAppIcon(const StoreApp& app, const std::wstring& iconPng) {
+    IWICImagingFactory* wic = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) return false;
+    IWICBitmapSource* source = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* first = nullptr;
+    HBITMAP shellPicture = nullptr;
+    IWICBitmap* fromShell = nullptr;
+    if (!app.logo.empty() &&
+        SUCCEEDED(wic->CreateDecoderFromFilename(app.logo.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) &&
+        SUCCEEDED(decoder->GetFrame(0, &first)))
+        source = first;
+    if (!source) {
+        // No logo file to read (some packages keep them only in their resources):
+        // the picture the shell itself shows for the app.
+        IShellItemImageFactory* images = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName((L"shell:AppsFolder\\" + app.aumid).c_str(), nullptr, IID_PPV_ARGS(&images)))) {
+            // (Not SIIGBF_ICONONLY: that can give a small icon blown up.)
+            if (FAILED(images->GetImage({256, 256}, SIIGBF_BIGGERSIZEOK, &shellPicture))) shellPicture = nullptr;
+            images->Release();
+        }
+        if (shellPicture && SUCCEEDED(wic->CreateBitmapFromHBITMAP(shellPicture, nullptr, WICBitmapUsePremultipliedAlpha, &fromShell)))
+            source = fromShell;
+    }
+    bool ok = false;
+    UINT w = 0, h = 0;
+    IWICFormatConverter* converter = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    std::vector<BYTE> px;
+    UINT side = 0, sw = 0, sh = 0;
+    if (source && SUCCEEDED(source->GetSize(&w, &h)) && w && h && SUCCEEDED(wic->CreateFormatConverter(&converter)) &&
+        SUCCEEDED(converter->Initialize(source, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                        WICBitmapPaletteTypeCustom))) {
+        // At most 256 (what a tile shows at its largest), fitted inside a square.
+        side = (std::min)(256u, (std::max)(w, h));
+        sw = (std::max)(1u, w * side / (std::max)(w, h));
+        sh = (std::max)(1u, h * side / (std::max)(w, h));
+        px.resize(static_cast<size_t>(sw) * sh * 4);
+        ok = SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
+             SUCCEEDED(scaler->Initialize(converter, sw, sh, WICBitmapInterpolationModeFant)) &&
+             SUCCEEDED(scaler->CopyPixels(nullptr, sw * 4, static_cast<UINT>(px.size()), px.data()));
+    }
+    std::vector<BYTE> square;
+    if (ok) {
+        // On the tiles' plain dark ground, as a program's icon is (ProgramInfo).
+        square.resize(static_cast<size_t>(side) * side * 4);
+        for (size_t i = 0; i < square.size(); i += 4) {
+            square[i] = 0x3B;
+            square[i + 1] = 0x36;
+            square[i + 2] = 0x33;
+            square[i + 3] = 0xFF;
+        }
+        const UINT ox = (side - sw) / 2, oy = (side - sh) / 2;
+        for (UINT y = 0; y < sh; y++)
+            for (UINT x = 0; x < sw; x++) {
+                const BYTE* s = &px[(static_cast<size_t>(y) * sw + x) * 4];
+                BYTE* d = &square[(static_cast<size_t>(y + oy) * side + x + ox) * 4];
+                for (int c = 0; c < 3; c++) d[c] = static_cast<BYTE>((std::min)(255, s[c] + d[c] * (255 - s[3]) / 255));
+            }
+    }
+    IWICStream* stream = nullptr;
+    IWICBitmapEncoder* encoder = nullptr;
+    IWICBitmapFrameEncode* frame = nullptr;
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    ok = ok && SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(iconPng.c_str(), GENERIC_WRITE)) &&
+         SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
+         SUCCEEDED(encoder->Initialize(stream, WICBitmapEncoderNoCache)) && SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&
+         SUCCEEDED(frame->Initialize(nullptr)) && SUCCEEDED(frame->SetSize(side, side)) && SUCCEEDED(frame->SetPixelFormat(&format)) &&
+         SUCCEEDED(frame->WritePixels(side, side * 4, static_cast<UINT>(square.size()), square.data())) &&
+         SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+    if (frame) frame->Release();
+    if (encoder) encoder->Release();
+    if (stream) stream->Release();
+    if (scaler) scaler->Release();
+    if (converter) converter->Release();
+    if (fromShell) fromShell->Release();
+    if (shellPicture) DeleteObject(shellPicture);
+    if (first) first->Release();
+    if (decoder) decoder->Release();
+    wic->Release();
+    if (!ok && !stream) return false;
+    if (!ok) DeleteFileW(iconPng.c_str());
+    return ok;
 }
 
 // ---- entry ----------------------------------------------------------------
@@ -4595,6 +5166,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     std::wstring webTestPage, webTestLog; // --webtest <page.html> <log file> [cycles]
     int webTestCycles = 3;
     std::wstring renderTestLog; // --rendertest <log file>
+    std::wstring storeList, storeIcons; // --liststore <out.txt> [<folder for their pictures>]
     for (int i = 1; i < argc; i++) {
         if (!wcscmp(argv[i], L"--version") || !wcscmp(argv[i], L"-v")) {
             Print(std::wstring(L"NSW-Home ") + ui::Version() + L"\n");
@@ -4605,6 +5177,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         } else if (!wcscmp(argv[i], L"--rendertest") && i + 1 < argc) {
             renderTestLog = argv[++i];
         } else if (!wcscmp(argv[i], L"--rendertest")) return 64;
+        else if (!wcscmp(argv[i], L"--liststore") && i + 1 < argc) {
+            storeList = argv[++i];
+            if (i + 1 < argc && wcsncmp(argv[i + 1], L"--", 2)) storeIcons = argv[++i];
+        } else if (!wcscmp(argv[i], L"--liststore")) return 64;
+        else if (!wcscmp(argv[i], L"--storepackage") && i + 3 < argc) {
+            // (tests) What a package folder says, read only: game<TAB>logo into <out>.
+            StoreApp app;
+            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); // (WIC, for a JPEG's size)
+            StoreReadPackage(argv[i + 1], argv[i + 2], app);
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, argv[i + 3], L"w, ccs=UTF-8") || !f) return 1;
+            fwprintf(f, L"%d\t%s\n", app.game ? 1 : 0, app.logo.c_str());
+            fclose(f);
+            return 0;
+        } else if (!wcscmp(argv[i], L"--storepackage")) return 64;
         else if (!wcscmp(argv[i], L"--windowed")) windowed = true;
         else if (!wcscmp(argv[i], L"--background")) background = true;
         else if (!wcscmp(argv[i], L"--log")) logging = true;
@@ -4657,6 +5244,23 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
     gfx::DiagInit(DataDir() + L"\\nswhome.log");
     gfx::Diag(L"NSW-Home %s, %s", ui::Version(), OsText().c_str());
+    if (!storeList.empty()) {
+        // (tests) The Store apps as "Añadir juego de Microsoft Store…" lists them, read
+        // only: game<TAB>name<TAB>aumid<TAB>logo[<TAB>picture written], one per line.
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, storeList.c_str(), L"w, ccs=UTF-8") || !f) return 1;
+        int n = 0;
+        for (const StoreApp& a : ListStoreApps()) {
+            fwprintf(f, L"%d\t%s\t%s\t%s", a.game ? 1 : 0, a.name.c_str(), a.aumid.c_str(), a.logo.c_str());
+            if (!storeIcons.empty())
+                fwprintf(f, L"\t%d", StoreAppIcon(a, storeIcons + L"\\" + std::to_wstring(n) + L".png") ? 1 : 0);
+            fputwc(L'\n', f);
+            n++;
+        }
+        fclose(f);
+        gfx::Shutdown();
+        return 0;
+    }
     if (!renderTestLog.empty()) {
         int rc = RunRenderTest(inst);
         gfx::Shutdown();
@@ -4831,7 +5435,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         HWND w = gamePc ? PcWindow(true) : nullptr;
         if (w && PostMessageW(w, WM_CLOSE, 0, 0)) WaitForSingleObject(gameProc, kPcCloseMs);
         if (gameJob) TerminateJobObject(gameJob, 0);
-        else TerminateProcess(gameProc, 0);
+        else EndGameProcesses();
     }
     pads::Stop();
     MixStop();

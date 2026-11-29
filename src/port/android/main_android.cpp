@@ -986,6 +986,18 @@ bool RequestCapture() {
 bool ProgramInfo(const std::wstring&, std::wstring&, const std::wstring&) {
     return false; // no PC games here
 }
+bool StoreAppsSupported() {
+    return false; // nor Microsoft Store apps
+}
+bool StoreAppInstalled(const std::wstring&) {
+    return false;
+}
+std::vector<StoreApp> ListStoreApps() {
+    return {};
+}
+bool StoreAppIcon(const StoreApp&, const std::wstring&) {
+    return false;
+}
 std::vector<bool> ConnectedPads() {
     return {padConnected[0], padConnected[1], padConnected[2], padConnected[3]};
 }
