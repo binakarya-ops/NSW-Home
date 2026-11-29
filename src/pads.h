@@ -297,6 +297,9 @@ void SetIgnored(const std::vector<std::string>& keys);
 std::vector<std::string> Ignored();
 
 // Device layer -> here. False (and nothing added) when it does not look like a pad.
+// A pad that is added is listed only from the first time a button goes down on
+// it (that press is not handed to the menu): some keyboard receivers also
+// call part of themselves a game pad and never press anything.
 bool ArriveGeneric(uint64_t handle, const DeviceInfo& info, const GenericCaps& caps, const std::string& name);
 void FeedGeneric(uint64_t handle, const GenericInput& in);
 // Device paths of XInput devices carry "IG_": those are read through XInput only.
@@ -312,6 +315,7 @@ struct RawPad {
     PadMap map;
     int from = 0;
     bool ignored = false;
+    bool active = false; // a button has gone down on it (before that it is not listed: see ArriveGeneric)
     int player = 0;
 };
 std::vector<RawPad> RawSnapshot();

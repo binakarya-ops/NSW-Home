@@ -1273,6 +1273,23 @@ int wmain(int argc, wchar_t** argv) {
             uint8_t state[32] = {};
             printf("  XInput slot %lu: %s\n", i, get(i, state) == ERROR_SUCCESS ? "connected" : "empty");
         }
+        // Generic pads (pads.h, "other pads"): two seconds of what they send, as
+        // read (press buttons and move the sticks meanwhile). Only read: the
+        // device thread writes to nothing but a Pro Controller on a cable with
+        // that switch on, which it is not here.
+        Start();
+        for (int tick = 0; tick < 8; tick++) {
+            Sleep(250);
+            for (const auto& r : RawSnapshot()) {
+                printf("  %s  buttons", r.name.empty() ? r.key.c_str() : r.name.c_str());
+                for (int k = 0; k < r.caps.buttons; k++)
+                    if (r.in.buttons & (1u << k)) printf(" %d", k + 1);
+                printf("  hat %d  values", r.in.hat);
+                for (size_t v = 0; v < r.caps.values.size(); v++) printf(" %x=%+.2f", r.caps.values[v], r.in.values[v]);
+                printf("%s\n", r.active ? "" : "  (not listed until a button is pressed on it)");
+            }
+        }
+        Stop();
         return 0;
     }
     const std::wstring data = argc > 1 ? argv[1] : L"data", work = argc > 2 ? argv[2] : L"build\\pads_test";

@@ -576,6 +576,10 @@ struct Dev {
     GenericCaps caps;
     GenericInput in;
     bool seen = false;       // a report has come since it arrived
+    // Listed only once a button has gone down on it: some keyboards' receivers
+    // (a Keychron Link, for one) also call part of themselves a game pad with
+    // plenty of buttons and axes, and never press any of them.
+    bool active = false;
     uint32_t mask = 0;       // buttons held since it came
     uint32_t valueMask = 0;  // values off centre since it came
     std::string name, key;
@@ -730,7 +734,7 @@ std::vector<Logical> Build(Take take) {
             }
     }
     for (auto& d : devs) {
-        if (used.count(&d) || (d.generic && ignored.count(d.key))) continue;
+        if (used.count(&d) || (d.generic && (!d.active || ignored.count(d.key)))) continue;
         Logical l;
         fill(l, d);
         l.pad.kind = d.info.kind;
@@ -905,6 +909,16 @@ void FeedGenericDev(Dev& d, const GenericInput& in) {
     d.st = GenericState(d, MapOf(d, from));
     if (ignored.count(d.key)) return;
     const uint32_t fresh = d.st.buttons & ~was.buttons;
+    if (!d.active) {
+        // The press that makes it a pad is not one for the menu: it is left
+        // out until let go, like what was held when the pad came.
+        if (in.buttons & ~d.mask) {
+            d.active = true;
+            d.mask |= in.buttons;
+            d.st = GenericState(d, MapOf(d, from));
+        }
+        return;
+    }
     d.latch |= fresh;
     d.shown |= fresh;
     if (fresh) inHand = d.info.id;
@@ -1302,6 +1316,7 @@ std::vector<RawPad> RawSnapshot() {
         r.in = d.in;
         r.map = MapOf(d, r.from);
         r.ignored = ignored.count(d.key) != 0;
+        r.active = d.active;
         for (const auto& p : numbered)
             if (p.id == d.info.id) r.player = p.player;
         out.push_back(r);
@@ -1367,7 +1382,7 @@ void DebugFake(const std::string& spec) {
             d.caps.buttons = buttons, d.caps.values = values, d.caps.hat = hat;
             d.name = name;
             d.key = ModelKey(vendor, product, 0x0100, d.caps);
-            d.seen = true;
+            d.seen = true, d.active = true;
         };
         if (word == "hori") generic(0x0F0D, 0x00C1, 14, {uX, uY, uZ, uRz}, true, "HORIPAD S");
         else if (word == "gen") generic(0x1234, 0x5678, 12, {uX, uY, uZ, uRz}, false, "USB Gamepad");
