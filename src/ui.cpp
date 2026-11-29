@@ -17001,6 +17001,8 @@ bool DebugGame(const std::wstring& name) {
     }
     if (name == L"ingame" && !games.empty()) {
         // The first game is running and in front: HOME brings the menu back.
+        // (A still of this is the game's black stand-in, the same picture as
+        // "launch"; HOME over a running game, "En uso", is the state "run".)
         runningId = launchId = games[0].id;
         launchAt = -100;
         Push(Scr::Launch);
