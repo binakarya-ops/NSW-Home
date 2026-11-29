@@ -95,7 +95,10 @@ started. Decompressing a file (with the tool that made it) makes it work everywh
 - The emulator's window is never shown: the game is displayed inside NSW-Home, the emulator's
   dialogs are answered in NSW-Home's own dialogs, its hotkeys are blocked, and the game pauses when
   you go to HOME.
-- Users mirrored into every emulator; separate saves per user.
+- Users mirrored into every emulator; separate saves per user. A user can be pointed at a profile
+  an emulator already has, to go on with its saves: in System Settings > User Profiles, on the
+  user's tile ("Profile in <emulator>"); in the Switch 2 style also on the user's page, under
+  User Settings.
 - Controllers read by NSW-Home itself (DualSense, DualShock 4, Switch Pro, Joy-Con, XInput) with
   player order passed to the emulator; the controller a game is started with is its player 1.
 - Screenshots taken by NSW-Home, an album, and a capture key.
