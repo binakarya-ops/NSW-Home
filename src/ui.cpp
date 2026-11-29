@@ -13793,6 +13793,7 @@ bool newWantEntry = false;           // open the text entry as soon as the step 
 std::function<void(int)> addDone;    // who asked for the new user
 std::vector<FreeProfile> newFrom;    // new-user steps: the emulators' profiles that are nobody's yet
 int newFromSel = 0;                  // ... and the row chosen: 0 a new user, then one per profile
+int newFromFirst = 0;                // ... and the first row in view, when there are more than fit
 int userShown = 0;                   // the section whose contents are on screen (lags the cursor)
 int userWanted = -1;
 double userWantedAt = 0;
@@ -13906,7 +13907,7 @@ void OpenUserPage(int user) {
     Push(Scr::User);
 }
 
-constexpr size_t kNewFromRows = 5; // what the first step has room for under "a new user"
+constexpr int kNewFromRows = 5; // the rows the first step has room for above the footer; more are scrolled to
 
 // The "new user" steps: (whose profile,) name, picture, done. `done` gets the new user's index,
 // or -1 if the steps were left without creating one; by then the steps' page
@@ -13924,8 +13925,7 @@ void StartAddUser(std::function<void(int newIndex)> done) {
     // An emulator's own profiles only become users here, when asked for: with
     // any that are nobody's yet, the first step offers them beside a new user.
     newFrom = FreeProfiles();
-    if (newFrom.size() > kNewFromRows) newFrom.resize(kNewFromRows);
-    newFromSel = 0;
+    newFromSel = newFromFirst = 0;
     newWantEntry = newFrom.empty();
     uSub = newFrom.empty() ? USub::NewName : USub::NewFrom;
     Push(Scr::User);
@@ -14713,10 +14713,26 @@ void DrawNewUserFrom() {
     Text(L"Crea un usuario nuevo o añade un perfil que ya existe en un emulador.", 0, 124, W, 40, 21.6f, T.text, Center);
     Text(L"Un perfil de un emulador conserva sus datos de guardado.", 0, 158, W, 32, kUNote, T.sub, Center);
     const float x = 298.5f, w = 683;
-    const int n = static_cast<int>(newFrom.size()) + 1;
+    const int n = static_cast<int>(newFrom.size()) + 1, vis = (std::min)(n, kNewFromRows);
     newFromSel = (std::max)(0, (std::min)(newFromSel, n - 1));
-    for (int i = 0; i < n; i++) {
-        const float ry = 208 + i * kURowH;
+    // With more rows than fit, the list moves a whole row at a time, as a picker's does.
+    newFromFirst = (std::max)((std::max)(0, newFromSel - vis + 1), (std::min)((std::min)(newFromFirst, newFromSel), n - vis));
+    Scroller list;
+    list.key = &newFromFirst;
+    list.hi = static_cast<float>(n - vis) * kURowH;
+    list.get = [] { return static_cast<float>(newFromFirst) * kURowH; };
+    list.set = [n, vis](float v) {
+        newFromFirst = (std::max)(0, (std::min)(n - vis, static_cast<int>(lroundf(v / kURowH))));
+        newFromSel = (std::max)(newFromFirst, (std::min)(newFromFirst + vis - 1, newFromSel));
+    };
+    const int drag = AddScroll(x, 208, w, vis * kURowH, std::move(list));
+    if (n > vis) {
+        const float track = vis * kURowH - 12, len = track * vis / n;
+        RRect(x + w + 14, 214 + (track - len) * newFromFirst / static_cast<float>(n - vis), 3, len, 1.5f, T.sub);
+        AddScrollBar(drag, x + w + 14, 214, track, len, static_cast<float>(n - vis) * kURowH);
+    }
+    for (int i = newFromFirst; i < newFromFirst + vis; i++) {
+        const float ry = 208 + (i - newFromFirst) * kURowH;
         Line(x, ry + 0.5f, x + w, ry + 0.5f, T.sep, 1);
         Line(x, ry + kURowH + 0.5f, x + w, ry + kURowH + 0.5f, T.sep, 1);
         if (i == newFromSel && S2()) RRect(x - 7, ry - 2, w + 13.67f, kURowH + 5, 8, T.focusBg);
