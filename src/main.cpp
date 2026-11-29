@@ -3797,7 +3797,16 @@ std::wstring PickKeys() {
     return PickWithDialog(false, false, true);
 }
 void RevealFile(const std::wstring& file) {
-    if (simulate) return; // offscreen test run: nothing may open on the desktop
+    // A folder is opened itself: "/select" would show its parent with it selected (#19).
+    const DWORD a = GetFileAttributesW(file.c_str());
+    if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
+        OpenFolder(file);
+        return;
+    }
+    if (simulate) { // offscreen test run: nothing may open on the desktop
+        Log(L"would select: %s", file.c_str());
+        return;
+    }
     std::wstring arg = L"/select,\"" + file + L"\"";
     ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
 }
@@ -3834,8 +3843,14 @@ bool CopyToClipboard(const std::wstring& text) {
     CloseClipboard();
     return ok;
 }
+void DebugLogLine(const std::wstring& line) {
+    Log(L"%s", line.c_str());
+}
 bool OpenUrl(const std::wstring& url) {
-    if (simulate) return true; // offscreen test run: nothing may open on the desktop
+    if (simulate) { // offscreen test run: nothing may open on the desktop
+        Log(L"would open url: %s", url.c_str());
+        return true;
+    }
     return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
 }
 // OBS Studio's installer (and its Steam copy) records its folder as the
@@ -3885,9 +3900,12 @@ int OpenObs() {
     return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, bin.c_str(), SW_SHOWNORMAL)) > 32 ? 1 : -1;
 }
 bool OpenFolder(const std::wstring& dir) {
-    if (simulate) return true; // offscreen test run: nothing may open on the desktop
     const DWORD a = GetFileAttributesW(dir.c_str());
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    if (simulate) { // offscreen test run: nothing may open on the desktop
+        Log(L"would open folder: %s", dir.c_str());
+        return true;
+    }
     return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
 }
 std::vector<bool> ConnectedPads() {

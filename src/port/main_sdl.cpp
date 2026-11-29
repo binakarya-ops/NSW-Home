@@ -1230,8 +1230,16 @@ std::wstring PickKeys() {
     return PickWithDialog(false, false, true);
 }
 void RevealFile(const std::wstring& file) {
-    if (simulate) return; // offscreen or scripted run: nothing may open on the desktop
     std::string path = port::NativePath(file);
+    struct stat st;
+    if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) { // a folder is opened itself (#19)
+        OpenFolder(file);
+        return;
+    }
+    if (simulate) { // offscreen or scripted run: nothing may open on the desktop
+        Log("would select: %s", path.c_str());
+        return;
+    }
 #ifdef __APPLE__
     RunDetached({"/usr/bin/open", "-R", path});
 #else
@@ -1242,7 +1250,10 @@ void RevealFile(const std::wstring& file) {
 #endif
 }
 bool OpenUrl(const std::wstring& url) {
-    if (simulate) return true; // offscreen or scripted run: nothing may open on the desktop
+    if (simulate) { // offscreen or scripted run: nothing may open on the desktop
+        Log("would open url: %s", port::Utf8(url).c_str());
+        return true;
+    }
 #ifdef __APPLE__
     RunDetached({"/usr/bin/open", port::Utf8(url)});
     return true;
@@ -1282,8 +1293,13 @@ bool CopyToClipboard(const std::wstring& text) {
     return SDL_SetClipboardText(port::Utf8(text).c_str()) == 0;
 }
 bool OpenFolder(const std::wstring& dir) {
-    if (simulate) return true; // offscreen or scripted run: nothing may open on the desktop
     std::string path = port::NativePath(dir);
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    if (simulate) { // offscreen or scripted run: nothing may open on the desktop
+        Log("would open folder: %s", path.c_str());
+        return true;
+    }
 #ifdef __APPLE__
     RunDetached({"/usr/bin/open", path});
     return true;

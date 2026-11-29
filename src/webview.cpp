@@ -401,6 +401,10 @@ void CloseView() {
 }
 } // namespace
 
+} // namespace web
+void DebugLogLine(const std::wstring& line); // main.cpp: a line of debug.log (--log)
+namespace web {
+
 bool Open(const std::wstring& u, const std::string& profile, uint32_t ground) {
     if (!Available()) return false;
     CloseView();
@@ -410,7 +414,8 @@ bool Open(const std::wstring& u, const std::string& profile, uint32_t ground) {
     wantGround = ground;
     title.clear();
     url = u;
-    if (!host) {
+    if (!host) { // offscreen test run: no view, the page it would show is logged
+        DebugLogLine(L"would show page: " + u);
         state = State::Offscreen;
         return true;
     }
