@@ -1141,6 +1141,125 @@ struct Hint {
 
 void OnButtonImpl(Btn b);
 
+// ---- footer layout dump (tools/footer_test.sh, issue #18) ----
+// With NSWHOME_FOOTDUMP=<file> every frame writes where each footer piece was
+// put (layout units, the 16:9 space; SideRoom() included), one footer to a
+// group: "box <group> <x0> <x1> <what>", "limit <group> <left> <right>" (the
+// room the footer may use) and "want <group> <needed> <room>" (the width its
+// hints would take at their full size against the room they have).
+const std::wstring& LangText(const std::wstring& s); // the menu's language, below
+struct FootBox {
+    int group;
+    char kind; // b box, l limit, w want, o where a piece was before issue #18's fix
+    float a, b;
+    std::wstring what;
+};
+std::vector<FootBox> footBoxes;
+int footGroup = 0;
+float footLeft = 1e9f; // where this frame's last footer's leftmost hint begins (1e9: none yet)
+std::wstring FootDumpFile() {
+    wchar_t buf[1024];
+    const DWORD n = GetEnvironmentVariableW(L"NSWHOME_FOOTDUMP", buf, 1024);
+    return n > 0 && n < 1024 ? std::wstring(buf, n) : std::wstring();
+}
+bool FootDumping() {
+    static const bool on = !FootDumpFile().empty();
+    return on;
+}
+void FootGroup(float left, float right, float needed, float room) {
+    if (!FootDumping()) return;
+    footGroup++;
+    footBoxes.push_back({footGroup, 'l', left, right, L""});
+    footBoxes.push_back({footGroup, 'w', needed, room, L""});
+}
+void FootPut(float x0, float x1, const std::wstring& what) {
+    if (FootDumping()) footBoxes.push_back({footGroup, 'b', x0, x1, what});
+}
+void FootOld(float x0, float x1, const std::wstring& what) {
+    if (FootDumping()) footBoxes.push_back({footGroup, 'o', x0, x1, what});
+}
+void FootDumpFrame() {
+    if (!FootDumping()) return;
+    // (Written whole to a side file first, then put in place, so that a reader never sees half of one.)
+    const std::wstring file = FootDumpFile(), part = file + L".part";
+    FILE* f = nullptr;
+    if (!_wfopen_s(&f, part.c_str(), L"wb") && f) {
+        for (const FootBox& b : footBoxes) {
+            std::wstring one = b.what;
+            for (wchar_t& c : one)
+                if (c == L'\n') c = L' ';
+            const std::string what = Narrow(one);
+            fprintf(f, "%s %d %.2f %.2f %s\n", b.kind == 'b' ? "box" : b.kind == 'l' ? "limit" : b.kind == 'o' ? "old" : "want", b.group, b.a, b.b,
+                    what.c_str());
+        }
+        fclose(f);
+        MoveFileExW(part.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    footBoxes.clear();
+    footGroup = 0;
+}
+
+// A footer's hints keep their full size when they fit between `left` and the
+// right edge they start from; otherwise every label is set smaller by the
+// same factor (the discs and the gaps stay), so that they do. 1 = full size.
+float HintFit(float textTotal, float fixedTotal, float room) {
+    if (textTotal <= 0 || textTotal + fixedTotal <= room) return 1.0f;
+    return (std::max)(0.5f, (room - fixedTotal) / textTotal * 0.98f); // (a little spare: widths are not quite linear)
+}
+
+// `s` in the menu's language, cut short with "…" to at most `room` wide.
+std::wstring Ellipsized(const std::wstring& s, float size, float room, bool translate = true) {
+    const std::wstring& t = translate ? LangText(s) : s;
+    if (TextWidth(t, size) <= room) return t;
+    size_t lo = 0, hi = t.size();
+    while (lo < hi) {
+        const size_t mid = (lo + hi + 1) / 2;
+        if (TextWidth(t.substr(0, mid) + L"…", size) <= room) lo = mid;
+        else hi = mid - 1;
+    }
+    if (lo > 0 && t[lo - 1] >= 0xD800 && t[lo - 1] < 0xDC00) lo--; // (never half a surrogate pair)
+    return t.substr(0, lo) + L"…";
+}
+
+// The labels of one footer as they are drawn, and their size: full size when
+// they fit in `room` with `fixedTotal` (discs and gaps), else smaller by the
+// same factor, measured, down to half; what still does not fit then cuts the
+// longest label short ("…"). Each label is given in the menu's language.
+float FitLabels(const std::vector<std::wstring>& labels, float base, float fixedTotal, float room, std::vector<std::wstring>& shown) {
+    shown.clear();
+    float total = 0;
+    for (const std::wstring& l : labels) {
+        shown.push_back(LangText(l));
+        total += TextWidth(shown.back(), base);
+    }
+    float size = base * HintFit(total, fixedTotal, room);
+    const auto sum = [&] {
+        float s = 0;
+        for (const std::wstring& l : shown) s += TextWidth(l, size);
+        return s;
+    };
+    if (size < base) {
+        total = sum();
+        for (int i = 0; i < 12 && total + fixedTotal > room && size > base * 0.5f; i++) {
+            size = (std::max)(base * 0.5f, size * 0.97f);
+            total = sum();
+        }
+    }
+    while (total + fixedTotal > room + 0.01f) {
+        size_t longest = 0;
+        float lw = -1;
+        for (size_t i = 0; i < shown.size(); i++) {
+            const float w = TextWidth(shown[i], size);
+            if (w > lw) lw = w, longest = i;
+        }
+        const float cut = lw - (total + fixedTotal - room);
+        if (cut < size) break; // (nothing left to cut)
+        shown[longest] = Ellipsized(shown[longest], size, cut);
+        total = sum();
+    }
+    return size;
+}
+
 // What the footer showed last frame, and what it showed before the last
 // screen change, so the old hints can fade out while the new ones fade in.
 std::vector<Hint> shownHints, fadingHints;
@@ -1154,16 +1273,33 @@ bool SameHints(const std::vector<Hint>& a, const std::vector<Hint>& b) {
     return true;
 }
 
-void DrawHints(const std::vector<Hint>& hints, float a, bool clickable) {
+// Returns where the next wording to the left would end (for a page that puts
+// more of its own there); `leftEdge` is as far left as the hints may go.
+float DrawHints(const std::vector<Hint>& hints, float a, bool clickable, float leftEdge) {
     Theme T = Th();
     // Places measured on walkthrough.mp4 at 96 s ("Opciones", "Confirmar"): the
     // last wording ends on pixel column 1823, each disc is centred 34.5 px
     // left of its wording's first stroke and 62.5 px right of the wording before.
     float x = 1215 + Px(2) + SideRoom(); // (on the screen's right edge, however wide)
+    float textTotal = 0;
+    std::vector<std::wstring> labels, shown;
+    for (const Hint& h : hints) {
+        labels.push_back(h.label);
+        textTotal += TextWidth(h.label, 23.4f);
+    }
+    const float fixedTotal = hints.empty() ? 0.0f : hints.size() * (33.5f - 11.5f + Px(61.5f)) - (Px(61.5f) - 11.5f);
+    const float size = FitLabels(labels, 23.4f, fixedTotal, x - leftEdge, shown);
+    FootGroup(leftEdge, x, textTotal + fixedTotal, x - leftEdge);
+    if (footLeft > x) footLeft = x;
+    size_t k = hints.size();
     for (auto it = hints.rbegin(); it != hints.rend(); ++it) {
-        float tw = TextWidth(it->label, 23.4f);
+        --k; // (the label as given whenever it is drawn whole, as before)
+        const std::wstring& label = shown[k] == LangText(it->label) ? it->label : shown[k];
+        float tw = TextWidth(label, size);
         float left = x - tw - 33.5f;
-        Text(it->label, x - tw, 660, tw + 4, 40, 23.4f, alpha(T.text, a));
+        FootPut(left, x, std::wstring(it->glyph) + L" " + shown[k]);
+        footLeft = (std::min)(footLeft, left);
+        Text(label, x - tw, 660 + (23.4f - size) * 0.5f, tw + 4, 40, size, alpha(T.text, a));
         // Filled button glyphs from the console's symbol font when it is
         // available: U+E0E0.. are A B X Y, U+E0EF/E0F0 are plus and minus.
         wchar_t g = it->glyph[0];
@@ -1185,6 +1321,11 @@ void DrawHints(const std::vector<Hint>& hints, float a, bool clickable) {
         }
         x = left + 11.5f - Px(61.5f);
     }
+    return x;
+}
+float DrawHints(const std::vector<Hint>& hints, float a, bool clickable) {
+    footLeft = 1e9f;
+    return DrawHints(hints, a, clickable, ScreenL() + 40);
 }
 
 void Footer(const std::vector<Hint>& hints, bool line = true) {
@@ -1217,8 +1358,10 @@ void Footer(const std::vector<Hint>& hints, bool line = true) {
             Circle(76.5f, 672, 3, T.bg);
             Circle(99.5f, 690, 3, T.bg);
         }
-        if (crossfade) DrawHints(fadingHints, 1 - p, false);
-        DrawHints(hints, crossfade ? p : 1.0f, true);
+        // (As far left as the controller pair's right edge and a gap.)
+        footLeft = 1e9f; // (the leftmost of both, while they cross-fade)
+        if (crossfade) DrawHints(fadingHints, 1 - p, false, ScreenL() + 130);
+        DrawHints(hints, crossfade ? p : 1.0f, true, ScreenL() + 130);
         shownHints = hints;
         shownLine = line;
         return;
@@ -1270,10 +1413,28 @@ void Footer(const std::vector<Hint>& hints, bool line = true) {
     }
 
     float x = 1238 + SideRoom();
+    // As far left as the controller figure's right edge and a gap; smaller
+    // wording when the hints would not fit (HintFit).
+    const float leftEdge = ScreenL() + 130;
+    float textTotal = 0;
+    std::vector<std::wstring> labels, shown;
+    for (const Hint& h : hints) {
+        labels.push_back(h.label);
+        textTotal += TextWidth(h.label, 21);
+    }
+    const float fixedTotal = hints.empty() ? 0.0f : hints.size() * 62.0f - 26.0f;
+    const float size = FitLabels(labels, 21, fixedTotal, x - leftEdge, shown);
+    FootGroup(leftEdge, x, textTotal + fixedTotal, x - leftEdge);
+    footLeft = x;
+    size_t k = hints.size();
     for (auto it = hints.rbegin(); it != hints.rend(); ++it) {
-        float tw = TextWidth(it->label, 21);
+        --k;
+        const std::wstring& label = shown[k] == LangText(it->label) ? it->label : shown[k];
+        float tw = TextWidth(label, size);
         float left = x - tw - 36;
-        Text(it->label, x - tw, 664, tw + 4, 36, 21, T.text);
+        FootPut(left, x, std::wstring(it->glyph) + L" " + shown[k]);
+        footLeft = left;
+        Text(label, x - tw, 664 + (21 - size) * 0.5f, tw + 4, 36, size, T.text);
         Circle(left + 13, 682, 12.5f, T.text);
         Text(it->glyph, left, 669, 26, 25, 16, T.bg, Center, 700);
         Btn b = it->btn;
@@ -10486,9 +10647,21 @@ void DrawPadTest() {
     else if (padTest.armed && padTest.holdAt < 0) padTest.holdAt = now;
     const float held = padTest.holdAt < 0 ? 0.0f : (std::min)(1.0f, static_cast<float>(now - padTest.holdAt));
     Footer({{L"B", L"Atrás", Btn::B}});
+    // The way out, from the controller figure to the hint, set smaller when
+    // the language's wording would run into the hint (issue #18).
     const wchar_t* how = L"Para terminar, mantén pulsado un botón del mando o pulsa Esc.";
-    Text(how, 140, 660, 760, 40, 18.6f, T.text);
-    if (held > 0) Rect(140, 699, TextWidth(how, 18.6f) * held, 3, T.accent);
+    // (Smaller down to 12, then cut short with "…".)
+    const float howRoom = (std::max)(0.0f, footLeft - 24 - 140), howFull = TextWidth(how, 18.6f);
+    float howSize = 18.6f;
+    if (howFull > howRoom) {
+        howSize = (std::max)(12.0f, 18.6f * howRoom / howFull * 0.98f);
+        while (howSize > 12.0f && TextWidth(how, howSize) > howRoom) howSize = (std::max)(12.0f, howSize * 0.97f);
+    }
+    const std::wstring howShown = TextWidth(how, howSize) > howRoom ? Ellipsized(how, howSize, howRoom) : std::wstring(how);
+    const float howW = TextWidth(howShown, howSize);
+    Text(howShown, 140, 660 + (18.6f - howSize) * 0.5f, howSize == 18.6f ? 760 : howW + 4, 40, howSize, T.text);
+    FootPut(140, 140 + howW, LangText(howShown));
+    if (held > 0) Rect(140, 699, howW * held, 3, T.accent);
     if (held >= 1) PadTestLeave();
 }
 
@@ -15535,7 +15708,7 @@ void DrawViewer() {
     if (g) what = g->name + L"   ·   " + what;
     wchar_t pos[32];
     swprintf_s(pos, L"%d/%d   ", shotSel + 1, n);
-    Text(pos + what, 48 + ScreenL(), 660, 620, 60, 19.8f, ink);
+    const std::wstring info = pos + what; // drawn below, once the hints' room is known
     // Deleting is only offered for NSW-Home's own files.
     const bool own = shotSel < static_cast<int>(shotTag.size()) && !shotTag[shotSel].empty();
     struct VHint {
@@ -15547,8 +15720,13 @@ void DrawViewer() {
     const VHint hints[3] = {{0xE0E1, L"B", L"Atrás", Btn::B}, {0xE0E3, L"Y", L"Mostrar en la carpeta", Btn::Y},
                             {0xE0E2, L"X", L"Borrar", Btn::X}};
     float x = 1232 + SideRoom();
+    float hintsW = 0;
+    for (int i = 0; i < (own ? 3 : 2); i++) hintsW += TextWidth(hints[i].label, 19.8f) + 56;
+    FootGroup(48 + ScreenL(), x, hintsW + (std::min)(620.0f, TextWidth(info, 19.8f)), x - (48 + ScreenL()));
     for (int i = 0; i < (own ? 3 : 2); i++) {
         const float tw = TextWidth(hints[i].label, 19.8f), left = x - tw - 30;
+        FootPut(left, x, LangText(hints[i].label));
+        footLeft = left;
         Text(hints[i].label, x - tw, 660, tw + 4, 60, 19.8f, ink);
         if (!Symbol(hints[i].sym, left + 10, 684.5f, 21.0f, ink)) {
             Circle(left + 10, 690, 10, ink);
@@ -15558,6 +15736,12 @@ void DrawViewer() {
         AddHit(left - 4, 664, tw + 40, 52, [b] { OnButtonImpl(b); });
         x = left - 26;
     }
+    // The picture's number and name on the left, cut short ("…") before the hints.
+    // (Not through the translations: it is a game's and a file's name.)
+    const float room = (std::max)(0.0f, (std::min)(620.0f, footLeft - 24 - (48 + ScreenL())));
+    const std::wstring shown = Ellipsized(info, 19.8f, room, false);
+    Text(shown, 48 + ScreenL(), 660, 620, 60, 19.8f, ink);
+    FootPut(48 + ScreenL(), 48 + ScreenL() + TextWidth(shown, 19.8f), shown);
 }
 
 void ViewerButton(Btn b) {
@@ -15855,18 +16039,67 @@ void DrawPadsOrder() {
     Text(L"para empezar.", Px(938), by - 21, 300, 44, 24.1f, T.text);
 
     // Footer. The console's two "-/+" hints are its own; they are kept in
-    // identical mode and answer as every console-only function does.
+    // identical mode and answer as every console-only function does. The
+    // console's Spanish places are kept for its wording; in any other they
+    // are laid out from the right, from the widths of the wording, with the
+    // Spanish gaps (issue #18: fixed places ran the English into each other).
+    // The B hint is drawn last, as before (its clickable area on top); this is
+    // where DrawHints will end it, less the screen's side room: the pairs keep
+    // to the centred layout.
+    const float bNext = 1215 + Px(2) - TextWidth(L"Atrás", 23.4f) - 33.5f + 11.5f - Px(61.5f);
     if (cfg.identical) {
-        const auto pair = [&](float px, const wchar_t* note, float notePx, const wchar_t* label, float labelPx) {
+        const auto pair = [&](float px, const wchar_t* note, float noteX, float noteSize, const std::wstring& label, float labelX,
+                              float labelSize) {
             PadGlyph(0xE0F0, L"-", Px(px), Px(1019), 24.45f, T.text, band);
             Text(L"/", Px(px + 34.5f) - 10, 660, 20, 40, 23.4f, T.text, Center);
             PadGlyph(0xE0EF, L"+", Px(px + 69), Px(1019), 24.45f, T.text, band);
-            if (note) Text(note, Px(notePx), 661, 120, 40, 18.6f, T.text);
-            Text(label, Px(labelPx), 660, 300, 40, 22.9f, T.text);
-            AddHit(Px(px) - 14, 658, Px(labelPx - px) + TextWidth(label, 22.9f) + 18, 46, [] { ConsoleOnly(); });
+            if (note) Text(note, noteX, 661 + (18.6f - noteSize) * 0.5f, TextWidth(note, noteSize) + 4, 40, noteSize, T.text);
+            Text(label, labelX, 660 + (22.9f - labelSize) * 0.5f, TextWidth(label, labelSize) + 4, 40, labelSize, T.text);
+            FootPut(Px(px) - 12.5f, labelX + TextWidth(label, labelSize), std::wstring(L"-/+ ") + (note ? LangText(note) : L"") + L" " + LangText(label));
+            AddHit(Px(px) - 14, 658, labelX - Px(px) + TextWidth(label, labelSize) + 18, 46, [] { ConsoleOnly(); });
         };
-        pair(619.5f, nullptr, 0, L"El mando no responde", 724);
-        pair(1139.5f, L"(mantener)", 1248, L"Buscar mandos", 1404);
+        const wchar_t *label1 = L"El mando no responde", *note2 = L"(mantener)", *label2 = L"Buscar mandos";
+        // (For the test: the pairs and the B hint in one footer group.)
+        FootGroup(Px(48), 1215 + Px(2) + SideRoom(), 0, 0);
+        FootPut(bNext + SideRoom() - 11.5f + Px(61.5f), 1215 + Px(2) + SideRoom(), L"B " + LangText(L"Atrás"));
+        if (LangText(label1) == label1 && LangText(note2) == note2 && LangText(label2) == label2) {
+            pair(619.5f, nullptr, 0, 18.6f, label1, Px(724), 22.9f);
+            pair(1139.5f, note2, Px(1248), 18.6f, label2, Px(1404), 22.9f);
+        } else {
+            // The Spanish gaps, in units: the second wording ends kGapB before
+            // where the B hint's next wording would end; "(mantener)" ends kGapN
+            // before it; the plus disc is centred Px(39.5) before that, the
+            // minus Px(69) before the plus; the first wording ends kGap1 before
+            // the second minus and starts Px(35.5) after its own plus.
+            const float kGapB = 11.12f, kGapN = 14.02f, kGap1 = 48.48f;
+            const float w1 = TextWidth(label1, 22.9f), wn = TextWidth(note2, 18.6f), w2 = TextWidth(label2, 22.9f);
+            // (+12.5: the first minus disc's half, left of its centre.)
+            const float fixed = kGapB + kGapN + Px(39.5f + 69) + kGap1 + Px(35.5f + 69) + 12.5f;
+            const float room = bNext - Px(48); // the centred layout's side margin, as the Spanish keeps
+            float fit = HintFit(w1 + wn + w2, fixed, room);
+            std::wstring t1 = LangText(label1), t2 = LangText(label2);
+            const auto total = [&] { return TextWidth(t1, 22.9f * fit) + TextWidth(note2, 18.6f * fit) + TextWidth(t2, 22.9f * fit) + fixed; };
+            // Measured, smaller down to half; then the longer wording cut short.
+            for (int i = 0; i < 12 && fit < 1 && fit > 0.5f && total() > room; i++) fit = (std::max)(0.5f, fit * 0.97f);
+            for (int i = 0; i < 4 && total() > room + 0.01f; i++) {
+                std::wstring& longer = TextWidth(t1, 22.9f * fit) >= TextWidth(t2, 22.9f * fit) ? t1 : t2;
+                const float cut = TextWidth(longer, 22.9f * fit) - (total() - room);
+                if (cut < 22.9f * fit) break;
+                longer = Ellipsized(longer, 22.9f * fit, cut, false);
+            }
+            const float s1 = 22.9f * fit, sn = 18.6f * fit;
+            const float x2 = bNext - kGapB - TextWidth(t2, s1);
+            const float xn = x2 - kGapN - TextWidth(note2, sn);
+            const float minus2 = xn - Px(39.5f + 69);
+            const float x1 = minus2 - kGap1 - TextWidth(t1, s1);
+            const float minus1 = x1 - Px(35.5f + 69);
+            // (Where the console's Spanish places put this wording, for the test.)
+            FootOld(Px(619.5f) - 12.5f, Px(724) + w1, LangText(label1));
+            FootOld(Px(1139.5f) - 12.5f, Px(1248) + wn, LangText(note2));
+            FootOld(Px(1404), Px(1404) + w2, LangText(label2));
+            pair(minus1 * 1.5f, nullptr, 0, sn, t1 == LangText(label1) ? std::wstring(label1) : t1, x1, s1);
+            pair(minus2 * 1.5f, note2, xn, sn, t2 == LangText(label2) ? std::wstring(label2) : t2, x2, s1);
+        }
     }
     DrawHints({{L"B", L"Atrás", Btn::B}}, 1, true);
 }
@@ -21224,6 +21457,8 @@ void Draw(double t, float dt) {
     EndCursors(dt);
     PcFrame(dt);
     A11yEndFrame();
+    FootDumpFrame();
+    footLeft = 1e9f; // (no footer drawn yet in the next frame)
 }
 
 bool Animating() {
