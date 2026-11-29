@@ -15,6 +15,7 @@ from PIL import Image
 
 def main():
     png, rows = sys.argv[1], int(sys.argv[2])
+    pitch = 120 if rows > 5 else 129  # six rows (identical mode with "Configure Controllers") are closer
     im = Image.open(png).convert("L")
     W, H = im.size
     s = min(W / 1920, H / 1080)
@@ -25,9 +26,9 @@ def main():
     bad = []
     lines = []
     for i in range(rows):
-        top = 225 + i * 129
+        top = 225 + i * pitch
         # Inside the cursor's border and above the rule under the row.
-        x0, x1, y0, y1 = X(1330), X(1814), Y(top + 8), Y(top + 129 - 6)
+        x0, x1, y0, y1 = X(1330), X(1814), Y(top + 8), Y(top + pitch - 6)
         bg = px[X(1330), Y(top + 10)]
         ink_rows = []
         right = 0
@@ -66,7 +67,9 @@ def main():
         hs = sorted(h for _, h in lines)
         med = hs[len(hs) // 2]
         for i, h in lines:
-            if h > med * 1.6 or h < med * 0.55:
+            # (A line of lower-case letters with no ascender or descender, "мыши", is about
+            # 0.5 of the median: the bound is below that; the bug this catches was 4 times the size.)
+            if h > med * 1.6 or h < med * 0.45:
                 bad.append("row %d: a line %d px high, the others about %d: not one size" % (i, h, med))
     for b in bad:
         print("  " + b)

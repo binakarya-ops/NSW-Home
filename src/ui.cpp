@@ -14849,12 +14849,31 @@ bool PadsMapOffered() {
     return pads::Reads() || pads::DebugFaking();
 }
 
+// In identical mode the console's five rows are kept and "Configurar los mandos" is a
+// sixth, under them, once there is something for it: a generic pad that has pressed a
+// button, or a model of pad configured before (issue #18: the Switch 2 style had no way in).
+bool PadsMapRowS2() {
+    if (!cfg.identical || !PadsMapOffered()) return false;
+    for (const auto& r : pads::RawSnapshot())
+        if (r.active || r.from == pads::kMapSaved) return true;
+    for (const auto& kv : cfg.console)
+        if (kv.first.compare(0, 9, "pads.map.") == 0) return true;
+    return false;
+}
+
 int PadsRowCount() {
-    return cfg.identical ? 5 : PadsMapOffered() ? 2 : 1;
+    return cfg.identical ? 5 + PadsMapRowS2() : PadsMapOffered() ? 2 : 1;
 }
 
 const PadsRow& PadsRowAt(int i) {
-    return !cfg.identical && i == 1 ? kPadsMapRow : kPadsRows[i];
+    if (cfg.identical) return i == 5 ? kPadsMapRow : kPadsRows[i];
+    return i == 1 ? kPadsMapRow : kPadsRows[i];
+}
+
+// The rows are the console's 129 px apart from row 225; six of them would run over the
+// footer's rule (row 968), so then they are 120 px apart (the last one ends on row 945).
+float PadsRowPitch(int count) {
+    return count > 5 ? 120.0f : 129.0f;
 }
 
 // Which of the players' pads the emulator has no entry for (they have to be
@@ -14964,10 +14983,11 @@ void DrawPadsS2() {
     // Rows 129 px apart from row 225, a rule under each from pixel 1320 to
     // 1807, labels from pixel 1345; the cursor's outside edge is 1306-1821.
     const int count = PadsRowCount();
+    const float pitch = PadsRowPitch(count);
     padsUi.sel = (std::min)(padsUi.sel, count - 1);
     for (int i = 0; i < count; i++) {
         const PadsRow& r = PadsRowAt(i);
-        const float top = Px(225.0f + i * 129.0f), h = Px(129);
+        const float top = Px(225.0f + i * pitch), h = Px(pitch);
         if (i == padsUi.sel) {
             RRect(Px(1309), top - Px(2), Px(509), h + Px(4), 6, T.focusBg);
             CursorFill(T.focusBg);
@@ -15065,7 +15085,7 @@ void PadsButton(Btn b) {
         if (!S2() || padsUi.sel == 0) {
             PlaySfx(Sfx::Ok);
             PadsOpenOrder();
-        } else if (!cfg.identical && padsUi.sel == 1) {
+        } else if (&PadsRowAt(padsUi.sel) == &kPadsMapRow) {
             PlaySfx(Sfx::Ok);
             OpenPadMap();
         } else {
@@ -15088,6 +15108,15 @@ void PadsButton(Btn b) {
 }
 
 bool DebugPads(const std::wstring& name) {
+    // pads-gen: a HORIPAD (a generic pad) next to an Xbox pad, the sixth row in identical
+    // mode; pads-gen-map: that row chosen and opened (the pad list of the mapping page).
+    if (name == L"pads-gen" || name == L"pads-gen-sel" || name == L"pads-gen-map") {
+        pads::DebugFake("hori xbox");
+        PushNow(Scr::Pads); // (no transition: A below starts the mapping page's own)
+        if (name != L"pads-gen") padsUi.sel = PadsRowCount() - 1;
+        if (name == L"pads-gen-map") PadsButton(Btn::A);
+        return true;
+    }
     if (name == L"pads-set" || name == L"pads-order" || name == L"pads-none" || name == L"pads-jc") {
         pads::DebugFake(name == L"pads-none" ? "" : name == L"pads-jc" ? "jcl jcr:50 pro" : "ds5:85 pro:50 jc:100 xbox");
         Push(Scr::Pads);

@@ -6,7 +6,8 @@
 #    unplug and plug in again, two identical pads, a pad that another program also shows as an
 #    XInput slot, phantom joysticks, the mapping's text, the menu's remapping on top).
 # 2. The configuration page drawn offscreen in both styles, light and dark (test states padmap-*,
-#    pads-set), and the Controllers page with its new row outside identical mode.
+#    pads-set), and the Controllers page with its new row outside identical mode; in identical mode
+#    (Switch 2 style) its sixth row with a generic pad, the mapping page opened from it, and B back.
 # 3. A mapping changed on the page is saved per model of pad, comes back at the next start, and
 #    "Restablecer" removes it.
 # NSW-Home runs on a data folder of its own in the temporary directory; no emulator is started or
@@ -77,6 +78,31 @@ for n in sorted(os.listdir(d)):
     seen[h] = n
 print("  ok   every state draws a picture of its own")
 EOF
+
+echo "identical mode, Switch 2 style: the sixth row"
+for d in 1 0; do
+  config 2 $d 1
+  for s in pads-gen pads-gen-sel pads-gen-map; do
+    f="$T/shots/id-s2d$d-$s.png"
+    nsw "$EXE" --shot "$s" "$(W "$f")" >/dev/null 2>&1
+    size=$(stat -c %s "$f" 2>/dev/null || echo 0)
+    if [ "$size" -gt 20000 ]; then ok "identical, dark=$d: $s"; else bad "identical dark=$d: $s not drawn"; fi
+  done
+  if python tools/padpage_check.py "$(W "$T/shots/id-s2d$d-pads-gen-sel.png")" 6 >/dev/null; then ok "six rows laid out (dark=$d)"; else bad "six rows (dark=$d)"; fi
+  if python tools/ultrawide_check.py same "$(W "$T/shots/id-s2d$d-pads-gen-sel.png")" "$(W "$T/shots/id-s2d$d-pads-gen-map.png")" >/dev/null; then
+    bad "A on the row did not open the mapping page (dark=$d)"; else ok "A on the row opens the mapping page (dark=$d)"; fi
+  # B on the mapping page: back on the Controllers page and its six rows (the cursor's glow moves,
+  # so the still is checked as a Controllers page, not compared).
+  mkdir -p "$T/seqb$d"
+  nsw "$EXE" --shotseq pads-gen-map "$(W "$T/seqb$d")" 40 "B@10" >/dev/null 2>&1
+  last=$(ls "$T/seqb$d"/*.png 2>/dev/null | tail -1)
+  if [ -n "$last" ] && python tools/padpage_check.py "$(W "$last")" 6 >/dev/null; then
+    ok "B returns to the Controllers page (dark=$d)"; else bad "B does not return to the Controllers page (dark=$d): $last"; fi
+done
+# No generic pad: the console's five rows only (Xbox and DualSense need no configuring).
+config 2 1 1
+nsw "$EXE" --shot pads-set "$(W "$T/shots/id-none.png")" >/dev/null 2>&1
+if python tools/padpage_check.py "$(W "$T/shots/id-none.png")" 5 >/dev/null; then ok "no generic pad: five rows"; else bad "no generic pad: not five rows"; fi
 
 echo "a mapping saved per model, restored, and reset"
 config 1 0 0

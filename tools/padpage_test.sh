@@ -3,7 +3,8 @@
 # offscreen stills of the page in several languages, window sizes and both themes, each
 # checked by tools/padpage_check.py (one text size for every row, the text inside its row
 # and the column, at most two lines). Both the identical-mode page (the console's five
-# rows) and the usual one (two rows) are checked. The Spanish page is the console's:
+# rows; six, "Configure Controllers" last, with a generic pad: state pads-gen) and the usual one
+# (two rows) are checked. The Spanish page is the console's:
 # its stills are compared with REF's, which must be identical.
 #   bash tools/padpage_test.sh
 #   EXE=<program>   the build to test (default build/dev.exe)
@@ -26,12 +27,13 @@ shot() { # <program> <size> <state> <png>
 for lang in USen EUen EUde EUfr JPja EUru USpt EUit KRko CNzh EUnl EUes; do
   for size in 2472x1407 1920x1080 1280x720 2560x1080; do
     for theme in 2 2l; do
-      for mode in on- ""; do
-        rows=$([ "$mode" = on- ] && echo 5 || echo 2)
-        png="$T/shots/${lang}_${size}_${mode}pads-$theme.png"
-        shot "$EXE" $size "lang:$lang:${mode}pads-$theme" "$png"
+      for mode in on- "" on-gen; do
+        rows=$([ "$mode" = on- ] && echo 5 || { [ "$mode" = on-gen ] && echo 6 || echo 2; })
+        st=$([ "$mode" = on-gen ] && echo "on-pads-gen-sel-$theme" || echo "${mode}pads-$theme")
+        png="$T/shots/${lang}_${size}_$st.png"
+        shot "$EXE" $size "lang:$lang:$st" "$png"
         n=$((n+1))
-        out=$(python tools/padpage_check.py "$(W "$png")" $rows) || { echo "  FAIL $lang $size ${mode}pads-$theme"; echo "$out"; fails=$((fails+1)); }
+        out=$(python tools/padpage_check.py "$(W "$png")" $rows) || { echo "  FAIL $lang $size $st"; echo "$out"; fails=$((fails+1)); }
       done
     done
   done
