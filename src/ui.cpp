@@ -14854,10 +14854,19 @@ bool PadsMapOffered() {
 // button, or a model of pad configured before (issue #18: the Switch 2 style had no way in).
 bool PadsMapRowS2() {
     if (!cfg.identical || !PadsMapOffered()) return false;
+    // Once shown the row stays for the session (a "Restablecer" that drops the last saved
+    // mapping must not pull the row from under the cursor), and the scan, which takes the
+    // pads lock, runs at most every 250 ms instead of every frame.
+    static bool shown = false;
+    static std::chrono::steady_clock::time_point next{};
+    if (shown) return true;
+    const auto t = std::chrono::steady_clock::now();
+    if (t < next) return false;
+    next = t +std::chrono::milliseconds(250);
     for (const auto& r : pads::RawSnapshot())
-        if (r.active || r.from == pads::kMapSaved) return true;
+        if (r.active || r.from == pads::kMapSaved) return shown = true;
     for (const auto& kv : cfg.console)
-        if (kv.first.compare(0, 9, "pads.map.") == 0) return true;
+        if (kv.first.compare(0, 9, "pads.map.") == 0) return shown = true;
     return false;
 }
 
@@ -15091,7 +15100,7 @@ void PadsButton(Btn b) {
         } else {
             ConsoleOnly();
         }
-    } else if (b == Btn::X && PadsMapOffered()) {
+    } else if (b == Btn::X && (!S2() || !cfg.identical) && PadsMapOffered()) {
         PlaySfx(Sfx::Ok);
         OpenPadMap();
     } else if (b == Btn::Up || b == Btn::Down) {

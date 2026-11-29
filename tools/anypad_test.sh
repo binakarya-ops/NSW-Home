@@ -98,6 +98,21 @@ for d in 1 0; do
   last=$(ls "$T/seqb$d"/*.png 2>/dev/null | tail -1)
   if [ -n "$last" ] && python tools/padpage_check.py "$(W "$last")" 6 >/dev/null; then
     ok "B returns to the Controllers page (dark=$d)"; else bad "B does not return to the Controllers page (dark=$d): $last"; fi
+  # The cursor stays on the sixth row: its colored glow is on the sixth row's box, not the first's.
+  if [ -n "$last" ] && python - "$(W "$last")" <<'EOF'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB"); W, H = im.size
+def sat(y0, y1):
+    m = 0
+    for y in range(y0 * H // 1080, y1 * H // 1080):
+        for x in range(1300 * W // 1920, 1320 * W // 1920):
+            r, g, b = im.getpixel((x, y)); m = max(m, max(r, g, b) - min(r, g, b))
+    return m
+sys.exit(0 if sat(840, 930) > 60 and sat(230, 330) < 30 else 1)
+EOF
+  then
+    ok "B keeps the cursor on the sixth row (dark=$d)"; else bad "B did not keep the cursor on the sixth row (dark=$d): $last"; fi
 done
 # No generic pad: the console's five rows only (Xbox and DualSense need no configuring).
 config 2 1 1
