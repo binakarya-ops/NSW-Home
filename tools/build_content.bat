@@ -9,5 +9,5 @@ call "%VCVARS%" >nul
 if errorlevel 1 exit /b 1
 cd /d "%~dp0.."
 if not exist build\content mkdir build\content
-cl /nologo /std:c++17 /O2 /EHsc /W4 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /Fobuild\content\ /Febuild\content_test.exe tools\content_test.cpp src\content.cpp src\nsw.cpp /link bcrypt.lib
+cl /nologo /std:c++17 /O2 /EHsc /W4 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /Fobuild\content\ /Febuild\content_test.exe tools\content_test.cpp src\content.cpp src\nsw.cpp src\nupnx.cpp /link bcrypt.lib
 exit /b %errorlevel%
