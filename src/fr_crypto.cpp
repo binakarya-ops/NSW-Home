@@ -7,6 +7,7 @@
 // signatures over std::string, and verification also refuses a signature
 // whose S is not below the group order (RFC 8032, 5.1.7).
 #include "fr_crypto.h"
+#include <cstdio>
 #include <cstring>
 #include <random>
 
@@ -634,10 +635,24 @@ bool SameBytes(const std::string& a, const std::string& b) {
 }
 
 std::string RandomBytes(size_t n) {
-    // The system's generator on every platform NSW-Home builds for (rand_s on
-    // Windows, the kernel's on Linux, macOS and Android).
-    static std::random_device rd;
+    // The system's generator on every platform NSW-Home builds for: rand_s on
+    // Windows (through std::random_device), the kernel's on Linux, macOS and
+    // Android, read from /dev/urandom here and not through std::random_device.
+    // GNU's library asks the processor first (RDSEED), and some processors
+    // answer that with zeros and call it a success (AMD's Zen 5 before its
+    // microcode fix: almost every word under load): seeds and keys came out
+    // partly or wholly zero, so that two users got the same places.
     std::string out(n, 0);
+#ifndef _WIN32
+    if (FILE* f = fopen("/dev/urandom", "rb")) {
+        setvbuf(f, nullptr, _IONBF, 0); // only the bytes asked for
+        const size_t got = fread(&out[0], 1, n, f);
+        fclose(f);
+        if (got == n) return out;
+    }
+#endif
+    // (Also where /dev/urandom cannot be opened: better than no bytes.)
+    static std::random_device rd;
     for (size_t i = 0; i < n; i += 4) {
         uint32_t v = rd();
         for (size_t j = 0; j < 4 && i + j < n; j++) out[i + j] = static_cast<char>(v >> (8 * j));
