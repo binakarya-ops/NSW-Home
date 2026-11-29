@@ -5401,12 +5401,12 @@ std::wstring ProfileLabel(const std::wstring& name, const std::string& id) {
 }
 
 std::wstring UserStoreValue(const ProfileStore& s) {
-    if (s.linked.empty()) return L"El de NSW-Home";
+    if (s.linked.empty()) return L"El creado por NSW-Home";
     return s.found ? ProfileLabel(s.name, s.linked) : std::wstring(L"No encontrado");
 }
 
 void UserLinkSet(int u, const std::string& emu, const std::string& profile) {
-    UsersGuard([u, &emu, &profile] {
+    UsersGuard([u, emu, profile] {
         UserReport(LinkUserProfile(u, emu, profile).empty() ? "" : "IO");
         userStores.at = -100;
     });
@@ -5425,7 +5425,7 @@ void UserLinkPick(int u, size_t k) {
         int cur = -1;
         if (s.own) {
             if (s.linked.empty()) cur = 0;
-            items.push_back(L"El de NSW-Home");
+            items.push_back(L"El creado por NSW-Home");
             ids.push_back({});
         }
         for (const FreeProfile& p : s.free) {
@@ -5443,7 +5443,9 @@ void UserLinkPick(int u, size_t k) {
 void UserMenu(int u) {
     if (u < 0 || u >= static_cast<int>(cfg.users.size())) return;
     std::vector<std::wstring> items = {L"Cambiar apodo", L"Cambiar icono"};
-    for (const ProfileStore& s : ProfileStores(u)) items.push_back(UserStoreLabel(s) + L"  ·  " + UserStoreValue(s));
+    // (Which one the user is, is not said here: there is no room for it
+    // beside the emulators' names, and the list that opens marks it.)
+    for (const ProfileStore& s : ProfileStores(u)) items.push_back(UserStoreLabel(s));
     const int links = static_cast<int>(items.size()) - 2;
     if (cfg.users.size() > 1) items.push_back(L"Eliminar usuario");
     Pick(UserLabel(u), items, -1, [u, links](int picked) {
@@ -14123,7 +14125,7 @@ std::vector<URow> UserRows(const std::string& section, int u) {
         const std::vector<ProfileStore>& stores = UserStores(u);
         for (size_t k = 0; k < stores.size(); k++)
             item(UserStoreLabel(stores[k]), UserStoreValue(stores[k]), [u, k] { UserLinkPick(u, k); },
-                 k + 1 < stores.size() ? L"" : L"El usuario juega con ese perfil del emulador y con sus datos de guardado. NSW-Home no cambia los perfiles que ya tenía el emulador.");
+                 k + 1 < stores.size() ? L"" : L"Elige con qué perfil del emulador juega este usuario: sus datos de guardado son los de ese perfil. NSW-Home no cambia los perfiles que ya tenía el emulador.");
     };
     auto ownCode = [&](const std::wstring& label) {
         URow r;
