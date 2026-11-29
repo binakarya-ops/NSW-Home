@@ -1977,19 +1977,49 @@ bool PackedHolds(const std::string& id) {
     return true;
 }
 
+// Another game chosen while one is open: it starts once the open one has
+// closed (issue #17). switchFrom is the one being closed, switchAt when.
+std::string switchTo, switchFrom;
+double switchAt = -1;
+constexpr double kSwitchWait = 15; // seconds; a PC program gets 5 to close by itself, then it is ended (main.cpp)
+
+// While the open program is closing, a dialog says so and holds the menu
+// (no second start, no resume of a program on its way out); its one button,
+// or HOME, gives up the start that was waiting (the close goes on).
+void ShowSwitchWait() {
+    Game* other = FindGame(switchFrom);
+    Ask(L"Cerrando el programa abierto…\n" + (other ? other->name : L""), {L"No iniciar el otro"}, [](int) {
+        switchTo.clear();
+    });
+    if (other) dlg.iconGame = other->id;
+}
+
 void StartLaunch(const std::string& id) {
     if (!runningId.empty()) {
+        if (switchAt >= 0 && runningId == switchFrom) { // still closing for another start
+            if (!dlg.open) ShowSwitchWait();
+            return;
+        }
         if (runningId == id) {
             PlaySfx(Sfx::Resume);
             ResumeGame();
             return;
         }
+        // As on the console (issue #17): one confirmation closes the open
+        // program, and the chosen one starts by itself once that has really
+        // ended (OnGameExit; SwitchFrame gives up after a while).
         Game* other = FindGame(runningId);
-        Ask(L"Hay otro programa abierto:\n" + (other ? other->name : L"") +
-                L"\n\nCiérralo antes de iniciar este.",
-            {L"Cancelar", L"Cerrar programa"}, [](int i) {
-                if (i == 1) CloseGame();
+        Ask(L"Se cerrará el programa abierto para iniciar este:\n" + (other ? other->name : L"") +
+                L"\n\nSe perderán los datos no guardados.",
+            {L"Cancelar", L"Cerrar programa"}, [id](int i) {
+                if (i != 1 || runningId.empty()) return;
+                switchTo = id;
+                switchFrom = runningId;
+                switchAt = now;
+                ShowSwitchWait();
+                CloseGame(); // (may end it at once: OnGameExit then drops the dialog)
             });
+        if (other) dlg.iconGame = other->id;
         return;
     }
     Game* wanted = FindGame(id);
@@ -2031,6 +2061,26 @@ void NetplayLaunchFailed();
 void NetplayOpen(int cat);
 bool NetplayWatching();
 
+// A game that has just started is the latest played from that moment on, as
+// on the console (issue #17): its tile goes first in the home row and in the
+// all-software grid while it runs, with its "in use" mark, and the cursor is
+// on it when HOME brings the menu back. The time is saved now (the end of the
+// session saves it again with the time played), so the order holds if the
+// menu itself is ended meanwhile. Drawn behind the black launch screen.
+void RunningFirst(const std::string& id) {
+    if (runningId != id) return; // nothing started after all
+    const std::string at = NowIso();
+    cfg.played[CurUser().id + "/" + id].last = at;
+    SaveConfig();
+    auto it = std::find_if(games.begin(), games.end(), [&](const Game& g) { return g.id == id; });
+    if (it == games.end()) return;
+    it->last = (std::max)(it->last, at);
+    std::rotate(games.begin(), it, it + 1);
+    gi = 0;
+    homeScroll = 0;
+    allSel = 0;
+}
+
 void FinishLaunch() {
     std::string id = pressId;
     pressAt = -1;
@@ -2055,6 +2105,7 @@ void FinishLaunch() {
     launchId = id;
     launchAt = now;
     Push(Scr::Launch);
+    RunningFirst(id);
 }
 
 void OpenCloseDialog() {
@@ -19030,12 +19081,15 @@ void OnWheel(float delta) {
     OnButtonImpl(b);
 }
 
+void SwitchFrame(); // a start waiting for the open program to close (issue #17)
+
 void Draw(double t, float dt) {
     now = t;
     A11yFrame(dt);
     FriendsFrame();
     NetplayFrame();
     UpdFrame();
+    SwitchFrame();
     Theme T = Th();
     hits.clear();
     scrollers.clear();
@@ -19096,6 +19150,16 @@ void OnLibraryChanged() {
 }
 
 void OnGameExit(const std::string& id, bool quick) {
+    // Closed so that another game could start (issue #17): that one starts
+    // now, the way the ending of a game for a change of user restarts it.
+    std::string next;
+    if (!switchTo.empty() && id == switchFrom) {
+        next = switchTo;
+        quick = false; // it was asked to close: no error, however short it ran
+    }
+    switchTo.clear();
+    switchFrom.clear();
+    switchAt = -1;
     // Second console: when the menu is what is on screen (the game was closed
     // from it), nothing fades but the game's "in use" mark; when the game
     // itself was in front, the menu comes back as it does for HOME.
@@ -19141,7 +19205,50 @@ void OnGameExit(const std::string& id, bool quick) {
         });
     }
     relaunchId.clear();
+    if (!next.empty()) {
+        StartDelay(0.5f, [next] {
+            if (!runningId.empty()) return; // something else was started meanwhile
+            if (FindGame(next)) StartLaunch(next);
+            else {
+                PlaySfx(Sfx::Error);
+                Info(L"No se encuentra el programa.\nPuede que se haya movido o borrado.");
+            }
+        });
+    }
     Touch();
+}
+
+std::string DebugState() {
+    std::string s = "screen=" + std::to_string(static_cast<int>(stack.back())) + " depth=" + std::to_string(stack.size()) +
+                    " row=" + std::to_string(homeRow) + " gi=" + std::to_string(gi) + " all=" + std::to_string(allSel) +
+                    " running=" + (runningId.empty() ? std::string("-") : runningId) + " dialog=" + (dlg.open ? "1" : "0") +
+                    " order=";
+    for (size_t i = 0; i < games.size(); i++) s += (i ? "," : "") + games[i].id;
+    return s;
+}
+
+// The open program was asked to close for another to start and is still
+// there: the start is given up, and the user is told.
+void SwitchFrame() {
+    if (switchAt < 0) return;
+    if (runningId.empty() || runningId != switchFrom) { // ended some other way
+        switchTo.clear();
+        switchFrom.clear();
+        switchAt = -1;
+        return;
+    }
+    Touch(); // (the wait is timed by the frames)
+    if (now - switchAt < kSwitchWait) return;
+    const Game* g = FindGame(switchFrom);
+    bool wanted = !switchTo.empty();
+    switchTo.clear();
+    switchFrom.clear();
+    switchAt = -1;
+    if (dlg.open && dlg.btns.size() == 1 && dlg.btns[0] == L"No iniciar el otro") dlg.open = false; // the wait's own
+    if (!wanted) return; // the start was given up already
+    PlaySfx(Sfx::Error);
+    Info(L"El programa abierto no se ha cerrado:\n" + (g ? g->name : L"") +
+         L"\n\nNo se ha podido iniciar el otro. Vuelve a intentarlo.");
 }
 
 void OnHomePressed() {
@@ -19155,6 +19262,7 @@ void OnHomePressed() {
     if (PcHome()) return;
     if (WebHome()) return; // the web page closes the console's way
     PlaySfx(Sfx::Home);
+    if (switchAt >= 0) switchTo.clear(); // HOME gives up a start waiting for a close
     dlg.open = false;
     entry.open = false;
     pressAt = -1;

@@ -124,7 +124,11 @@ launch() {
     rm -f "$T/data/debug.log"
     local s="A@12,LEFT@50,LEFT@54,LEFT@58,A@90"
     [ "$1" = 1 ] && s="RIGHT@4,$s"
+    # (A start now saves itself as the latest played and moves the game first (#17): the order is put
+    # back, so the positions mean the same games from one start to the next.)
+    cp "$CFG" "$T/played.json"
     nsw "${2:-$EXE}" --no-setup --log --shotseq home-2 "" 400 "$s" || bad "launch: exit $?"
+    python -c "import json,sys; c=json.load(open(sys.argv[1],encoding='utf-8')); c['played']=json.load(open(sys.argv[2],encoding='utf-8')).get('played',{}); json.dump(c,open(sys.argv[1],'w',encoding='utf-8'),ensure_ascii=False,indent=1)" "$(W "$CFG")" "$(W "$T/played.json")"
     grep -a "would launch" "$T/data/debug.log" | sed 's/^.*would launch: //' | tr -d '\r' | tail -1
 }
 # The rows of Settings > NSW-Home as "label<TAB>value" lines (Spanish, whatever the language).
