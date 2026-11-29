@@ -835,17 +835,32 @@ void PopNow() {
 //             empty; from frame 21 the menu fades in over 7 frames (fast at
 //             first) while it grows from 97.5 % to full size over 9.5 frames.
 // The footer stays put throughout.
+// The user page has its own timeline, read from rec_1129b_fixed.mkv (frame 0
+// = the first frame that shows the press; 8:30 dark, 32:42 light, 11:10 back):
+//   opening from HOME's picture: the picture plays its reaction (DrawHome); the
+//             menu fades out and shrinks as above but a frame later, from frame
+//             22 to 31. The page comes on frame 49 (51 in the light theme) and
+//             is in within 7 frames, fast at first; its right-hand side
+//             follows (DrawUserProfile).
+//   going back: the page's cursor fades in three frames (0.88 0.56 0); the
+//             page fades from frame 14 to 23, slowly at first, and the menu
+//             comes back from frame 23 as above (two frames later).
+// The console blends in linear light, so on the light theme a fade reads
+// differently (light pictures on a light ground): those tables are its own.
 struct Transition {
     bool on = false;
     bool applied = false;
     bool quiet = false;   // only a delay before `apply`: nothing fades, the screen stays
     bool homeOut = false; // the HOME menu is the screen leaving
     bool homeIn = false;  // the HOME menu is the screen arriving
+    bool user = false;    // the user page opening from HOME or going back to it (its own tables)
     double t0 = 0;
     float outAt = 0, outDur = 0, blank = 0, inDur = 0;
     std::function<void()> apply;
 } trans;
 float coverNow = 0; // this frame's TransitionCover(), for code that fades with the screen
+double userArriveAt = -1; // the user page's first frame (its right-hand side arrives after it)
+double userLeaveAt = -1;  // the user page is being left for HOME from this frame (its cursor fades)
 double allShownAt = -1; // when the software grid was first drawn after being opened (-1: not yet)
 
 void OnScreenSwitched(); // cursor and footer bookkeeping, defined with them below
@@ -875,6 +890,7 @@ void StartTransition(bool opening, std::function<void()> apply) {
     trans.quiet = false;
     trans.homeOut = opening && fromHome;
     trans.homeIn = !opening && stack.size() == 2 && stack[0] == Scr::Home;
+    trans.user = false;
     trans.t0 = ReactionStart();
     if (opening) {
         trans.outAt = fromHome ? 21 * kFrame : 0.41f;
@@ -932,12 +948,19 @@ float TransitionCover() {
     static const float homeOut[] = {0, 0.02f, 0.05f, 0.11f, 0.20f, 0.32f, 0.474f, 0.67f, 0.883f, 1};
     static const float homeIn[] = {1, 0.65f, 0.445f, 0.29f, 0.17f, 0.095f, 0.033f, 0};
     static const float pageIn[] = {1, 0.82f, 0.555f, 0.31f, 0.185f, 0.085f, 0.05f, 0.015f, 0};
+    // The user page (rec_1129b_fixed.mkv 8:37 and 12:02 dark, 32:43 light).
+    static const float homeOutLight[] = {0.03f, 0.113f, 0.212f, 0.347f, 0.5f, 0.648f, 0.786f, 0.915f, 1, 1};
+    static const float userIn[] = {0.76f, 0.48f, 0.27f, 0.14f, 0.08f, 0.04f, 0.01f, 0};
+    static const float userInLight[] = {0.963f, 0.81f, 0.61f, 0.43f, 0.3f, 0.19f, 0.075f, 0};
+    static const float userOut[] = {0, 0.076f, 0.176f, 0.293f, 0.422f, 0.578f, 0.736f, 0.909f, 0.993f, 1};
     if (t < trans.outAt + trans.outDur) {
-        if (trans.homeOut) return FrameTable(homeOut, 10, t - trans.outAt);
+        if (trans.homeOut) return FrameTable(trans.user && !cfg.dark ? homeOutLight : homeOut, 10, t - trans.outAt);
+        if (trans.user) return FrameTable(userOut, 10, t - trans.outAt);
         return (t - trans.outAt) / trans.outDur; // a page leaves evenly
     }
     if (t < inAt) return 1;
     if (t >= inAt + trans.inDur) return 0;
+    if (trans.user && trans.homeOut) return FrameTable(cfg.dark ? userIn : userInLight, 8, t - inAt);
     return trans.homeIn ? FrameTable(homeIn, 8, t - inAt) : FrameTable(pageIn, 9, t - inAt);
 }
 
@@ -964,10 +987,19 @@ void Push(Scr s) {
         PushNow(s);
         return;
     }
-    StartTransition(true, [s] { stack.push_back(s); });
+    StartTransition(true, [s] {
+        stack.push_back(s);
+        if (s == Scr::User) userArriveAt = now;
+    });
     // How long the console shows nothing before each page (frames from fully
     // faded out, frame 30, to the first frame with the page in it).
-    if (s == Scr::Settings) trans.blank = 22 * kFrame;
+    if (s == Scr::User && trans.homeOut) {
+        // (See the user page's timeline above Transition.)
+        trans.user = true;
+        trans.outAt = 22 * kFrame;
+        trans.blank = (cfg.dark ? 18 : 20) * kFrame;
+        trans.inDur = 7 * kFrame;
+    } else if (s == Scr::Settings) trans.blank = 22 * kFrame;
     else if (s == Scr::Pads) trans.blank = 15 * kFrame;
     else if (s == Scr::Album) trans.blank = 17 * kFrame;
     else if (s == Scr::All) {
@@ -978,8 +1010,27 @@ void Push(Scr s) {
     }
 }
 void Pop() {
-    if (cfg.menuStyle != 2 || stack.back() == Scr::Who || stack.back() == Scr::Viewer || stack.back() == Scr::Sleep) PopNow();
-    else StartTransition(false, [] { if (stack.size() > 1) stack.pop_back(); });
+    if (cfg.menuStyle != 2 || stack.back() == Scr::Who || stack.back() == Scr::Viewer || stack.back() == Scr::Sleep) {
+        PopNow();
+        return;
+    }
+    const bool user = stack.back() == Scr::User;
+    StartTransition(false, [] { if (stack.size() > 1) stack.pop_back(); });
+    if (user && trans.homeIn) {
+        // (See the user page's timeline above Transition.)
+        trans.user = true;
+        trans.outAt = 14 * kFrame;
+        trans.outDur = 9 * kFrame;
+        trans.blank = 0;
+        userLeaveAt = trans.t0;
+    }
+}
+
+// How much of the user page's cursor is left as the page is left for HOME.
+float UserCursorFade() {
+    if (!trans.on || trans.applied || userLeaveAt != trans.t0) return 1;
+    static const float k[] = {0.88f, 0.56f, 0};
+    return FrameTable(k, 3, static_cast<float>(now - userLeaveAt));
 }
 
 Game* FindGame(const std::string& id) {
@@ -2198,6 +2249,11 @@ struct BarGhost {
     int i = -1;
     double t0 = 0;
 } barGhost;
+// The second console's HOME picture that was pressed (DrawHome plays its reaction).
+struct AvatarPress {
+    int user = -1;
+    double t0 = 0;
+} avatarPress;
 int barFocus = -1; // the bar button that had the focus on the previous frame
 bool barRing = false; // ... and whether its ring was showing (no dialog over the menu)
 
@@ -3451,10 +3507,46 @@ void DrawHome(float dt) {
         // Second console (walkthrough.mp4 96 s): pictures 80 px across, 112 px
         // apart, in a ring 6 px wide (74..166 px for the first).
         float ax = (s2 ? 80 + i * Px(112) : 92 + i * 76.0f) + ScreenL(), ay = s2 ? 76.0f : 62.0f;
+        // Pressed, the picture reacts (rec_1129b_fixed.mkv 8:36.7, frame 0 =
+        // the first frame that shows the press): it is tinted for a frame and
+        // squashed from the next, flat at once and narrow a little later, with
+        // its ring and outline, back to round on frame 10, the tint fading by
+        // frame 8. From frame 3 a larger copy of it, a third opaque, grows
+        // behind it (over the ring) to 61 px across the middle and fades out
+        // from frame 9 to 20. The menu then leaves on frame 22.
+        float sx = 1, sy = 1, tint = 0, echoR = 0, echoA = 0;
+        if (s2 && i == avatarPress.user) {
+            static const float kx[] = {1, 0.981f, 0.933f, 0.885f, 0.856f, 0.865f, 0.885f, 0.913f, 0.952f, 0.99f, 1};
+            static const float ky[] = {1, 0.75f, 0.75f, 0.817f, 0.856f, 0.904f, 0.933f, 0.962f, 0.981f, 0.99f, 1};
+            static const float kt[] = {1, 0.74f, 0.68f, 0.68f, 0.64f, 0.55f, 0.42f, 0.23f, 0};
+            static const float kr[] = {42, 46, 50, 53, 55, 57, 58.5f, 59.5f, 60, 60.5f, 61}; // px, from frame 3
+            static const float ka[] = {0.35f, 0.34f, 0.32f, 0.28f, 0.24f, 0.21f, 0.16f, 0.13f, 0.09f, 0.04f, 0.02f, 0}; // from frame 9
+            const float age = static_cast<float>(now - avatarPress.t0);
+            sx = FrameTable(kx, 11, age);
+            sy = FrameTable(ky, 11, age);
+            tint = FrameTable(kt, 9, age);
+            echoR = Px(FrameTable(kr, 11, age - 3 * kFrame));
+            echoA = age < 3 * kFrame ? 0.0f : FrameTable(ka, 12, age - 9 * kFrame);
+            if (age < 21 * kFrame) Touch();
+        }
+        const bool squash = sx != 1 || sy != 1;
+        if (squash) PushScale(sx, sy, ax, ay);
         if (s2) Circle(ax, ay, Px(46), T.avRing);
+        if (echoA > 0) {
+            if (squash) PopTransform();
+            PushLayer(echoA);
+            DrawAvatar(i, ax, ay, echoR);
+            PopLayer();
+            if (squash) PushScale(sx, sy, ax, ay);
+        }
         DrawAvatar(i, ax, ay, s2 ? Px(40) : 30.0f);
+        // (The tint fitted on the capture's picture, its ring and its black.)
+        if (tint > 0) Circle(ax, ay, Px(46), cfg.dark ? rgb(0x4A96C7, 0.26f * tint) : rgb(0xA4B7F6, 0.59f * tint));
         FriendsMarkUser(i, ax, ay, s2 ? Px(40) : 30.0f);
-        if (homeRow == 0 && i == homeUser) CircleCursor(ax, ay, s2 ? 35.5f : 36.0f);
+        // (The second console's outline lies on the ring: 45-53 px from the
+        // centre, rec_1129b_fixed.mkv 8:36.)
+        if (homeRow == 0 && i == homeUser) CircleCursor(ax, ay, s2 ? Px(49.3f) : 36.0f);
+        if (squash) PopTransform();
         AddHit(ax - 34, ay - 34, 68, 68, [i] {
             homeRow = 0;
             homeUser = i;
@@ -4028,6 +4120,7 @@ void HomeButton(Btn b) {
             });
         } else if (homeRow == 0) {
             PlaySfx(Sfx::UserPage);
+            if (S2()) avatarPress = {homeUser, ReactionStart()};
             OpenUserPage(homeUser);
         } else if (homeRow == 1 && count > 0) {
             if (gi < shown) StartLaunch(games[gi].id);
@@ -15826,6 +15919,36 @@ void DrawUserNotice(const std::string& section) {
 // (Pixel rows: the card's rules on 192 and 405, the history's on 586 and every 139 after.)
 constexpr float kUserCardY = 128, kUserCardH = 142, kUserHeadY = 355, kUserRowsY = Px(586), kUserRowH = Px(139);
 
+// The profile as the page opens comes after the page itself
+// (rec_1129b_fixed.mkv 12:02 dark, 32:43 light; frames from the page's first):
+// the card, the friend code and the history's heading fade in together from
+// frame 7 (8 in the light theme), the history's rows one after another a little
+// later, each row's rule with the card. How much of each is in (row -1: the card).
+float UserArrive(int row) {
+    if (userArriveAt < 0) return 1;
+    struct Step {
+        float start; // frame of the table's first value
+        int n;
+        const float* v;
+    };
+    static const float cd[] = {0, 0.21f, 0.45f, 0.67f, 0.84f, 0.956f, 0.99f, 1};
+    static const float r0d[] = {0, 0.28f, 0.465f, 0.66f, 0.84f, 0.96f, 1};
+    static const float r1d[] = {0, 0.08f, 0.29f, 0.49f, 0.69f, 0.86f, 0.96f, 1};
+    static const float r2d[] = {0, 0.25f, 0.49f, 0.7f, 0.85f, 0.96f, 1};
+    static const float cl[] = {0, 0.035f, 0.154f, 0.353f, 0.574f, 0.81f, 1};
+    static const float r0l[] = {0, 0.106f, 0.193f, 0.38f, 0.6f, 0.84f, 1};
+    static const float r1l[] = {0, 0.03f, 0.066f, 0.13f, 0.24f, 0.42f, 0.63f, 0.85f, 1};
+    static const float r2l[] = {0, 0.04f, 0.064f, 0.11f, 0.15f, 0.24f, 0.37f, 0.57f, 0.75f, 0.89f, 1};
+    static const Step dark[] = {{6, 8, cd}, {8, 7, r0d}, {9, 8, r1d}, {11, 7, r2d}};
+    static const Step light[] = {{7, 7, cl}, {10, 7, r0l}, {9, 9, r1l}, {9, 11, r2l}};
+    const Step* steps = cfg.dark ? dark : light;
+    Step s = steps[(std::min)(row + 1, 3)];
+    if (row > 2) s.start += 1.7f * (row - 2); // the rows further down, as the third
+    float t = static_cast<float>(now - userArriveAt) - s.start * kFrame;
+    if (t < s.n * kFrame) Touch();
+    return t < 0 ? 0.0f : FrameTable(s.v, s.n, t);
+}
+
 void DrawUserProfile(int u, bool live) {
     Theme T = Th();
     const ListLay L = LL();
@@ -15864,14 +15987,16 @@ void DrawUserProfile(int u, bool live) {
     const Color grey = cfg.dark ? T.sub : rgb(0x636162); // the pencil and the "?" (99, 97, 98 in the capture)
 
     PushClip(L.rowX - 14, Px(128), L.rowW + 28, Px(968) - Px(128));
+    const float card = UserArrive(-1), leaving = UserCursorFade();
+    if (card < 1) PushLayer(card);
     float cy = kUserCardY - userScroll;
-    bool cardFocus = live && userInRows && userRow == 0;
+    bool cardFocus = live && userInRows && userRow == 0 && leaving > 0;
     // An outline reaches 5 px above the rule over its row and 6 below the one
     // under it (308 s: rows 613 to 762 round a history row of 618 to 757).
     const CursorRect cardFrame = {bx, Snap(cy) - Px(2), bw, kUserCardH + Px(5), L.radius};
     HRule(L.rowX, L.rowX + L.rowW, cy, T.sep);
     HRule(L.rowX, L.rowX + L.rowW, cy + kUserCardH, T.sep);
-    if (cardFocus) RRect(cardFrame.x, cardFrame.y, cardFrame.w, cardFrame.h, cardFrame.r, T.focusBg);
+    if (cardFocus) RRect(cardFrame.x, cardFrame.y, cardFrame.w, cardFrame.h, cardFrame.r, alpha(T.focusBg, leaving));
     DrawAvatar(u, 541, cy + 71.5f, 56);
     uint64_t total = 0;
     for (auto& e : list) total += e.first.seconds;
@@ -15890,8 +16015,10 @@ void DrawUserProfile(int u, bool live) {
         PopTransform();
     }
     if (cardFocus) {
+        if (leaving < 1) PushLayer(leaving);
         CursorFill(T.focusBg);
         Cursor(cardFrame.x, cardFrame.y, cardFrame.w, cardFrame.h, cardFrame.r);
+        if (leaving < 1) PopLayer();
     }
     if (live)
         AddHit(bx, cy, bw, kUserCardH, [] {
@@ -15914,6 +16041,7 @@ void DrawUserProfile(int u, bool live) {
         Text(L"?", 1114.33f - 15, hy + 11.33f - 15, 30, 30, 21, grey, Center);
     }
     HRule(L.rowX, L.rowX + L.rowW, kUserRowsY - userScroll, T.sep);
+    if (card < 1) PopLayer();
     uint64_t most = 0;
     for (auto& e : list) most = (std::max)(most, e.first.seconds);
     // (The focused row last, so that its outline lies over the rules.)
@@ -15925,10 +16053,12 @@ void DrawUserProfile(int u, bool live) {
         if (ry > 660 || ry + kUserRowH < 60) continue;
         Game& g = *list[i].second;
         const Played& p = list[i].first;
-        bool focused = live && userInRows && userRow == i + 1;
+        bool focused = live && userInRows && userRow == i + 1 && leaving > 0;
         const CursorRect frame = {bx, Snap(ry) - Px(2), bw, kUserRowH + Px(5), L.radius};
-        HRule(L.rowX, L.rowX + L.rowW, ry + kUserRowH, T.sep);
-        if (focused) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
+        HRule(L.rowX, L.rowX + L.rowW, ry + kUserRowH, alpha(T.sep, card));
+        const float in = UserArrive(i);
+        if (in < 1) PushLayer(in);
+        if (focused) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, alpha(T.focusBg, leaving));
         // The picture: 112 px square from 14 px under the rule, 24 px inside the row.
         // Its corners are square there, unlike a tile's.
         if (!g.icon.empty() && !g.icon.failed) Image(g.icon, L.rowX + 16, Snap(ry) + Px(14), Px(112), Px(112));
@@ -15942,9 +16072,12 @@ void DrawUserProfile(int u, bool live) {
             Text(L"Tiempo de juego: " + PlayTime(p.seconds) + L"  ·  " + DateOf(p.last), 582, ry + 50, 550, 28, 17.8f,
                  p.seconds == most ? T.accent : T.sub);
         if (focused) {
+            if (leaving < 1) PushLayer(leaving);
             CursorFill(T.focusBg);
             Cursor(frame.x, frame.y, frame.w, frame.h, frame.r);
+            if (leaving < 1) PopLayer();
         }
+        if (in < 1) PopLayer();
         if (live)
             AddHit(L.rowX, ry, L.rowW, kUserRowH, [i] {
                 bool was = userInRows && userRow == i + 1;
@@ -15956,7 +16089,7 @@ void DrawUserProfile(int u, bool live) {
     }
     if (list.empty())
         Text(L"Aquí aparecerán los programas que uses.", L.rowX + 16, kUserRowsY - userScroll + 18, L.rowW, 34, 19.4f,
-             T.sub);
+             alpha(T.sub, card));
     PopClip();
     float content = kUserRowsY + list.size() * kUserRowH - L.top, view = L.bottom - L.top;
     if (content > view) {
@@ -16558,12 +16691,14 @@ void DrawUserS2() {
     // rows 282 and 649.
     VRule(L.divX, Px(147), Px(948), T.sep);
 
+    const float leaving = UserCursorFade();
     for (int i = 0; i < count; i++) {
         float y = L.catY0 + i * L.catH;
         bool sel = i == userSec, focused = sel && !userInRows;
+        const bool ring = focused && leaving > 0;
         const float mid = y + L.catH / 2;
         const CursorRect frame = {L.catX, Snap(mid - Px(62)) + Px(3), L.catW, Px(118), L.radius};
-        if (focused) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
+        if (ring) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, alpha(T.focusBg, leaving));
         if (sel) Rect(L.catX + L.catBar, Snap(mid - Px(43)), Px(6), Px(86), T.accent);
         if (secs[i].sub.empty()) {
             Text(secs[i].name, L.catX + L.catText, y, L.catW - L.catText - 14, L.catH, 21.5f, sel ? T.accent : T.text);
@@ -16574,9 +16709,11 @@ void DrawUserS2() {
             Text(secs[i].sub, L.catX + L.catText + 1, y + 15, L.catW - L.catText - 14, L.catH, 16.6f,
                  cfg.dark ? T.sub : rgb(0x5F6067));
         }
-        if (focused) {
+        if (ring) {
+            if (leaving < 1) PushLayer(leaving);
             CursorFill(T.focusBg);
             Cursor(frame.x, frame.y, frame.w, frame.h, frame.r);
+            if (leaving < 1) PopLayer();
         }
         AddHit(L.catX, y, L.catW, L.catH, [i] {
             if (userSec != i) PlaySfx(Sfx::Move);

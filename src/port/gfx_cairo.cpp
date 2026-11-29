@@ -2602,6 +2602,14 @@ void PushScale(float s, float cx, float cy) {
     Apply();
 }
 
+void PushScale(float sx, float sy, float cx, float cy) {
+    xformStack.push_back(cur);
+    cairo_matrix_t m;
+    cairo_matrix_init(&m, sx, 0, 0, sy, cx - sx * cx, cy - sy * cy);
+    cairo_matrix_multiply(&cur, &m, &cur);
+    Apply();
+}
+
 void PushRotate(float degrees, float cx, float cy) {
     xformStack.push_back(cur);
     cairo_matrix_t m;

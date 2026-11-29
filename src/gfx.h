@@ -225,6 +225,8 @@ void PushClip(float x, float y, float w, float h);
 void PopClip();
 // Uniform scale around a point, for press/zoom animations.
 void PushScale(float s, float cx, float cy);
+// The same with its own scale across and down (a picture squashed as it is pressed).
+void PushScale(float sx, float sy, float cx, float cy);
 // Rotation around a point, in degrees clockwise.
 void PushRotate(float degrees, float cx, float cy);
 // Shift everything drawn until PopTransform.

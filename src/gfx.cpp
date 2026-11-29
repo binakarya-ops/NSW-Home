@@ -1243,6 +1243,12 @@ void PushScale(float s, float cx, float cy) {
     xformStack.push_back(cur);
     rt->SetTransform(D2D1::Matrix3x2F::Scale(s, s, D2D1::Point2F(cx, cy)) * cur);
 }
+void PushScale(float sx, float sy, float cx, float cy) {
+    D2D1_MATRIX_3X2_F cur;
+    rt->GetTransform(&cur);
+    xformStack.push_back(cur);
+    rt->SetTransform(D2D1::Matrix3x2F::Scale(sx, sy, D2D1::Point2F(cx, cy)) * cur);
+}
 void PushRotate(float degrees, float cx, float cy) {
     D2D1_MATRIX_3X2_F cur;
     rt->GetTransform(&cur);
