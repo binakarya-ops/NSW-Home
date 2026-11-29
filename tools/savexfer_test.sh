@@ -184,6 +184,34 @@ has "the row says what it does" "$SAID" "Copia los datos de guardado de este pro
 has "said" "$SAID" "Datos copiados:"
 expect "RyuAna's committed files are EdenBea's" "$(cat "$(rsave 0000000000000001)/0/save.bin")" "from-options"
 
+echo "11. Ryujinx -> yuzu, no folder there: the size file comes from Ryujinx's ExtraData"
+rm -rf "$(esave $EB)"
+#   sources: 0 RyuAna, 1 RyuBea, 2 EdenAna; targets for RyuAna: 0 RyuBea, 1 RyuCel, 2 EdenAna, 3 EdenBea
+xfer 0 3 0
+has "said" "$SAID" "Datos copiados:"
+expect "EdenBea's save.bin is RyuAna's" "$(cat "$(esave $EB)/save.bin")" "from-options"
+expect "... with a size file: DataSize, JournalSize" "$(python -c "import struct,sys;print(struct.unpack('<QQ',open(sys.argv[1],'rb').read()))" "$(W "$(esave $EB)/.yuzu_save_size")")" "(3145728, 524288)"
+
+echo "12. a backup from another data folder of the emulator is not restored into the current one"
+for f in "$T/data/save-backups"/*/*/*/*/from.txt; do cp "$f" "$f.keep"; python -c "import sys;open(sys.argv[1],'wb').write('C:\\\\elsewhere'.encode('utf-16-le'))" "$(W "$f")"; done
+cp -r "$RYU" "$T/keep/ryu3"; cp -r "$EDEN" "$T/keep/eden3"
+SAID="$(said settings-in-data 260 "$REST,A@125,RIGHT@150,A@160")"
+has "said" "$SAID" "Esta copia de seguridad es de otra carpeta de datos del emulador"
+expect "Ryujinx unchanged" "$(tree "$RYU")" "$(tree "$T/keep/ryu3")"
+expect "Eden unchanged" "$(tree "$EDEN")" "$(tree "$T/keep/eden3")"
+for f in "$T/data/save-backups"/*/*/*/*/from.txt; do mv "$f.keep" "$f"; done
+expect "every backup records its folder" "$(ls "$T/data/save-backups"/*/*/*/*/from.txt | wc -l | tr -d ' ')" "$(ls -d "$T/data/save-backups"/*/*/*/*/save | wc -l | tr -d ' ')"
+
+echo "13. Ryujinx's index with two saves of the game for one profile: refused, nothing changed"
+FAKE ryusave "$(W "$RYU")" 3 $GA $RC "ryu-cel-a"
+FAKE ryusave "$(W "$RYU")" 4 $GA $RC "ryu-cel-b" dup
+cp -r "$RYU" "$T/keep/ryu4"
+#   RyuCel is no source (which save is hers is unknown); targets for RyuAna: 0 RyuBea, 1 RyuCel
+xfer 0 1 0
+has "said" "$SAID" "El índice de Ryujinx tiene dos partidas"
+hasnot "... RyuCel offered as no source" "$(said settings-in-data 220 "$OPEN,DOWN@130,DOWN@140,DOWN@150,DOWN@160")" "RyuCel  ·  "
+expect "Ryujinx unchanged" "$(tree "$RYU")" "$(tree "$T/keep/ryu4")"
+
 echo
 [ $fails = 0 ] && echo "ALL OK" || echo "FAILURES: $fails"
 exit $fails

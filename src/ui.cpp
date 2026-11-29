@@ -6897,7 +6897,18 @@ bool ScEmuRunning(const emudata::Root& r, std::wstring& who) {
         }
         if (there) exes.push_back({e.first, norm(e.second)});
     }
-    if (exes.empty()) return false;
+    // Forks NSW-Home has not been told of can share the same data folder (a
+    // yuzu fork on %APPDATA%\yuzu, say): their usual program names count too.
+    std::vector<std::wstring> family;
+    if (!safe) {
+        if (r.family == 'r') family = {L"ryujinx.exe", L"ryujinx"};
+        else
+            for (const wchar_t* n : {L"yuzu", L"yuzu-cmd", L"eden", L"citron", L"sudachi", L"suyu", L"torzu", L"lichii", L"eglantine"}) {
+                family.push_back(std::wstring(n) + L".exe");
+                family.push_back(n);
+            }
+    }
+    if (exes.empty() && family.empty()) return false;
     for (const std::wstring& image : ScProcessImages()) {
         const std::wstring p = norm(image);
         for (const auto& x : exes)
@@ -6905,6 +6916,10 @@ bool ScEmuRunning(const emudata::Root& r, std::wstring& who) {
                 who = EmuLabel(x.first);
                 return true;
             }
+        if (std::find(family.begin(), family.end(), leaf(p)) != family.end()) {
+            who = EmuLabel(r.emu);
+            return true;
+        }
     }
     return false;
 }
@@ -6938,6 +6953,7 @@ struct ScXferSave {
     std::string profile;
     std::wstring name;
     emudata::GameSave save;
+    std::string err; // FindGameSave's
 };
 
 std::wstring ScXferWho(const ScXferSave& s) {
@@ -6960,7 +6976,8 @@ std::vector<ScXferSave> ScXferSpots(const std::string& title) {
     for (const emudata::Root& r : ScRoots(false))
         for (const FreeProfile& p : EmuProfileList(r.emu)) {
             std::string err;
-            ScXferSave s{r, p.id, p.name, emudata::FindGameSave(r, title, p.id, err)};
+            ScXferSave s{r, p.id, p.name, emudata::FindGameSave(r, title, p.id, err), {}};
+            s.err = err;
             out.push_back(s);
         }
     return out;
@@ -6974,6 +6991,8 @@ void ScXferReport(const emudata::Outcome& o, const std::wstring& done) {
              L"Inícialo una vez con este perfil en el emulador para que los cree, y vuelve a intentarlo.");
     else if (o.error == "SAME") Info(L"El origen y el destino son los mismos datos. No se ha cambiado nada.");
     else if (o.error == "NO_INDEX") Info(L"El índice de partidas de Ryujinx no se puede leer. No se ha cambiado nada.");
+    else if (o.error == "TWICE")
+        Info(L"El índice de Ryujinx tiene dos partidas de este programa para este perfil.\nNo se sabe cuál abre el emulador: no se ha cambiado nada.");
     else if ((o.error == "VERIFY" || o.error == "IO") && !o.where.empty())
         Info(L"La copia no ha salido bien. Se han vuelto a poner los datos anteriores." + kept);
     else ScReport(o, done);
@@ -6981,7 +7000,7 @@ void ScXferReport(const emudata::Outcome& o, const std::wstring& done) {
 
 void ScXferConfirm(const std::string& title, const ScXferSave& a, const ScXferSave& b) {
     if (b.root.family == 'r' && !b.save.found) {
-        ScXferReport(emudata::Outcome{false, 0, 0, "NEEDS_LAUNCH", {}}, L"");
+        ScXferReport(emudata::Outcome{false, 0, 0, b.err == "TWICE" ? "TWICE" : "NEEDS_LAUNCH", {}}, L"");
         return;
     }
     if (ScXferBusy({a.root, b.root})) return;
@@ -7077,13 +7096,21 @@ void ScXferRestore() {
         const emudata::SaveBackup b = (*list)[static_cast<size_t>(i)];
         emudata::Root root;
         bool found = false;
+        bool moved = false;
         for (const emudata::Root& r : ScRoots(false))
             if (r.emu == b.emu) {
+                if (!b.from.empty() && ScLower(r.dir) != ScLower(b.from)) {
+                    moved = true;
+                    continue;
+                }
                 root = r;
                 found = true;
             }
         if (!found) {
-            Info(L"Ese emulador ya no está configurado.");
+            if (moved)
+                Info(L"Esta copia de seguridad es de otra carpeta de datos del emulador:\n" + b.from +
+                     L"\nNo se restaura en la carpeta que usa ahora.");
+            else Info(L"Ese emulador ya no está configurado.");
             return;
         }
         Ask(L"¿Restaurar esta copia de seguridad?\n" + (*items)[static_cast<size_t>(i)] + L"  ·  " + ScSize(b.bytes) +

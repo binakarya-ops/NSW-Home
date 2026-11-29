@@ -2,7 +2,8 @@
 # emulator profile to another). Nothing here reads or writes a real emulator's folder.
 #   python tools/savexfer_fake.py ryuprofiles <Profiles.json> <id>=<name>...
 #   python tools/savexfer_fake.py edenprofiles <data dir> <id>=<name>...
-#   python tools/savexfer_fake.py ryusave <data dir> <save n> <title id> <user id> <text>
+#   python tools/savexfer_fake.py ryusave <data dir> <save n> <title id> <user id> <text> [dup]
+#       (dup: a second index entry for that game and profile, as a damaged index has)
 #       a Ryujinx save: bis/user/save/<n>/{0,1}/save.bin (both the same), ExtraData0/1, and its
 #       entry in the index bis/system/save/8000000000000000/0/imkvdb.arc (added or replaced)
 #   python tools/savexfer_fake.py edensave <data dir> <title id> <user id> <text>
@@ -32,13 +33,14 @@ def ryu_user(uid):
     b = bytes.fromhex(uid)
     return b[7::-1] + b[15:7:-1]
 
-def ryusave(d, n, title, uid, text):
+def ryusave(d, n, title, uid, text, dup=''):
     n = int(n, 16)
     save = os.path.join(d, 'bis', 'user', 'save', '%016x' % n)
     for sub in ('0', '1'):
         os.makedirs(os.path.join(save, sub), exist_ok=True)
         open(os.path.join(save, sub, 'save.bin'), 'w').write(text)
     extra = struct.pack('<Q', int(title, 16)) + ryu_user(uid) + struct.pack('<QBBH', 0, 1, 0, 0)
+    extra = extra.ljust(0x58, bytes(1)) + struct.pack('<QQ', 0x300000, 0x80000)  # DataSize, JournalSize
     extra = extra.ljust(0x200, b'\0')
     for k in ('ExtraData0', 'ExtraData1'):
         open(os.path.join(save, k), 'wb').write(extra)
@@ -58,7 +60,7 @@ def ryusave(d, n, title, uid, text):
     val = bytearray(0x40)
     struct.pack_into('<Q', val, 0, n)
     val[0x18] = 1
-    entries = [e for e in entries if e[0] != key] + [(key, bytes(val))]
+    entries = [e for e in entries if dup or e[0] != key] + [(key, bytes(val))]
     out = b'IMKV' + bytes(4) + struct.pack('<I', len(entries))
     for k, v in entries:
         out += b'IMEN' + struct.pack('<II', 0x40, 0x40) + k + v

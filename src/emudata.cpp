@@ -719,6 +719,48 @@ fs::path NewJob(const std::wstring& backups, const Root& to, const std::string& 
     return {};
 }
 
+// Which data folder a backup came from, kept beside it (as this PC writes text).
+const wchar_t kFromFile[] = L"from.txt";
+void WriteFrom(const fs::path& job, const Root& to) {
+    std::ofstream f(job / kFromFile, std::ios::binary);
+    const std::wstring d = to.dir;
+    f.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size() * sizeof(wchar_t)));
+}
+std::wstring ReadFrom(const fs::path& job) {
+    std::ifstream f(job / kFromFile, std::ios::binary);
+    if (!f) return {};
+    std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (raw.size() % sizeof(wchar_t) || raw.size() > 8192) return {};
+    std::wstring d(raw.size() / sizeof(wchar_t), L' ');
+    std::copy(raw.begin(), raw.end(), reinterpret_cast<char*>(&d[0]));
+    return d;
+}
+
+// A Ryujinx save's sizes (ExtraData: DataSize at 0x58, JournalSize at 0x60,
+// little-endian), as the yuzu family's size file, for a new yuzu save.
+bool WriteSizeFromExtra(const fs::path& ryuSave, const fs::path& yuzuSave) {
+    for (const wchar_t* k : {L"ExtraData0", L"ExtraData1"}) {
+        std::ifstream f(ryuSave / k, std::ios::binary);
+        unsigned char b[0x68] = {};
+        if (!f || !f.read(reinterpret_cast<char*>(b), sizeof b)) continue;
+        uint64_t data = 0, journal = 0;
+        for (int i = 7; i >= 0; i--) {
+            data = data << 8 | b[0x58 + i];
+            journal = journal << 8 | b[0x60 + i];
+        }
+        if (data == 0 || data > (1ull << 36) || journal > (1ull << 36)) continue;
+        unsigned char o[16];
+        for (int i = 0; i < 8; i++) {
+            o[i] = static_cast<unsigned char>(data >> (8 * i));
+            o[8 + i] = static_cast<unsigned char>(journal >> (8 * i));
+        }
+        std::ofstream w(yuzuSave / kSizeFile, std::ios::binary);
+        w.write(reinterpret_cast<const char*>(o), 16);
+        return static_cast<bool>(w);
+    }
+    return false;
+}
+
 bool RoomFor(const fs::path& dir, uint64_t need) {
     uint64_t free = 0;
     return !FreeSpace(W(dir), free) || free >= need + (16u << 20);
@@ -738,6 +780,11 @@ GameSave FindGameSave(const Root& r, const std::string& titleId, const std::stri
     const std::string title = LowerAscii(WidenAscii(titleId));
     for (const auto& save : UserSaves(r, userId, error))
         if (save.first == title) {
+            if (s.found && LowerAscii(s.dir) != LowerAscii(save.second)) {
+                // Two saves for one game and profile: which one the emulator opens is not known.
+                error = "TWICE";
+                return GameSave();
+            }
             s.found = true;
             s.dir = save.second;
         }
@@ -793,6 +840,7 @@ Outcome CopyGameSave(const Root& from, const std::string& fromUser, const Root& 
         out.error = "IO";
         return out;
     }
+    WriteFrom(job, to);
     uint64_t gone = 0;
     // 1. The source, copied aside and compared. (Not the yuzu family's size
     // file for a Ryujinx: it means nothing there.)
@@ -832,6 +880,9 @@ Outcome CopyGameSave(const Root& from, const std::string& fromUser, const Root& 
         return out;
     }
     RemoveTree(stage, gone);
+    // A new yuzu save from a Ryujinx one: the size the game asked for, from its ExtraData
+    // (without it yuzu says the save is 0 bytes big).
+    if (to.family == 'y' && from.family == 'r' && !PlainFile(P(dst.dir) / kSizeFile)) WriteSizeFromExtra(P(src.dir), P(dst.dir));
     if (dst.found) out.where = W(job);
     else RemoveTree(job, gone);
     out.ok = true;
@@ -861,6 +912,7 @@ std::vector<SaveBackup> ListSaveBackups(const std::wstring& backups) {
                     b.title = LowerAscii(t.filename().wstring());
                     b.stamp = j.filename().wstring();
                     b.dir = W(j);
+                    b.from = ReadFrom(j);
                     b.bytes = SizeOfTree(j / L"save");
                     out.push_back(b);
                 }
@@ -872,8 +924,14 @@ std::vector<SaveBackup> ListSaveBackups(const std::wstring& backups) {
 Outcome RestoreGameSave(const Root& to, const SaveBackup& b, const std::wstring& backups) {
     Outcome out;
     const fs::path saved = P(b.dir) / L"save";
-    if (!PlainDir(saved) || to.emu != b.emu) {
+    std::map<std::wstring, FileSum> sums;
+    if (!PlainDir(saved) || to.emu != b.emu || (!b.from.empty() && LowerAscii(b.from) != LowerAscii(to.dir))) {
         out.error = "MISSING";
+        return out;
+    }
+    // The backup itself, read through before anything is changed.
+    if (!SumTree(saved, sums, false)) {
+        out.error = "VERIFY";
         return out;
     }
     std::string e;
@@ -887,7 +945,8 @@ Outcome RestoreGameSave(const Root& to, const SaveBackup& b, const std::wstring&
         return out;
     }
     const uint64_t need = SizeOfTree(saved), had = dst.found ? SizeOfTree(P(dst.dir)) : 0;
-    if (!RoomFor(P(backups).has_parent_path() ? P(backups).parent_path() : P(backups), had) || !RoomFor(P(to.dir), need)) {
+    if (!RoomFor(P(backups).has_parent_path() ? P(backups).parent_path() : P(backups), had + need) ||
+        !RoomFor(P(to.dir), need)) {
         out.error = "NO_SPACE";
         return out;
     }
@@ -896,6 +955,7 @@ Outcome RestoreGameSave(const Root& to, const SaveBackup& b, const std::wstring&
         out.error = "IO";
         return out;
     }
+    WriteFrom(job, to);
     uint64_t gone = 0;
     Outcome scratch;
     const fs::path now = job / L"save";

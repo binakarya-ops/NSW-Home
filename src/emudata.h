@@ -118,7 +118,8 @@ struct GameSave {
     int files = 0;
     std::wstring changed; // its newest file's time, "2026-11-26 14:32"; "" when none
 };
-// `error`: NO_INDEX (Ryujinx's index cannot be read) or MISSING (bad id).
+// `error`: NO_INDEX (Ryujinx's index cannot be read), MISSING (bad id) or
+// TWICE (Ryujinx's index lists two saves for that game and profile).
 GameSave FindGameSave(const Root& r, const std::string& titleId, const std::string& userId, std::string& error);
 
 // Copies the save of (`from`, `fromUser`) to (`to`, `toUser`). Order: the
@@ -137,6 +138,7 @@ Outcome CopyGameSave(const Root& from, const std::string& fromUser, const Root& 
 struct SaveBackup {
     std::string emu, user, title;
     std::wstring stamp, dir; // dir: the <job> folder
+    std::wstring from;       // the data folder the save was in ("" for older backups)
     uint64_t bytes = 0;
 };
 std::vector<SaveBackup> ListSaveBackups(const std::wstring& backups);
