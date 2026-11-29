@@ -89,6 +89,10 @@ struct Want {
     bool crcKnown = false;  // the name part of the GUID could be derived
     bool bluetooth = false; // (SDL 3 puts the bus in the GUID; SDL 2 does not)
     int index = 0;          // which of several pads with that GUID
+    // A pad read through the generic HID path (pads::Kind::Generic): the
+    // emulators' ids for it are not known, so its player number and whatever
+    // entry the file has there are left exactly as they are.
+    bool generic = false;
 };
 
 // From pads::List(): one Want per pad that has a player number. Joy-Con come

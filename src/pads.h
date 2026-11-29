@@ -19,7 +19,10 @@
 
 namespace pads {
 
-enum class Kind { Xbox, DualSense, DualShock4, SwitchPro, JoyConL, JoyConR, JoyConPair, Keyboard };
+// Generic: any other HID joystick or game pad Windows lists (read through the
+// pad's own report description; see "other pads" below). Last, so the
+// numbers of the others stay what they were.
+enum class Kind { Xbox, DualSense, DualShock4, SwitchPro, JoyConL, JoyConR, JoyConPair, Keyboard, Generic };
 enum class Link { Usb, Bluetooth, XInput, None };
 
 // Buttons by where they sit, as on the console's own pad: East is the console's
@@ -44,7 +47,7 @@ struct State {
 };
 
 // Which pad a USB/Bluetooth vendor and product number is; false for anything
-// that is not one of the pads read here (every other HID joystick is ignored).
+// that is not one of the pads read here (any other HID joystick is a Generic pad).
 bool Known(uint16_t vendor, uint16_t product, Kind& kind);
 
 // One input report exactly as Windows hands it over (first byte = report
@@ -104,6 +107,10 @@ struct Pad {
     // What the emulators need to find it; see padcfg.h.
     uint16_t vendor = 0, product = 0, version = 0;
     int sameIndex = 0; // how many pads with the same vendor/product/version come before it
+    // Generic pads only: the name the pad gives itself, the key its mapping is
+    // kept under (ModelKey) and where that mapping came from (MapFrom).
+    std::string name, mapKey;
+    int mapFrom = 0;
 };
 // Connected pads in player order, then the keyboard (always present).
 std::vector<Pad> List();
@@ -216,13 +223,121 @@ void Stop();
 // and what this module makes of it, one line each.
 std::vector<std::string> Probe();
 
+// ---- other pads: any HID joystick or game pad -------------------------------------
+//
+// A pad that is none of the above (and not an XInput device) is read from
+// what its own report description says it has: numbered buttons, values
+// (X, Y, Z, Rx, Ry, Rz, sliders...) and a hat. Nothing is ever written to it.
+// What each of those is on the console's pad comes from a mapping kept per
+// model of pad (ModelKey): the user's own when there is one, else a built-in
+// one for the pads known to need it (the HORIPAD for Nintendo Switch and its
+// kind), else a guess from the usual order of buttons, which the
+// Controllers page offers to correct. That mapping only says where a pad's
+// buttons sit; what the menu does with them is the remapping above, which
+// applies on top for every pad.
+
+// HID usages of the values a pad can report (generic desktop page), and the
+// two of the simulation page that some pads use as triggers.
+enum : uint16_t {
+    uX = 0x30, uY = 0x31, uZ = 0x32, uRx = 0x33, uRy = 0x34, uRz = 0x35, uSlider = 0x36, uDial = 0x37, uWheel = 0x38,
+    uHat = 0x39, uAccel = 0x2C4, uBrake = 0x2C5,
+};
+constexpr int kMaxValues = 12, kMaxButtons = 32;
+
+struct GenericCaps {
+    int buttons = 0;              // buttons 1..n (HID button usages), at most kMaxButtons
+    std::vector<uint16_t> values; // usages, in increasing order (the hat is not one of them)
+    bool hat = false;
+};
+struct GenericInput {
+    uint32_t buttons = 0;           // bit i: button i+1
+    float values[kMaxValues] = {};  // as caps.values; -1..1 over the value's whole range, as the pad sends it
+    int hat = -1;                   // 0 = up, then clockwise in eighths; -1 centred
+};
+
+// Where each of the console's pad buttons and sticks is on a pad of that model.
+enum : int { aLX, aLY, aRX, aRY, aLT, aRT, kMapAxes };
+constexpr int kMapButtons = 20; // one per bit of kUp..kRS
+struct PadMap {
+    int8_t button[kMapButtons]; // the pad's button (0-based) for each bit; -1 none
+    int8_t axis[kMapAxes];      // index into caps.values; -1 none
+    bool invert[kMapAxes];      // the stick's Y axes are inverted on almost every pad (HID's Y grows downwards)
+    bool hatDpad = true;        // the hat is the direction pad (besides any buttons given to it)
+    int deadzone = 12;          // percent, 0..40
+    bool nintendo = false;      // the letters are where the console has them (A on the right): MenuButtons' `nintendo`
+    PadMap();
+};
+enum MapFrom : int { kMapSaved = 1, kMapBuiltIn = 2, kMapGuess = 3 };
+
+// The key a model's mapping is kept under: "hid:<vendor>:<product>:<version>-<hash of its caps>".
+std::string ModelKey(uint16_t vendor, uint16_t product, uint16_t version, const GenericCaps& caps);
+// Whether such a device is a pad at all: some keyboards and mice also call
+// part of themselves a joystick. A pad has at least four buttons and either
+// two values or a hat.
+bool LooksLikePad(const GenericCaps& caps);
+// The mapping a model has before the user changes it, and where it came from.
+PadMap DefaultMap(uint16_t vendor, uint16_t product, const GenericCaps& caps, int& from);
+// No source used twice, the confirming and cancelling buttons (East, South) set,
+// every index within the pad's caps (`caps` nullptr: within the limits only).
+bool MapValid(const PadMap& map, const GenericCaps* caps = nullptr);
+std::string MapText(const PadMap& map); // "v1;e=b2,s=b1,...;lx=a0,ly=a1~;hat=1;dz=12;n=1"
+bool MapParse(const std::string& text, PadMap& map);
+// What a pad holds under a mapping. `mask`: buttons not counted (held when
+// the pad came, until they are let go).
+State ApplyMap(const PadMap& map, const GenericCaps& caps, const GenericInput& in, uint32_t mask = 0);
+
+// The user's mappings (from the configuration, and from the Controllers page).
+// SetMap with an invalid map is ignored; ResetMap goes back to DefaultMap.
+void SetMap(const std::string& key, const PadMap& map);
+bool GetMap(const std::string& key, PadMap& map); // false: the model has none of the user's
+void ResetMap(const std::string& key);
+std::vector<std::string> MapKeys();
+// The models the user asked to leave alone ("this is not a pad").
+void SetIgnored(const std::vector<std::string>& keys);
+std::vector<std::string> Ignored();
+
+// Device layer -> here. False (and nothing added) when it does not look like a pad.
+// A pad that is added is listed only from the first time a button goes down on
+// it (that press is not handed to the menu): some keyboard receivers also
+// call part of themselves a game pad and never press anything.
+bool ArriveGeneric(uint64_t handle, const DeviceInfo& info, const GenericCaps& caps, const std::string& name);
+void FeedGeneric(uint64_t handle, const GenericInput& in);
+// Device paths of XInput devices carry "IG_": those are read through XInput only.
+bool IsXInputPath(const std::wstring& path);
+// Whether a device that is none of the known pads may be read as a generic
+// one. Not Nintendo's (Joy-Con grip, the NSO pads: they need words of their
+// own and would read as garbage) nor Microsoft's (Xbox pads, XInput's even
+// when their path does not say so, e.g. on Bluetooth through xinputhid).
+bool GenericAllowed(uint16_t vendor, uint16_t product);
+// The VID_xxxx&PID_xxxx of a device path; false if it has none.
+bool PathVidPid(const std::wstring& path, uint16_t& vendor, uint16_t& product);
+
+// Every generic pad as it is, for the configuration page (ignored ones too).
+struct RawPad {
+    std::string id, key, name;
+    uint16_t vendor = 0, product = 0, version = 0;
+    Link link = Link::Usb;
+    GenericCaps caps;
+    GenericInput in;
+    PadMap map;
+    int from = 0;
+    bool ignored = false;
+    bool active = false; // a button has gone down on it (before that it is not listed: see ArriveGeneric)
+    int player = 0;
+};
+std::vector<RawPad> RawSnapshot();
+
 // Test states: replaces the connected pads by made-up ones ("ds5 pro jc xbox",
-// each optionally followed by ":<battery>"); DebugChord presses L+R on the
-// n-th of them.
+// each optionally followed by ":<battery>"; generic ones: "hori" a HORIPAD
+// for Nintendo Switch, "gen" an unknown 12-button pad with two sticks, "hat"
+// an unknown 8-button pad with a hat and one stick); DebugChord presses L+R
+// on the n-th of them.
 void DebugFake(const std::string& spec);
 bool DebugFaking();
 void DebugChord(int index);
 // Puts the n-th made-up pad (XInput ones after the others) in this state.
 void DebugHold(int index, const State& held);
+// Puts the n-th made-up generic pad's raw inputs in this state.
+void DebugFeedGeneric(int index, const GenericInput& in);
 
 } // namespace pads

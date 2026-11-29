@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
+#include <map>
 #include <mutex>
 #include <set>
 
@@ -272,6 +274,263 @@ State Sideways(Kind joyCon, const State& u) {
     return s;
 }
 
+// ---- other pads: their mappings -------------------------------------------------
+
+PadMap::PadMap() {
+    for (auto& b : button) b = -1;
+    for (int i = 0; i < kMapAxes; i++) axis[i] = -1, invert[i] = false;
+}
+
+namespace {
+
+// The names of the console's buttons and sticks in a mapping's text, in the
+// order of the bits kUp..kRS and of aLX..aRT.
+const char* const kMapButtonNames[kMapButtons] = {"up", "down", "left", "right", "s", "e", "w", "n", "l", "r",
+                                                  "zl", "zr", "plus", "minus", "home", "capture", "sl", "sr", "ls", "rs"};
+const char* const kMapAxisNames[kMapAxes] = {"lx", "ly", "rx", "ry", "lt", "rt"};
+
+int ValueIndex(const GenericCaps& caps, uint16_t usage) {
+    for (size_t i = 0; i < caps.values.size() && i < static_cast<size_t>(kMaxValues); i++)
+        if (caps.values[i] == usage) return static_cast<int>(i);
+    return -1;
+}
+
+int Bit(uint32_t k) {
+    int n = 0;
+    while (k > 1) k >>= 1, n++;
+    return n;
+}
+
+// Pads that send the plain report of the HORIPAD for Nintendo Switch (two
+// button bytes, a hat, four 8-bit stick values) and number their buttons the
+// same way: Y B A X L R ZL ZR - + LS RS HOME Capture, the right stick on Z
+// and Rz. SDL lists these as its "input only" Switch controllers
+// (controller_list.h, k_eControllerType_SwitchInputOnlyController).
+bool HoriLike(uint16_t vendor, uint16_t product) {
+    if (vendor == 0x0F0D) return product == 0x00C1 || product == 0x0092; // HORIPAD for Nintendo Switch, Pokkén Tournament DX Pro Pad
+    if (vendor == 0x20D6) return product == 0xA711;                      // PowerA wired controller
+    return false;
+}
+
+} // namespace
+
+std::string ModelKey(uint16_t vendor, uint16_t product, uint16_t version, const GenericCaps& caps) {
+    uint32_t hash = 2166136261u;
+    const auto mix = [&](uint32_t v) {
+        for (int i = 0; i < 4; i++) hash = (hash ^ ((v >> (i * 8)) & 0xFF)) * 16777619u;
+    };
+    mix(static_cast<uint32_t>(caps.buttons));
+    mix(caps.hat ? 1u : 0u);
+    for (uint16_t u : caps.values) mix(u);
+    char text[64];
+    snprintf(text, sizeof text, "hid:%04x:%04x:%04x-%08x", vendor, product, version, hash);
+    return text;
+}
+
+bool LooksLikePad(const GenericCaps& caps) {
+    return caps.buttons >= 4 && (caps.hat || caps.values.size() >= 2);
+}
+
+PadMap DefaultMap(uint16_t vendor, uint16_t product, const GenericCaps& caps, int& from) {
+    PadMap m;
+    const int n = (std::min)(caps.buttons, kMaxButtons);
+    const auto put = [&](uint32_t bit, int b) {
+        if (b < n) m.button[Bit(bit)] = static_cast<int8_t>(b);
+    };
+    const auto stick = [&](int ax, int ay, uint16_t ux, uint16_t uy) {
+        const int x = ValueIndex(caps, ux), y = ValueIndex(caps, uy);
+        if (x < 0 || y < 0) return false;
+        m.axis[ax] = static_cast<int8_t>(x), m.axis[ay] = static_cast<int8_t>(y);
+        m.invert[ay] = true;
+        return true;
+    };
+    m.hatDpad = caps.hat;
+    stick(aLX, aLY, uX, uY);
+    if (HoriLike(vendor, product)) {
+        from = kMapBuiltIn;
+        static const uint32_t order[14] = {kWest, kSouth, kEast, kNorth, kL, kR, kZL, kZR, kMinus, kPlus, kLS, kRS, kHome, kCapture};
+        for (int i = 0; i < 14; i++) put(order[i], i);
+        if (!stick(aRX, aRY, uZ, uRz)) stick(aRX, aRY, uRx, uRy);
+        m.nintendo = true;
+        return m;
+    }
+    // The usual order of a pad's buttons (the one most DirectInput pads and
+    // SDL's own guesses use): the four letters from the bottom one round, the
+    // shoulders, the triggers, the two middle buttons, the sticks pressed in.
+    from = kMapGuess;
+    static const uint32_t order[14] = {kSouth, kEast, kWest, kNorth, kL, kR, kZL, kZR, kMinus, kPlus, kLS, kRS, kHome, kCapture};
+    for (int i = 0; i < 14; i++) put(order[i], i);
+    if (!stick(aRX, aRY, uZ, uRz) && !stick(aRX, aRY, uRx, uRy)) stick(aRX, aRY, uRz, uZ);
+    const int brake = ValueIndex(caps, uBrake), accel = ValueIndex(caps, uAccel);
+    if (brake >= 0 && accel >= 0) m.axis[aLT] = static_cast<int8_t>(brake), m.axis[aRT] = static_cast<int8_t>(accel);
+    return m;
+}
+
+bool MapValid(const PadMap& m, const GenericCaps* caps) {
+    const int buttons = caps ? (std::min)(caps->buttons, kMaxButtons) : kMaxButtons;
+    const int values = caps ? (std::min)(static_cast<int>(caps->values.size()), kMaxValues) : kMaxValues;
+    uint64_t seenB = 0;
+    uint32_t seenA = 0;
+    for (int i = 0; i < kMapButtons; i++) {
+        const int b = m.button[i];
+        if (b < -1 || b >= buttons) return false;
+        if (b < 0) continue;
+        if (seenB & (1ull << b)) return false;
+        seenB |= 1ull << b;
+    }
+    for (int i = 0; i < kMapAxes; i++) {
+        const int a = m.axis[i];
+        if (a < -1 || a >= values) return false;
+        if (a < 0) continue;
+        if (seenA & (1u << a)) return false;
+        seenA |= 1u << a;
+    }
+    if (m.deadzone < 0 || m.deadzone > 40) return false;
+    return m.button[Bit(kEast)] >= 0 && m.button[Bit(kSouth)] >= 0;
+}
+
+std::string MapText(const PadMap& m) {
+    std::string out = "v1;";
+    bool any = false;
+    for (int i = 0; i < kMapButtons; i++)
+        if (m.button[i] >= 0) out += std::string(any ? "," : "") + kMapButtonNames[i] + "=b" + std::to_string(m.button[i]), any = true;
+    out += ";";
+    any = false;
+    for (int i = 0; i < kMapAxes; i++)
+        if (m.axis[i] >= 0)
+            out += std::string(any ? "," : "") + kMapAxisNames[i] + "=a" + std::to_string(m.axis[i]) + (m.invert[i] ? "~" : ""), any = true;
+    out += ";hat=" + std::string(m.hatDpad ? "1" : "0") + ";dz=" + std::to_string(m.deadzone) + ";n=" + (m.nintendo ? "1" : "0");
+    return out;
+}
+
+namespace {
+
+std::vector<std::string> Split(const std::string& text, char sep) {
+    std::vector<std::string> out;
+    size_t at = 0;
+    for (;;) {
+        const size_t end = text.find(sep, at);
+        out.push_back(text.substr(at, end == std::string::npos ? std::string::npos : end - at));
+        if (end == std::string::npos) return out;
+        at = end + 1;
+    }
+}
+
+// A small number written in plain digits (no sign, at most two digits).
+bool SmallNumber(const std::string& t, int& out) {
+    if (t.empty() || t.size() > 2) return false;
+    for (char c : t)
+        if (c < '0' || c > '9') return false;
+    out = atoi(t.c_str());
+    return true;
+}
+
+} // namespace
+
+bool MapParse(const std::string& text, PadMap& out) {
+    const std::vector<std::string> part = Split(text, ';');
+    if (part.size() != 6 || part[0] != "v1") return false;
+    PadMap m;
+    for (int section = 1; section <= 2; section++) {
+        if (part[section].empty()) continue;
+        for (const std::string& item : Split(part[section], ',')) {
+            const size_t eq = item.find('=');
+            if (eq == std::string::npos || eq + 2 > item.size()) return false;
+            const std::string name = item.substr(0, eq);
+            std::string val = item.substr(eq + 1);
+            const bool inv = section == 2 && val.back() == '~';
+            if (inv) val.pop_back();
+            int n = 0;
+            if (val.size() < 2 || val[0] != (section == 1 ? 'b' : 'a') || !SmallNumber(val.substr(1), n)) return false;
+            bool found = false;
+            if (section == 1) {
+                for (int i = 0; i < kMapButtons && !found; i++)
+                    if (name == kMapButtonNames[i]) {
+                        if (m.button[i] >= 0) return false;
+                        m.button[i] = static_cast<int8_t>(n), found = true;
+                    }
+            } else {
+                for (int i = 0; i < kMapAxes && !found; i++)
+                    if (name == kMapAxisNames[i]) {
+                        if (m.axis[i] >= 0) return false;
+                        m.axis[i] = static_cast<int8_t>(n), m.invert[i] = inv, found = true;
+                    }
+            }
+            if (!found) return false;
+        }
+    }
+    int hat = 0, dz = 0, nin = 0;
+    if (part[3].compare(0, 4, "hat=") || !SmallNumber(part[3].substr(4), hat) || hat > 1) return false;
+    if (part[4].compare(0, 3, "dz=") || !SmallNumber(part[4].substr(3), dz)) return false;
+    if (part[5].compare(0, 2, "n=") || !SmallNumber(part[5].substr(2), nin) || nin > 1) return false;
+    m.hatDpad = hat == 1, m.deadzone = dz, m.nintendo = nin == 1;
+    if (!MapValid(m)) return false;
+    out = m;
+    return true;
+}
+
+State ApplyMap(const PadMap& m, const GenericCaps& caps, const GenericInput& in, uint32_t mask) {
+    State s;
+    const uint32_t held = in.buttons & ~mask;
+    for (int i = 0; i < kMapButtons; i++)
+        if (m.button[i] >= 0 && (held & (1u << m.button[i]))) s.buttons |= 1u << i;
+    if (m.hatDpad && caps.hat) s.buttons |= HatDirs(in.hat);
+    const float dz = m.deadzone / 100.0f;
+    const auto value = [&](int a) {
+        const int i = m.axis[a];
+        if (i < 0 || i >= kMaxValues) return 0.0f;
+        const float v = m.invert[a] ? -in.values[i] : in.values[i];
+        return (std::max)(-1.0f, (std::min)(1.0f, v));
+    };
+    const auto zone = [&](float v) {
+        const float a = fabsf(v);
+        if (a <= dz) return 0.0f;
+        return (v < 0 ? -1.0f : 1.0f) * (std::min)(1.0f, (a - dz) / (1 - dz));
+    };
+    s.lx = zone(value(aLX)), s.ly = zone(value(aLY));
+    s.rx = zone(value(aRX)), s.ry = zone(value(aRY));
+    s.right = m.axis[aRX] >= 0 || m.axis[aRY] >= 0;
+    // A trigger rests at one end of its range: 0..1 from there.
+    for (int t = aLT; t <= aRT; t++) {
+        if (m.axis[t] < 0) continue;
+        const float v = (value(t) + 1) / 2;
+        (t == aLT ? s.lt : s.rt) = v;
+        s.analog = true;
+        if (v > 0.5f) s.buttons |= t == aLT ? kZL : kZR;
+    }
+    return s;
+}
+
+bool GenericAllowed(uint16_t vendor, uint16_t product) {
+    (void)product;
+    return vendor != kNintendo && vendor != 0x045E;
+}
+
+bool PathVidPid(const std::wstring& path, uint16_t& vendor, uint16_t& product) {
+    const auto hex = [&](size_t at, uint16_t& out) {
+        if (at + 4 > path.size()) return false;
+        unsigned v = 0;
+        for (size_t i = at; i < at + 4; i++) {
+            const wchar_t c = path[i];
+            const int d = c >= L'0' && c <= L'9' ? c - L'0' : c >= L'a' && c <= L'f' ? c - L'a' + 10 : c >= L'A' && c <= L'F' ? c - L'A' + 10 : -1;
+            if (d < 0) return false;
+            v = v * 16 + d;
+        }
+        out = static_cast<uint16_t>(v);
+        return true;
+    };
+    std::wstring up = path;
+    for (auto& c : up) c = static_cast<wchar_t>(towupper(c));
+    const size_t v = up.find(L"VID_"), p = up.find(L"PID_");
+    return v != std::wstring::npos && p != std::wstring::npos && hex(v + 4, vendor) && hex(p + 4, product);
+}
+
+bool IsXInputPath(const std::wstring& path) {
+    for (size_t i = 0; i + 3 <= path.size(); i++)
+        if ((path[i] == L'I' || path[i] == L'i') && (path[i + 1] == L'G' || path[i + 1] == L'g') && path[i + 2] == L'_') return true;
+    return false;
+}
+
 // ---- SDL's names ----------------------------------------------------------------
 
 uint16_t SdlCrc16(const char* text) {
@@ -335,6 +594,20 @@ struct Dev {
     uint32_t latch = 0; // presses not yet seen by Poll (a press can be shorter than a frame)
     uint32_t shown = 0; // the same for Snapshot, which has its own readers
     uint64_t seq = 0;   // arrival order
+    // Generic pads: what the pad has, its raw inputs, what was held when it
+    // came (not counted until let go: a stuck button or a resting stick off
+    // centre must not drive the menu) and the key its mapping is kept under.
+    bool generic = false;
+    GenericCaps caps;
+    GenericInput in;
+    bool seen = false;       // a report has come since it arrived
+    // Listed only once a button has gone down on it: some keyboards' receivers
+    // (a Keychron Link, for one) also call part of themselves a game pad with
+    // plenty of buttons and axes, and never press any of them.
+    bool active = false;
+    uint32_t mask = 0;       // buttons held since it came
+    uint32_t valueMask = 0;  // values off centre since it came
+    std::string name, key;
 };
 
 struct Slot {
@@ -360,6 +633,8 @@ std::string inHand; // the device (or "xinput:<slot>") a button last went down o
 
 // Remapping and the pages that read pads themselves (see pads.h).
 int remap[kActions] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+std::map<std::string, PadMap> userMaps; // by ModelKey
+std::set<std::string> ignored;          // ModelKeys left alone
 double hushUntil = -1e9, homeSince = -1;
 uint32_t carry = 0, prevActs = 0; // actions held over from a hushed page / held at the last Poll
 bool stickCarry = false, homeTaken = false;
@@ -405,6 +680,25 @@ uint32_t SlotButtons(uint16_t x, float lt, float rt) {
     if (lt > 0.5f) out |= kZL;
     if (rt > 0.5f) out |= kZR;
     return out;
+}
+
+// Caller holds the lock. A generic pad's mapping: the user's, else its default.
+PadMap MapOf(const Dev& d, int& from) {
+    const auto it = userMaps.find(d.key);
+    if (it != userMaps.end() && MapValid(it->second, &d.caps)) {
+        from = kMapSaved;
+        return it->second;
+    }
+    return DefaultMap(d.info.vendor, d.info.product, d.caps, from);
+}
+
+// Caller holds the lock. What a generic pad holds, with what it held when it
+// came left out.
+State GenericState(const Dev& d, const PadMap& map) {
+    GenericInput in = d.in;
+    for (int i = 0; i < kMaxValues; i++)
+        if (d.valueMask & (1u << i)) in.values[i] = 0;
+    return ApplyMap(map, d.caps, in, d.mask);
 }
 
 // Whose pending presses a Build takes with it: nobody's, the menu's (Poll) or
@@ -465,13 +759,20 @@ std::vector<Logical> Build(Take take) {
             }
     }
     for (auto& d : devs) {
-        if (used.count(&d)) continue;
+        if (used.count(&d) || (d.generic && (!d.active || ignored.count(d.key)))) continue;
         Logical l;
         fill(l, d);
         l.pad.kind = d.info.kind;
         l.pad.id = d.info.id;
         const bool joyCon = d.info.kind == Kind::JoyConL || d.info.kind == Kind::JoyConR;
         l.nintendo = joyCon || d.info.kind == Kind::SwitchPro;
+        if (d.generic) {
+            // (The mapping may have changed since the last report.)
+            const PadMap map = MapOf(d, l.pad.mapFrom);
+            d.st = GenericState(d, map);
+            l.nintendo = map.nintendo;
+            l.pad.name = d.name, l.pad.mapKey = d.key;
+        }
         l.st = joyCon ? Sideways(d.info.kind, state(d)) : state(d);
         l.pad.battery = l.st.battery;
         l.pad.charging = l.st.charging;
@@ -584,6 +885,114 @@ void Feed(uint64_t handle, const uint8_t* report, size_t size) {
         WatchChord(d, was);
         return;
     }
+}
+
+bool ArriveGeneric(uint64_t handle, const DeviceInfo& info, const GenericCaps& caps, const std::string& name) {
+    if (!LooksLikePad(caps)) return false;
+    std::lock_guard<std::mutex> lock(mu);
+    if (faking) return true;
+    for (auto& d : devs)
+        if (d.handle == handle) return true;
+    Dev d;
+    d.handle = handle;
+    d.info = info;
+    d.info.kind = Kind::Generic;
+    d.seq = nextSeq++;
+    d.generic = true;
+    d.caps = caps;
+    if (d.caps.values.size() > static_cast<size_t>(kMaxValues)) d.caps.values.resize(kMaxValues);
+    d.caps.buttons = (std::min)(d.caps.buttons, kMaxButtons);
+    d.name = name;
+    d.key = ModelKey(info.vendor, info.product, info.version, d.caps);
+    devs.push_back(d);
+    return true;
+}
+
+namespace {
+
+// Caller holds the lock.
+void FeedGenericDev(Dev& d, const GenericInput& in) {
+    if (!d.seen) {
+        // What is held or off centre in the first report is left out until let
+        // go. (Triggers rest at one end: only the values the mapping makes a
+        // stick are looked at.)
+        d.seen = true;
+        d.mask = in.buttons;
+        int from;
+        const PadMap map = MapOf(d, from);
+        for (int a = aLX; a <= aRY; a++) {
+            const int i = map.axis[a];
+            if (i >= 0 && fabsf(in.values[i]) > 0.5f) d.valueMask |= 1u << i;
+        }
+    }
+    d.mask &= in.buttons;
+    for (int i = 0; i < kMaxValues; i++)
+        if ((d.valueMask & (1u << i)) && fabsf(in.values[i]) < 0.25f) d.valueMask &= ~(1u << i);
+    d.in = in;
+    int from;
+    const State was = d.st;
+    d.st = GenericState(d, MapOf(d, from));
+    if (ignored.count(d.key)) return;
+    const uint32_t fresh = d.st.buttons & ~was.buttons;
+    if (!d.active) {
+        // The press that makes it a pad is not one for the menu: it is left
+        // out until let go, like what was held when the pad came.
+        if (in.buttons & ~d.mask) {
+            d.active = true;
+            d.mask |= in.buttons;
+            d.st = GenericState(d, MapOf(d, from));
+        }
+        return;
+    }
+    d.latch |= fresh;
+    d.shown |= fresh;
+    if (fresh) inHand = d.info.id;
+    WatchChord(d, was);
+}
+
+} // namespace
+
+void FeedGeneric(uint64_t handle, const GenericInput& in) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (faking) return;
+    for (auto& d : devs)
+        if (d.handle == handle && d.generic) return FeedGenericDev(d, in);
+}
+
+void SetMap(const std::string& key, const PadMap& map) {
+    if (!MapValid(map)) return;
+    std::lock_guard<std::mutex> lock(mu);
+    userMaps[key] = map;
+}
+
+bool GetMap(const std::string& key, PadMap& map) {
+    std::lock_guard<std::mutex> lock(mu);
+    const auto it = userMaps.find(key);
+    if (it == userMaps.end()) return false;
+    map = it->second;
+    return true;
+}
+
+void ResetMap(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mu);
+    userMaps.erase(key);
+}
+
+std::vector<std::string> MapKeys() {
+    std::lock_guard<std::mutex> lock(mu);
+    std::vector<std::string> out;
+    for (const auto& m : userMaps) out.push_back(m.first);
+    return out;
+}
+
+void SetIgnored(const std::vector<std::string>& keys) {
+    std::lock_guard<std::mutex> lock(mu);
+    ignored = std::set<std::string>(keys.begin(), keys.end());
+}
+
+std::vector<std::string> Ignored() {
+    std::lock_guard<std::mutex> lock(mu);
+    return std::vector<std::string>(ignored.begin(), ignored.end());
 }
 
 void SetXInput(int slot, bool present, uint16_t buttons, float lx, float ly) {
@@ -918,6 +1327,28 @@ std::vector<Live> Snapshot(bool swapAB) {
     return out;
 }
 
+std::vector<RawPad> RawSnapshot() {
+    std::lock_guard<std::mutex> lock(mu);
+    const std::vector<Pad> numbered = Numbered(Build(Take::None));
+    std::vector<RawPad> out;
+    for (const auto& d : devs) {
+        if (!d.generic) continue;
+        RawPad r;
+        r.id = d.info.id, r.key = d.key, r.name = d.name;
+        r.vendor = d.info.vendor, r.product = d.info.product, r.version = d.info.version;
+        r.link = d.info.link;
+        r.caps = d.caps;
+        r.in = d.in;
+        r.map = MapOf(d, r.from);
+        r.ignored = ignored.count(d.key) != 0;
+        r.active = d.active;
+        for (const auto& p : numbered)
+            if (p.id == d.info.id) r.player = p.player;
+        out.push_back(r);
+    }
+    return out;
+}
+
 void Hush() {
     std::lock_guard<std::mutex> lock(mu);
     hushUntil = NowMs() + 250.0;
@@ -969,6 +1400,18 @@ void DebugFake(const std::string& spec) {
             d.seq = nextSeq++;
             devs.push_back(d);
         };
+        const auto generic = [&](uint16_t vendor, uint16_t product, int buttons, std::vector<uint16_t> values, bool hat, const char* name) {
+            add(Kind::Generic, Link::Usb, vendor, product, 0x0100);
+            Dev& d = devs.back();
+            d.generic = true;
+            d.caps.buttons = buttons, d.caps.values = values, d.caps.hat = hat;
+            d.name = name;
+            d.key = ModelKey(vendor, product, 0x0100, d.caps);
+            d.seen = true, d.active = true;
+        };
+        if (word == "hori") generic(0x0F0D, 0x00C1, 14, {uX, uY, uZ, uRz}, true, "HORIPAD S");
+        else if (word == "gen") generic(0x1234, 0x5678, 12, {uX, uY, uZ, uRz}, false, "USB Gamepad");
+        else if (word == "hat") generic(0x2345, 0x0001, 8, {uX, uY}, true, "Twin USB Joystick");
         if (word == "ds5") add(Kind::DualSense, Link::Usb, kSony, 0x0CE6, 0x0100);
         else if (word == "ds5bt") add(Kind::DualSense, Link::Bluetooth, kSony, 0x0CE6, 0x0000);
         else if (word == "ds4") add(Kind::DualShock4, Link::Usb, kSony, 0x09CC, 0x0100);
@@ -985,6 +1428,12 @@ void DebugFake(const std::string& spec) {
         }
         if (word == "jc") add(Kind::JoyConR, Link::Bluetooth, kNintendo, 0x2007, 0x0001);
     }
+}
+
+void DebugFeedGeneric(int index, const GenericInput& in) {
+    std::lock_guard<std::mutex> lock(mu);
+    for (auto& d : devs)
+        if (d.generic && index-- == 0) return FeedGenericDev(d, in);
 }
 
 bool DebugFaking() {
