@@ -38,6 +38,20 @@ NSW-Home is not code-signed yet, so the first time Windows may show "Windows pro
 Click **More info → Run anyway**. Every release is built from this repository's source by
 [GitHub Actions](.github/workflows/release.yml), so you can check what you are running.
 
+**Linux** (x86_64, any distribution from Ubuntu 22.04 / Debian 12 on): download
+**NSW-Home-x86_64.AppImage** from the same release, then make it executable and run it:
+
+```
+chmod +x NSW-Home-x86_64.AppImage
+./NSW-Home-x86_64.AppImage
+```
+
+An AppImage needs FUSE 2 to mount itself (`libfuse2`, called `libfuse2t64` on Ubuntu 24.04). Without
+it, run `./NSW-Home-x86_64.AppImage --appimage-extract-and-run` (or set
+`APPIMAGE_EXTRACT_AND_RUN=1`), which unpacks it to a temporary folder each time instead. Settings
+are kept in `~/.config/NSW-Home`, as with a build from source. The AppImage does not update itself:
+download the new one from the releases page.
+
 ## What you need
 
 - A PC running Windows 10/11 (Linux, macOS and Android builds also exist, see below).
