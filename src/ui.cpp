@@ -227,6 +227,12 @@ struct TextEntry {
     bool counter = false;         // "3/12" at the end of the box
     bool pad = false;             // A and B answer as well: a game is waiting, likely with a controller in hand
     std::function<void()> cancel; // told when the entry is backed out of with Esc or B
+    // The on-screen keyboard (OskLayout): the key under its cursor (row -1: on
+    // "Aceptar", where every entry opens, so that A takes the text as it is),
+    // the set of keys shown, and the case (0 small, 1 the next letter capital,
+    // 2 capitals until changed).
+    int oskRow = -1, oskCol = 0, oskPage = 0, oskShift = 0;
+    float oskX = -1; // the column a move up or down keeps to, in key units
     void Plain() {
         max = 10;
         sub.clear();
@@ -234,6 +240,9 @@ struct TextEntry {
         min = 0;
         numeric = counter = pad = false;
         cancel = nullptr;
+        oskRow = -1;
+        oskCol = oskPage = oskShift = 0;
+        oskX = -1;
     }
 } entry;
 
@@ -15974,6 +15983,12 @@ bool DebugOverlays(const std::wstring& full) {
         entry.title = L"Apodo";
         entry.text = L"Jugador";
         entry.done = nullptr;
+    } else if (name == L"entry-rename") {
+        // The first user's nickname, asked for as "Cambiar apodo" does (the
+        // test of the on-screen keyboard reads what was saved): a user named
+        // "Jugador" is made first when there is none.
+        if (cfg.users.empty()) AddUser(L"Jugador");
+        if (!cfg.users.empty()) UserRename(0);
     } else {
         return false;
     }
@@ -16268,10 +16283,19 @@ std::wstring EntryCount() {
     return std::to_wstring(entry.text.size()) + L"/" + std::to_wstring(entry.max);
 }
 
-// The small print under the box.
+// The on-screen keyboard is drawn in the box everywhere but on Android, where
+// asking for text brings up the system's own over the bottom of the screen.
+bool OskShown() {
+    return !OnAndroid();
+}
+
+// The small print under the box. (With the keyboard, the pad's buttons are on
+// its keys; this says what the computer's keyboard and the two that end the
+// entry do.)
 std::wstring EntryHint() {
     std::wstring what = entry.numeric ? L"Escribe números con el teclado." : L"Escribe con el teclado.";
     if (OnAndroid()) return what + L"  Intro: aceptar  ·  Atrás: cancelar"; // [android]
+    if (OskShown()) return L"Intro o +: aceptar  ·  Esc o B: cancelar";
     if (entry.pad) return what + L"  Intro o A: aceptar  ·  Esc o B: cancelar";
     return what + L"  Intro: aceptar  ·  Esc: cancelar";
 }
@@ -16292,13 +16316,324 @@ void EntryAnswer(bool ok) {
     }
 }
 
-// A controller's A and B, for an entry a game is waiting on.
-bool EntryButton(Btn b) {
-    if (!entry.open || !entry.pad) return false;
-    if (b == Btn::A) EntryAnswer(true);
-    else if (b == Btn::B) EntryAnswer(false);
-    return true; // the rest does nothing here, as before
+// ---- the on-screen keyboard ----
+// A pad has no keys to type with, and a mouse none either: the box carries a
+// keyboard of its own, laid out like the console's (a row of figures, three of
+// letters, the actions along the bottom) and driven the console's way: the
+// direction buttons or the stick move over it (held, they repeat), A presses
+// the key under the cursor, Y erases, X types a space, L changes the case
+// (capital for the next letter, then capitals, then small again), R turns to
+// the next set of keys (accented letters and ñ, then symbols), + accepts and
+// B backs out, whatever key the cursor is on. Every entry opens on "Aceptar",
+// so that A alone takes the text as it is, as a dialog's first choice would.
+// The mouse presses keys; the computer's keyboard keeps typing into the box
+// directly (OnChar). Each key shows the pad's button that does the same.
+
+enum class OskAct { Char, Erase, Shift, Page, Space, Cancel, Accept };
+struct OskKey {
+    wchar_t lo, up; // what it types, in small letters and in capitals
+    float w;        // in key widths: every row is 11 wide
+    OskAct act;
+};
+using OskRows = std::vector<std::vector<OskKey>>;
+
+// Three sets of keys, four rows of eleven each, small and capital: letters
+// (with ñ, where the Spanish keyboard has it), accented letters, symbols.
+// \1 is the erase key, \2 the case key.
+const wchar_t* const kOskKeys[3][4][2] = {
+    {{L"1234567890\1", L"1234567890\1"},
+     {L"qwertyuiop-", L"QWERTYUIOP-"},
+     {L"asdfghjklñ'", L"ASDFGHJKLÑ'"},
+     {L"\2zxcvbnm,._", L"\2ZXCVBNM,._"}},
+    {{L"1234567890\1", L"1234567890\1"},
+     {L"áéíóúüñç¿¡-", L"ÁÉÍÓÚÜÑÇ¿¡-"},
+     {L"àèìòùâêîôû'", L"ÀÈÌÒÙÂÊÎÔÛ'"},
+     {L"\2äëïöãõåøœß", L"\2ÄËÏÖÃÕÅØŒß"}},
+    {{L"1234567890\1", L"1234567890\1"},
+     {L"!?#$%&*()/-", L"!?#$%&*()/-"},
+     {L"@\":;+=[]{}'", L"@\":;+=[]{}'"},
+     {L"\2<>|\\^~`€£_", L"\2<>|\\^~`€£_"}},
+};
+// What the page key shows: the set it turns to.
+const wchar_t* const kOskPageName[3] = {L"áé", L"#+=", L"abc"};
+
+OskRows OskLayout() {
+    OskRows rows;
+    if (entry.numeric) { // a game that wants a number: the figures alone, as on a telephone
+        const float t = 11.0f / 3;
+        for (int r = 0; r < 3; r++) {
+            rows.emplace_back();
+            for (int c = 0; c < 3; c++) {
+                const wchar_t d = static_cast<wchar_t>(L'1' + r * 3 + c);
+                rows.back().push_back({d, d, t, OskAct::Char});
+            }
+        }
+        rows.push_back({{L'0', L'0', 2 * t, OskAct::Char}, {0, 0, t, OskAct::Erase}});
+        rows.push_back({{0, 0, 5.5f, OskAct::Cancel}, {0, 0, 5.5f, OskAct::Accept}});
+        return rows;
+    }
+    const int page = (std::max)(0, (std::min)(2, entry.oskPage));
+    for (int r = 0; r < 4; r++) {
+        rows.emplace_back();
+        for (int c = 0; c < 11; c++) {
+            const wchar_t lo = kOskKeys[page][r][0][c], up = kOskKeys[page][r][1][c];
+            rows.back().push_back({lo, up, 1, lo == 1 ? OskAct::Erase : lo == 2 ? OskAct::Shift : OskAct::Char});
+        }
+    }
+    rows.push_back({{0, 0, 2, OskAct::Page}, {0, 0, 4, OskAct::Space}, {0, 0, 2.5f, OskAct::Cancel}, {0, 0, 2.5f, OskAct::Accept}});
+    return rows;
 }
+
+// The key the cursor is on, kept inside the keyboard (a row of -1: "Aceptar").
+void OskFocus(const OskRows& rows) {
+    if (entry.oskRow < 0 || entry.oskRow >= static_cast<int>(rows.size())) {
+        entry.oskRow = static_cast<int>(rows.size()) - 1;
+        entry.oskCol = static_cast<int>(rows.back().size()) - 1;
+    }
+    const int n = static_cast<int>(rows[entry.oskRow].size());
+    entry.oskCol = (std::max)(0, (std::min)(n - 1, entry.oskCol));
+}
+
+// Where a key's middle lies along its row, in key widths.
+float OskMid(const std::vector<OskKey>& row, int col) {
+    float x = 0;
+    for (int i = 0; i < col; i++) x += row[i].w;
+    return x + row[col].w / 2;
+}
+
+void OskType(wchar_t c) {
+    if (entry.numeric && (c < L'0' || c > L'9')) {
+        PlaySfx(Sfx::Error);
+        return;
+    }
+    if (entry.text.size() >= entry.max) { // the field's limit, as the keyboard has it
+        PlaySfx(Sfx::Bump);
+        return;
+    }
+    entry.text += c;
+    PlaySfx(Sfx::Ok);
+    if (entry.oskShift == 1) entry.oskShift = 0; // one capital
+}
+
+void OskErase() {
+    if (entry.text.empty()) {
+        PlaySfx(Sfx::Bump);
+        return;
+    }
+    entry.text.pop_back();
+    PlaySfx(Sfx::Ok);
+}
+
+void OskShiftNext() {
+    if (entry.numeric) return;
+    entry.oskShift = (entry.oskShift + 1) % 3;
+    PlaySfx(Sfx::Move);
+}
+
+void OskPageNext() {
+    if (entry.numeric) return;
+    entry.oskPage = (entry.oskPage + 1) % 3;
+    PlaySfx(Sfx::Move);
+}
+
+void OskPress(const OskKey& k) {
+    switch (k.act) {
+    case OskAct::Char: OskType(entry.oskShift ? k.up : k.lo); break;
+    case OskAct::Erase: OskErase(); break;
+    case OskAct::Shift: OskShiftNext(); break;
+    case OskAct::Page: OskPageNext(); break;
+    case OskAct::Space:
+        if (entry.numeric) PlaySfx(Sfx::Error);
+        else OskType(L' ');
+        break;
+    case OskAct::Cancel: EntryAnswer(false); break;
+    case OskAct::Accept: EntryAnswer(true); break;
+    }
+}
+
+// The cursor moved with the direction buttons or the stick. Left and right go
+// round the row; up and down keep to the column they started from.
+void OskMove(Btn b) {
+    const OskRows rows = OskLayout();
+    OskFocus(rows);
+    const std::vector<OskKey>& row = rows[entry.oskRow];
+    const int n = static_cast<int>(row.size());
+    if (b == Btn::Left || b == Btn::Right) {
+        entry.oskCol = (entry.oskCol + (b == Btn::Right ? 1 : n - 1)) % n;
+        entry.oskX = OskMid(row, entry.oskCol);
+        PlaySfx(Sfx::Move);
+        return;
+    }
+    const int to = entry.oskRow + (b == Btn::Down ? 1 : -1);
+    if (to < 0 || to >= static_cast<int>(rows.size())) {
+        PlaySfx(Sfx::Bump);
+        if (S2()) BumpCursor(0, b == Btn::Down ? 1.0f : -1.0f);
+        return;
+    }
+    const float want = entry.oskX >= 0 ? entry.oskX : OskMid(row, entry.oskCol);
+    float x = 0;
+    int col = static_cast<int>(rows[to].size()) - 1;
+    for (int i = 0; i < static_cast<int>(rows[to].size()); i++) {
+        if (want < x + rows[to][i].w) {
+            col = i;
+            break;
+        }
+        x += rows[to][i].w;
+    }
+    entry.oskRow = to;
+    entry.oskCol = col;
+    entry.oskX = want;
+    PlaySfx(Sfx::Move);
+}
+
+// A controller's buttons while an entry is open. Without the keyboard (on
+// Android) A accepts, as it did before there was one.
+bool EntryButton(Btn b) {
+    if (!entry.open) return false;
+    switch (b) {
+    case Btn::A:
+        if (OskShown()) {
+            const OskRows rows = OskLayout();
+            OskFocus(rows);
+            OskPress(rows[entry.oskRow][entry.oskCol]);
+        } else {
+            EntryAnswer(true);
+        }
+        break;
+    case Btn::B: EntryAnswer(false); break;
+    case Btn::Plus: EntryAnswer(true); break;
+    case Btn::Y: OskErase(); break;
+    case Btn::X:
+        if (!entry.numeric) OskType(L' ');
+        break;
+    case Btn::L: OskShiftNext(); break;
+    case Btn::R: OskPageNext(); break;
+    case Btn::Up:
+    case Btn::Down:
+    case Btn::Left:
+    case Btn::Right:
+        if (OskShown()) OskMove(b);
+        break;
+    default: break;
+    }
+    return true;
+}
+
+// A button's mark on a key: a disc with its letter (a plus for +), or for the
+// shoulder buttons a rounded bar.
+void OskButtonMark(wchar_t g, float cx, float cy, Color disc, Color ink) {
+    const float r = 8.5f;
+    if (g == L'L' || g == L'R') {
+        RRect(cx - 11, cy - 7, 22, 14, 5, disc);
+        Text(std::wstring(1, g), cx - 11, cy - 7, 22, 14, 11.5f, ink, Center, 700);
+        return;
+    }
+    Circle(cx, cy, r, disc);
+    if (g == L'+') {
+        Rect(cx - 4.5f, cy - 0.9f, 9, 1.8f, ink);
+        Rect(cx - 0.9f, cy - 4.5f, 1.8f, 9, ink);
+        return;
+    }
+    Text(std::wstring(1, g), cx - r, cy - r, 2 * r, 2 * r, 11.5f, ink, Center, 700);
+}
+
+struct OskLook {
+    Color key, action, text, sub, accent, mark, markInk;
+};
+
+// The keyboard in the box, `w` wide from (x, y); every key `kh` tall.
+void DrawOsk(float x, float y, float w, float kh, float gap, float radius, const OskLook& L) {
+    const OskRows rows = OskLayout();
+    OskFocus(rows);
+    const float unit = (w - 10 * gap) / 11 + gap; // a key width and the gap after it
+    for (int r = 0; r < static_cast<int>(rows.size()); r++) {
+        float kx = x;
+        const float ky = y + r * (kh + gap);
+        for (int c = 0; c < static_cast<int>(rows[r].size()); c++) {
+            const OskKey& k = rows[r][c];
+            const float kw = k.w * unit - gap, cy0 = ky + kh / 2, cx0 = kx + kw / 2;
+            // (an icon on a one-wide key makes room for its button mark, at the lower right)
+            const bool iconKey = k.act == OskAct::Erase || k.act == OskAct::Shift;
+            const float cx = iconKey ? cx0 - 4 : cx0, cy = iconKey ? cy0 - 3 : cy0;
+            const bool focused = r == entry.oskRow && c == entry.oskCol;
+            const bool action = k.act != OskAct::Char;
+            RRect(kx, ky, kw, kh, radius, action ? L.action : L.key);
+            // The pad's button for the same, at the key's right-hand end.
+            wchar_t mark = 0;
+            switch (k.act) {
+            case OskAct::Erase: mark = L'Y'; break;
+            case OskAct::Shift: mark = L'L'; break;
+            case OskAct::Page: mark = L'R'; break;
+            case OskAct::Space: mark = L'X'; break;
+            case OskAct::Cancel: mark = L'B'; break;
+            case OskAct::Accept: mark = L'+'; break;
+            default: break;
+            }
+            const bool wide = kw > 90;
+            const float markX = wide ? kx + kw - 20 : kx + kw - 11.5f, markY = wide ? cy : ky + kh - 11.5f;
+            const float lx = wide ? kx + 8 : kx, lw = wide ? kw - 40 : kw; // the label's room, beside the mark
+            switch (k.act) {
+            case OskAct::Char: {
+                lang::Verbatim typed; // a letter, drawn as it is
+                Text(std::wstring(1, entry.oskShift ? k.up : k.lo), kx, ky, kw, kh, 22, L.text, Center);
+                break;
+            }
+            case OskAct::Erase: { // a key with its point to the left and a cross on it
+                const float ax = cx - 13, bx = cx - 5, ex = cx + 11, hh = 8;
+                Triangle(ax, cy, bx, cy - hh, bx, cy + hh, L.text);
+                RRect(bx - 0.5f, cy - hh, ex - bx + 0.5f, 2 * hh, 2, L.text);
+                Line(cx - 1.5f, cy - 3.5f, cx + 5.5f, cy + 3.5f, action ? L.action : L.key, 2);
+                Line(cx - 1.5f, cy + 3.5f, cx + 5.5f, cy - 3.5f, action ? L.action : L.key, 2);
+                break;
+            }
+            case OskAct::Shift: { // an arrow up: hollow for small letters, filled for a capital, with a bar for capitals
+                const Color ink = entry.oskShift ? L.accent : L.text;
+                const float top = cy - 11, mid = cy - 1;
+                if (entry.oskShift) {
+                    Triangle(cx - 10, mid, cx + 10, mid, cx, top, ink);
+                    Rect(cx - 4.5f, mid - 0.5f, 9, 8, ink);
+                } else {
+                    Line(cx - 10, mid, cx, top, ink, 2);
+                    Line(cx, top, cx + 10, mid, ink, 2);
+                    Line(cx - 10, mid, cx - 4.5f, mid, ink, 2);
+                    Line(cx + 4.5f, mid, cx + 10, mid, ink, 2);
+                    Line(cx - 4.5f, mid, cx - 4.5f, mid + 8, ink, 2);
+                    Line(cx + 4.5f, mid, cx + 4.5f, mid + 8, ink, 2);
+                    Line(cx - 4.5f, mid + 8, cx + 4.5f, mid + 8, ink, 2);
+                }
+                if (entry.oskShift == 2) Rect(cx - 7, mid + 11, 14, 2.5f, ink);
+                break;
+            }
+            case OskAct::Page: Text(kOskPageName[(std::max)(0, (std::min)(2, entry.oskPage))], lx, ky, lw, kh, 20, L.text, Center); break;
+            case OskAct::Space: Text(L"Espacio", lx, ky, lw, kh, 19, L.text, Center); break;
+            case OskAct::Cancel: Text(L"Cancelar", lx, ky, lw, kh, 19, L.text, Center); break;
+            case OskAct::Accept: Text(L"Aceptar", lx, ky, lw, kh, 19, L.accent, Center, 600); break;
+            }
+            if (mark) OskButtonMark(mark, markX, markY, L.mark, L.markInk);
+            if (focused) {
+                if (S2()) Cursor(kx - 4, ky - 4, kw + 8, kh + 8, radius + 4);
+                else Cursor(kx - 4, ky - 4, kw + 8, kh + 8, radius + 2);
+            }
+            AddHit(kx, ky, kw, kh, [r, c] {
+                if (!entry.open) return;
+                const OskRows keys = OskLayout();
+                if (r >= static_cast<int>(keys.size()) || c >= static_cast<int>(keys[r].size())) return;
+                entry.oskRow = r;
+                entry.oskCol = c;
+                entry.oskX = OskMid(keys[r], c);
+                OskPress(keys[r][c]);
+            });
+            kx += k.w * unit;
+        }
+    }
+}
+
+// Height of the keyboard with its rows `kh` tall.
+float OskHeight(float kh, float gap) {
+    return 5 * kh + 4 * gap;
+}
+
+// ---- end of the on-screen keyboard ----
 
 // ---- end of in-game text entry ----
 
@@ -16317,15 +16652,21 @@ void DrawEntry() {
         auto Ink = [&](Color c, Surface on) { return VeilPaint(LinVeil(c, ink, on)); };
         // (A game's second line goes under its first, one small-print line further down.)
         const float extra = entry.sub.empty() ? 0.0f : kDlgSubPitch + kDlgSubGap;
-        const float h = kDlgMinH + extra, x = (W - kDlgW) / 2, y = (H - h) / 2, rowTop = y + h - kDlgRow - kDlgRule;
+        // The keyboard goes between the field and the small print.
+        const bool osk = OskShown();
+        const float kbTop = 172 + extra, kbH = osk ? OskHeight(48, 5) + 26 : 0.0f;
+        const float h = (osk ? kbTop + kbH + kDlgRow + kDlgRule : kDlgMinH + extra), x = (W - kDlgW) / 2, y = (H - h) / 2,
+                    rowTop = y + h - kDlgRow - kDlgRule;
         RRect(x, y, kDlgW, h, kDlgRadius, VeilPaint(boxVeil));
         CapText(entry.title, x + 68.67f, y + 58, kDlgW - 137, kDlgSubSize, Ink(L.sub, onBox));
         if (!entry.sub.empty()) CapText(entry.sub, x + 68.67f, y + 58 + extra, kDlgW - 137, kDlgSubSize, Ink(L.sub, onBox));
-        // The field, lit and outlined like a focused button.
+        // The field, lit and outlined like a focused button (with the
+        // keyboard, the cursor is on its keys: the field keeps a plain edge).
         CursorRect f = {x + 68.67f, y + 88 + extra, kDlgW - 137.33f, 62, 6};
         Veil fv = LinVeil(L.focus, ink, onBox);
         RRect(f.x, f.y, f.w, f.h, 5, VeilPaint(fv));
-        if (kf >= 10.5f) StrokeCursor(f, 1);
+        if (osk) RRectStroke(f.x + 0.5f, f.y + 0.5f, f.w - 1, f.h - 1, 5, Ink(L.sep, onBox), 1);
+        else if (kf >= 10.5f) StrokeCursor(f, 1);
         const Surface onField = Covered(onBox, fv);
         const std::wstring count = EntryCount();
         const float countW = count.empty() ? 0.0f : TextWidth(count, kDlgSubSize) + 16;
@@ -16340,19 +16681,29 @@ void DrawEntry() {
             lang::Verbatim typed; // what is being typed is drawn as it is
             CapText(EntryShown(textW, kDlgMainSize + 2), f.x + 18, f.y + f.h / 2, textW, kDlgMainSize + 2, Ink(L.text, onField));
         }
+        if (osk) {
+            const Color key = Ink(mix(L.box, L.focus, 0.5f), onBox);
+            // (its cursor only once the box is in, as the field's was)
+            if (kf < 10.5f) suppressCursor = true;
+            DrawOsk(f.x, y + kbTop, f.w, 48, 5, 6,
+                    {key, Ink(L.focus, onBox), Ink(L.text, onBox), Ink(L.sub, onBox), Ink(L.label, onBox), Ink(L.sub, onBox), key});
+            suppressCursor = false;
+        }
         Line(x, rowTop + kDlgRule / 2, x + kDlgW, rowTop + kDlgRule / 2, Ink(L.sep, onBox), kDlgRule);
         CapText(EntryHint(), x, rowTop + kDlgRule + kDlgRow / 2, kDlgW, kDlgSubSize, Ink(L.sub, onBox), Center);
         Touch(); // the caret blinks and the outline's colours turn
         return;
     }
     const float extra = entry.sub.empty() ? 0.0f : 30.0f; // a game's second line
-    float w = 770, h = 250 + extra, x = (W - w) / 2, y = (H - h) / 2;
+    const bool osk = OskShown();
+    float w = 770, h = 250 + extra + (osk ? OskHeight(50, 6) + 12 : 0.0f), x = (W - w) / 2, y = (H - h) / 2;
     Rect(0, 0, W, H, rgb(0x000000, 0.6f));
     RRect(x, y, w, h, 5, T.dialog);
     Text(entry.title, x + 50, y + 26, w - 100, 40, 22, T.sub);
     if (!entry.sub.empty()) Text(entry.sub, x + 50, y + 26 + extra, w - 100, 40, 19, T.sub);
     RRect(x + 50, y + 78 + extra, w - 100, 64, 4, T.bg);
-    RRectStroke(x + 50, y + 78 + extra, w - 100, 64, 4, CursorColor(), 3);
+    if (osk) RRectStroke(x + 50, y + 78 + extra, w - 100, 64, 4, T.sep, 1); // the cursor is on the keyboard
+    else RRectStroke(x + 50, y + 78 + extra, w - 100, 64, 4, CursorColor(), 3);
     const std::wstring count = EntryCount();
     const float countW = count.empty() ? 0.0f : TextWidth(count, 19) + 16;
     if (!count.empty()) Text(count, x + w - 68 - countW, y + 78 + extra, countW, 64, 19, T.sub, Right);
@@ -16365,6 +16716,9 @@ void DrawEntry() {
         lang::Verbatim typed; // what is being typed is drawn as it is
         Text(EntryShown(w - 136 - countW, 26), x + 68, y + 78 + extra, w - 136 - countW, 64, 26, T.text);
     }
+    if (osk)
+        DrawOsk(x + 50, y + 162 + extra, w - 100, 50, 6, 4,
+                {T.btn, T.bg, T.text, T.sub, T.accent, T.sub, T.btn});
     Line(x, y + h - 72 + 0.5f, x + w, y + h - 72 + 0.5f, T.sep, 1);
     Text(EntryHint(), x, y + h - 72, w, 72, 19, T.sub, Center);
 }
@@ -18150,8 +18504,7 @@ void OnMouse(float x, float y, bool click) {
         MouseMove(x, y);
         return;
     }
-    if (entry.open) return;
-    MousePress(x, y);
+    MousePress(x, y); // (with a text entry open, only its keyboard's keys are there to press)
 }
 
 void OnMouseUp(float x, float y) {
