@@ -608,6 +608,10 @@ struct Dev {
     bool active = false;
     uint32_t mask = 0;       // buttons held since it came
     uint32_t valueMask = 0;  // values off centre since it came
+    // A first report that came late (kSettleMs): what it held, under the menu's
+    // names (a stick off centre as its arrow). Counted as a press when let go,
+    // so a bit that never clears (a phantom) never lists the pad.
+    uint32_t pend = 0;
     std::string name, key;
 };
 
@@ -628,7 +632,7 @@ std::set<std::string> singles;                          // Joy-Con chosen to be 
 std::vector<std::pair<std::string, std::string>> pairs; // Joy-Con chosen to be used together
 bool listening = false, faking = false;
 std::vector<std::string> chords;
-double lastHidPress = -1e9;
+double lastHidPress = -1e9, lastXPress = -1e9;
 uint32_t prevHid = 0;
 std::string inHand; // the device (or "xinput:<slot>") a button last went down on; see Active()
 
@@ -918,42 +922,67 @@ namespace {
 
 // Caller holds the lock.
 void FeedGenericDev(Dev& d, const GenericInput& in) {
+    int from;
+    const PadMap map = MapOf(d, from);
     if (!d.seen) {
         // What is held or off centre in the first report is left out until let
         // go. (Triggers rest at one end: only the values the mapping makes a
         // stick are looked at.)
         // Many pads send nothing until something changes on them (Windows hands
-        // over no report of the state at arrival): a first report that comes well
-        // after the pad did is a press, and counts like any other.
+        // over no report of the state at arrival), so a first report that comes
+        // well after the pad did is somebody pressing (issue #18). It is still
+        // masked, but what it held counts as a press once it is let go: a stuck
+        // bit or a resting stick never lets go and never lists a phantom pad.
         d.seen = true;
-        d.mask = NowMs() - d.came < kSettleMs ? in.buttons : 0;
-        int from;
-        const PadMap map = MapOf(d, from);
+        d.mask = in.buttons;
         for (int a = aLX; a <= aRY; a++) {
             const int i = map.axis[a];
             if (i >= 0 && fabsf(in.values[i]) > 0.5f) d.valueMask |= 1u << i;
+        }
+        if (NowMs() - d.came >= kSettleMs && !d.active) {
+            GenericInput none = in;
+            const State full = ApplyMap(map, d.caps, in, 0);
+            for (int i = 0; i < kMaxValues; i++)
+                if (d.valueMask & (1u << i)) none.values[i] = 0;
+            const State rest = ApplyMap(map, d.caps, none, d.mask);
+            d.pend = full.buttons & ~rest.buttons;
+            if (full.lx < -0.5f) d.pend |= kLeft;
+            if (full.lx > 0.5f) d.pend |= kRight;
+            if (full.ly > 0.5f) d.pend |= kUp;
+            if (full.ly < -0.5f) d.pend |= kDown;
+            // Just after an XInput press: that pad's own HID side, not a press of its own.
+            if (NowMs() - lastXPress < 100.0) d.pend = 0;
         }
     }
     d.mask &= in.buttons;
     for (int i = 0; i < kMaxValues; i++)
         if ((d.valueMask & (1u << i)) && fabsf(in.values[i]) < 0.25f) d.valueMask &= ~(1u << i);
     d.in = in;
-    int from;
     const State was = d.st;
-    d.st = GenericState(d, MapOf(d, from));
+    d.st = GenericState(d, map);
     if (ignored.count(d.key)) return;
-    const uint32_t fresh = d.st.buttons & ~was.buttons;
+    uint32_t fresh = d.st.buttons & ~was.buttons;
+    // The late first report's press, now let go (all of it, buttons and sticks).
+    uint32_t tap = 0;
+    if (d.pend && !d.mask && !d.valueMask) tap = d.pend, d.pend = 0;
+    const bool pushed = (fabsf(d.st.lx) > 0.5f && fabsf(was.lx) <= 0.5f) || (fabsf(d.st.ly) > 0.5f && fabsf(was.ly) <= 0.5f);
     if (!d.active) {
-        // Listed from its first press, and that press already counts (issue #18:
-        // swallowing it, with the first report masked as well, took two or three
-        // presses before a pad did anything in the menu). It joins after the pads
-        // that are there, with the next free player number (Build, Numbered).
-        if (!fresh) return;
+        // Listed from its first press (a stick push too), and that press already
+        // counts (issue #18). It joins after the pads that are there, with the
+        // next free player number (Build, Numbered). A first press that follows
+        // an XInput press within the echo window is that pad's own HID side
+        // (or DS4 through Steam): listed, but its press is not sent twice.
+        if (!fresh && !tap && !pushed) return;
         d.active = true;
+        if (NowMs() - lastXPress < 100.0) {
+            d.mask |= in.buttons;
+            d.st = GenericState(d, map);
+            fresh = tap = 0;
+        }
     }
-    d.latch |= fresh;
-    d.shown |= fresh;
-    if (fresh) inHand = d.info.id;
+    d.latch |= fresh | tap;
+    d.shown |= fresh | tap;
+    if (fresh || tap || pushed) inHand = d.info.id;
     WatchChord(d, was);
 }
 
@@ -1279,7 +1308,7 @@ Menu Poll(bool swapAB) {
         s.prev = s.buttons;
         if (fresh) {
             if (now - lastHidPress < 100.0) s.suppress |= fresh, s.echo++;
-            else s.own++, inHand = "xinput:" + std::to_string(&s - slots);
+            else s.own++, lastXPress = now, inHand = "xinput:" + std::to_string(&s - slots);
         }
         s.suppress &= s.buttons;
         State st;
