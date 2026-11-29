@@ -14510,6 +14510,9 @@ Img* ViewerFull(const Img& shot, float iw, float ih, float x, float y, float w, 
         viewFullShown = true;
         return nullptr;
     }
+    // The drawing's state may have changed since (a colour filter, a new
+    // target): the loaded picture is then gone, so it is read again ahead.
+    if (!Decoded(viewFull)) Preload(viewFull);
     if (!Decoded(viewFull) && !PreloadReady(viewFull)) return nullptr;
     float dw = 0, dh = 0;
     return ImageSize(viewFull, dw, dh) ? &viewFull : nullptr;
@@ -20143,6 +20146,9 @@ void Draw(double t, float dt) {
     // Only the top layer shows a cursor.
     float cover = coverNow = TransitionCover(); // may switch screens, so before drawing
     suppressCursor = dlg.open || entry.open;
+    // The viewer's large picture goes as soon as the viewer is off the stack,
+    // however it was left (HOME, sleep, a jump elsewhere).
+    if (!viewFullFor.empty() && std::find(stack.begin(), stack.end(), Scr::Viewer) == stack.end()) ViewerRelease();
     DrawScreen(stack.back(), dt);
     suppressCursor = false;
     WebFrame();
