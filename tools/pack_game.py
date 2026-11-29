@@ -15,14 +15,16 @@ at 30 a second, so they come in pairs):
   launch_00        +56          the still mark
   launch_01..55    +58..+112    the mark draws itself
   launch_56..72    +342..+358   it folds back into the still mark
-  launch_tl        +56          the publisher's logo in the top-left corner
 
 --switch1 SECONDS cuts the Switch 1 variant instead, from the start of a
 Switch 1 game (rec_1129b_fixed.mkv: 317.75, Cuphead). SECONDS is the first
 frame on which the logos show at all; counted from it:
   launch1_00       +6           the still "NINTENDO SWITCH" wordmark
   launch1_01..41   +45..+85     the wordmark's letters turn
-  launch1_tl       +6           the top-left logo ("Licenciado por Nintendo")
+
+--corner GAME_ID (a Switch game's title id in capitals) also cuts the top-left logo (the publisher's, so it differs
+per game) as launch_tl_<GAME_ID>, at +56 (or +6 with --switch1); it is drawn
+only when that game starts, never on another one.
 """
 import argparse
 import os
@@ -63,11 +65,18 @@ def black_to_alpha(img, floor=0.04):
     return out
 
 
+def corner(args, seconds, out_dir):
+    if args.corner:
+        name = "".join(c if c.isascii() and c.isalnum() else "_" for c in args.corner)
+        black_to_alpha(grab(args.video, seconds, 1, BOX_TL)[0]).save(os.path.join(out_dir, "launch_tl_%s.png" % name))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("video")
     ap.add_argument("--black", type=float, default=19.5667)
     ap.add_argument("--switch1", type=float, default=None)
+    ap.add_argument("--corner", default=None)
     args = ap.parse_args()
     base = os.environ.get("NSWHOME_DATA") or os.environ.get("DOCKSIDE_DATA") or os.path.join(os.environ["APPDATA"], "NSW-Home")  # DOCKSIDE_DATA: historical name
     # Until the program has moved it at its first start, the data folder still has the former name.
@@ -82,10 +91,10 @@ def main():
             sys.exit("expected 42 frames, got %d: is --switch1 right?" % len(frames))
         for i, frame in enumerate(frames):
             black_to_alpha(frame).save(os.path.join(out_dir, "launch1_%02d.png" % i))
-        black_to_alpha(grab(args.video, t + 6 / 60.0, 1, BOX_TL)[0]).save(os.path.join(out_dir, "launch1_tl.png"))
-        print("43 frames written to", out_dir)
+        corner(args, t + 6 / 60.0, out_dir)
+        print("42 frames written to", out_dir)
         return
-    black_to_alpha(grab(args.video, args.black + 56 / 60.0, 1, BOX_TL)[0]).save(os.path.join(out_dir, "launch_tl.png"))
+    corner(args, args.black + 56 / 60.0, out_dir)
     frames = grab(args.video, args.black + 56 / 60.0, 1)
     frames += grab(args.video, args.black + 58 / 60.0, 55)
     frames += grab(args.video, args.black + 342 / 60.0, 17)

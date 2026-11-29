@@ -17123,11 +17123,16 @@ float LaunchFade(float n) {
     return Lerp(k, 13, n);
 }
 
-// The logo in the top-left corner (the publisher's, e.g. "Nintendo"), cut by
-// tools\pack_game.py with the mark; it comes and goes with the mark, frame
-// for frame (w5 20.28 s and 27.05 s, rec_1129b 2:07.05 and 2:13.85).
-void LaunchCornerLogo(const wchar_t* name, float opacity) {
-    if (opacity <= 0) return;
+// The logo in the top-left corner is the publisher's ("Nintendo", "Licenciado
+// por Nintendo" on Cuphead), so it differs per game: it is drawn only for a
+// game the owner cut it for (pack_game.py --corner GAME_ID writes
+// launch_tl_<id>), never one game's logo on another. It comes and goes with
+// the mark, frame for frame (w5 20.28 s and 27.05 s, rec_1129b 2:07.05 and
+// 2:13.85).
+void LaunchCornerLogo(float opacity) {
+    if (opacity <= 0 || launchId.empty()) return;
+    std::wstring name = L"launch_tl_";
+    for (char c : launchId) name += (isalnum(static_cast<unsigned char>(c)) ? static_cast<wchar_t>(c) : L'_');
     Shifted left(-2 * SideRoom()); // to the other corner, however wide
     if (Img* img = PackIcon(name)) Image(*img, 20, 13.33f, 200, 83.33f, opacity);
 }
@@ -17171,7 +17176,7 @@ void DrawLaunch() {
             wchar_t name[16];
             swprintf_s(name, L"launch1_%02d", (std::min)(frame, 41));
             if (Img* img = PackIcon(name)) Image(*img, 980, 613.33f, 273.33f, 93.33f, op);
-            LaunchCornerLogo(L"launch1_tl", op);
+            LaunchCornerLogo(op);
         }
     } else if (S2() && PackIcon(L"launch_00")) {
         // The owner's own loading mark, cut by tools\pack_game.py. Timed on w5
@@ -17201,7 +17206,7 @@ void DrawLaunch() {
             wchar_t name[16];
             swprintf_s(name, L"launch_%02d", frame);
             if (Img* img = PackIcon(name)) Image(*img, 1040, 513.33f, 220, 200, op);
-            LaunchCornerLogo(L"launch_tl", op);
+            LaunchCornerLogo(op);
         }
     } else if (PackIcon(L"load_00")) {
         // From the owner's local pack: their console's loading mark, as a
