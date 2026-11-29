@@ -23,6 +23,7 @@
 #include "fwfont.h"
 #include "fwsound.h"
 #include "port.h"
+#include "sfxmix.h"
 
 #include <SDL.h>
 
@@ -244,9 +245,11 @@ struct Note {
     float freq, start, len, vol;
 };
 std::vector<uint8_t> sfx[static_cast<int>(Sfx::Count)];    // RIFF WAV, as on Windows
-std::vector<uint8_t> sfxPcm[static_cast<int>(Sfx::Count)]; // the same, converted to the device's format
+sfxmix::Clip sfxClip[static_cast<int>(Sfx::Count)];      // the same, stereo at the device's rate
 SDL_AudioDeviceID audioDev = 0;
 SDL_AudioSpec audioSpec;
+sfxmix::Mixer mixer;   // the device's callback mixes; PlaySfx adds voices under SDL_LockAudioDevice
+unsigned sfxPress = 0; // counts key, mouse and wheel presses: sounds of one press share a number
 
 std::vector<uint8_t> Synth(const std::vector<Note>& notes) {
     const int rate = 44100;
@@ -333,8 +336,15 @@ void InitSounds() {
     }
 }
 
-// Opens the output device and converts every sound to its format once, so
-// playing one is a plain copy into the device's queue.
+// The device's callback: the voices mixed into the buffer it asks for
+// (src/sfxmix.h; issue #13, the old one-voice queue cut sounds without a fade).
+void AudioCallback(void*, Uint8* stream, int len) {
+    mixer.Mix(reinterpret_cast<int16_t*>(stream), len / 4);
+}
+
+// Opens the output device (16-bit stereo; SDL converts if the device wants
+// something else, only the rate is taken from it) and converts every sound to
+// that rate once.
 void InitAudio() {
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
         Log("no audio: %s", SDL_GetError());
@@ -346,35 +356,16 @@ void InitAudio() {
     want.format = AUDIO_S16SYS;
     want.channels = 2;
     want.samples = 1024;
-    audioDev = SDL_OpenAudioDevice(nullptr, 0, &want, &audioSpec, 0);
+    want.callback = AudioCallback;
+    audioDev = SDL_OpenAudioDevice(nullptr, 0, &want, &audioSpec, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
     if (!audioDev) {
         Log("no audio device: %s", SDL_GetError());
         return;
     }
-    for (int i = 0; i < static_cast<int>(Sfx::Count); i++) {
-        const auto& wav = sfx[i];
-        if (wav.empty()) continue;
-        SDL_AudioSpec spec;
-        Uint8* data = nullptr;
-        Uint32 len = 0;
-        if (!SDL_LoadWAV_RW(SDL_RWFromConstMem(wav.data(), static_cast<int>(wav.size())), 1, &spec, &data, &len)) continue;
-        SDL_AudioCVT cvt;
-        int need = SDL_BuildAudioCVT(&cvt, spec.format, spec.channels, spec.freq, audioSpec.format, audioSpec.channels,
-                                     audioSpec.freq);
-        if (need == 0) {
-            sfxPcm[i].assign(data, data + len);
-        } else if (need > 0) {
-            std::vector<uint8_t> buf(static_cast<size_t>(len) * static_cast<size_t>(cvt.len_mult));
-            memcpy(buf.data(), data, len);
-            cvt.buf = buf.data();
-            cvt.len = static_cast<int>(len);
-            if (SDL_ConvertAudio(&cvt) == 0) {
-                buf.resize(static_cast<size_t>(cvt.len_cvt));
-                sfxPcm[i] = std::move(buf);
-            }
-        }
-        SDL_FreeWAV(data);
-    }
+    mixer.rate = audioSpec.freq;
+    mixer.Reserve(audioSpec.samples > 4096 ? audioSpec.samples : 4096);
+    for (int i = 0; i < static_cast<int>(Sfx::Count); i++)
+        if (!sfx[i].empty()) sfxmix::DecodeClip(sfx[i], audioSpec.freq, sfxClip[i]);
     SDL_PauseAudioDevice(audioDev, 0);
 }
 
@@ -947,6 +938,7 @@ void HandleEvent(const SDL_Event& e) {
         }
         break;
     case SDL_KEYDOWN:
+        sfxPress++;
         OnKey(e.key.keysym, e.key.repeat != 0);
         break;
     case SDL_KEYUP:
@@ -963,6 +955,7 @@ void HandleEvent(const SDL_Event& e) {
         break;
     }
     case SDL_MOUSEBUTTONDOWN:
+        sfxPress++;
         if (e.button.button == SDL_BUTTON_LEFT && windowVisible) {
             float x, y;
             MouseToDesign(e.button.x, e.button.y, x, y);
@@ -979,6 +972,7 @@ void HandleEvent(const SDL_Event& e) {
         }
         break;
     case SDL_MOUSEWHEEL:
+        sfxPress++;
         if (windowVisible) ui::OnWheel(e.wheel.preciseY);
         break;
     case SDL_CONTROLLERDEVICEADDED:
@@ -1033,11 +1027,13 @@ std::wstring PickWithDialog(bool folder, bool image = false, bool keys = false) 
 
 void PlaySfx(Sfx s) {
     if (!cfg.sounds || !audioDev) return;
-    const auto& pcm = sfxPcm[static_cast<int>(s)];
-    if (pcm.empty()) return;
-    // One voice, like PlaySound on Windows: a new sound cuts the previous one.
-    SDL_ClearQueuedAudio(audioDev);
-    SDL_QueueAudio(audioDev, pcm.data(), static_cast<Uint32>(pcm.size()));
+    const int id = static_cast<int>(s);
+    if (id < 0 || id >= static_cast<int>(Sfx::Count) || sfxClip[id].pcm.empty()) return;
+    // Voices overlap and give way with a fade, as in the Windows mixer.
+    const double now = static_cast<double>(SDL_GetPerformanceCounter()) * 1000.0 / static_cast<double>(SDL_GetPerformanceFrequency());
+    SDL_LockAudioDevice(audioDev);
+    mixer.Play(&sfxClip[id], id, sfxPress, now);
+    SDL_UnlockAudioDevice(audioDev);
 }
 
 std::string LaunchGame(const std::string& id) {
