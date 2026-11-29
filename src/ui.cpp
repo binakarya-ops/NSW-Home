@@ -1251,14 +1251,25 @@ void Header(int icon, const std::wstring& title) {
 struct CursorRect {
     float x, y, w, h, r;
 };
+// What the cursor is on, for a page that scrolls under it (CursorItem): the
+// list and the item in it, and the scroll position the outline was drawn at.
+// Without one, a move is told from scrolling by how far the outline went.
+struct CursorKey {
+    const void* list = nullptr; // also the scroll position (a variable that lives as long as the menu)
+    int item = -1;
+    float scroll0 = 0;
+    float clipX = 0, clipY = 0, clipW = 0, clipH = 0; // where the page's items are drawn
+};
 struct Ghost {
     CursorRect c;
     float a;
     double t0 = 0;       // when the cursor left this spot
     Color fill = {};     // the focus fill that was behind it, fading with it
     bool hasFill = false;
+    CursorKey key = {};  // when known: it fades on its item, moving with the page's scroll
 };
 std::vector<Ghost> ghosts;
+CursorKey curKey, curNowKey, curLastKey;
 CursorRect curNow = {}, curLast = {};
 bool curDrawn = false, hadLast = false, suppressCursor = false;
 float curAlpha = 1;
@@ -1384,10 +1395,29 @@ void BumpCursor(float dx, float dy) {
     Touch();
 }
 
+// Call just before Cursor() on a page whose items scroll under the cursor:
+// `scroll` is the page's scroll position (it must outlive the frame: a
+// global), `item` the focused item, the clip the area the items are drawn in.
+// A move is then a change of item, never the outline's travel while the page
+// glides (a glide's step can be longer than a short move), and the old outline
+// fades on its own item, scrolling with it, instead of staying where the item
+// was on the screen.
+void CursorItem(const float* scroll, int item, float clipX, float clipY, float clipW, float clipH) {
+    curKey.list = scroll;
+    curKey.item = item;
+    curKey.scroll0 = *scroll;
+    curKey.clipX = clipX;
+    curKey.clipY = clipY;
+    curKey.clipW = clipW;
+    curKey.clipH = clipH;
+}
+
 void Cursor(float x, float y, float w, float h, float r) {
     bool filled = curHasFill;
     Color fill = curFill;
     curHasFill = false;
+    const CursorKey key = curKey;
+    curKey = CursorKey();
     if (suppressCursor) return;
     A11yCursor(x, y, w, h);
     CursorRect c = {x, y, w, h, r};
@@ -1395,9 +1425,12 @@ void Cursor(float x, float y, float w, float h, float r) {
         StrokeCursor(c, 1);
         return;
     }
-    // A small shift is scrolling; a jump is a move to another item.
-    bool jumped = hadLast && (fabsf(c.x - curLast.x) > 30 || fabsf(c.y - curLast.y) > 30 ||
-                              fabsf(c.w - curLast.w) > 30 || fabsf(c.h - curLast.h) > 30);
+    // A small shift is scrolling; a jump is a move to another item. When the
+    // page says which item the cursor is on, that alone decides.
+    const bool keyed = hadLast && key.list && key.list == curLastKey.list;
+    bool jumped = keyed ? key.item != curLastKey.item
+                        : hadLast && (fabsf(c.x - curLast.x) > 30 || fabsf(c.y - curLast.y) > 30 ||
+                                      fabsf(c.w - curLast.w) > 30 || fabsf(c.h - curLast.h) > 30);
     if (jumped) {
         Ghost g;
         g.c = curLast;
@@ -1405,10 +1438,12 @@ void Cursor(float x, float y, float w, float h, float r) {
         g.t0 = now;
         g.fill = curLastFill;
         g.hasFill = curLastHasFill;
+        if (keyed) g.key = curLastKey;
         ghosts.push_back(g);
         curLast = c; // only one ghost per jump
         curJumpAt = now;
     }
+    curNowKey = key;
     curLastFill = fill;
     curLastHasFill = filled;
     CursorRect shown = c;
@@ -1435,10 +1470,13 @@ void EndCursors(float dt) {
     (void)dt;
     if (curDrawn) {
         curLast = curNow;
+        curLastKey = curNowKey;
         hadLast = true;
     } else {
         hadLast = false;
+        curLastKey = CursorKey();
     }
+    curNowKey = CursorKey();
     curAlpha = 1;
     curDrawn = false;
     curHasFill = false;
@@ -1449,8 +1487,15 @@ void EndCursors(float dt) {
         float t = (static_cast<float>(now - g.t0) + 1.0f / 60.0f) / 0.05f;
         g.a = t >= 0.999f ? 0.0f : 1.0f - powf(t, 2.2f);
         if (g.a > 0 && coverNow <= 0 && S2()) {
-            if (g.hasFill) RRect(g.c.x, g.c.y, g.c.w, g.c.h, g.c.r, alpha(g.fill, g.fill.a * powf(g.a, 1.35f)));
-            StrokeCursor(g.c, g.a);
+            CursorRect c = g.c;
+            const bool keyed = g.key.list != nullptr;
+            if (keyed) { // on its item, wherever the page has scrolled it since
+                c.y += g.key.scroll0 - *static_cast<const float*>(g.key.list);
+                PushClip(g.key.clipX, g.key.clipY, g.key.clipW, g.key.clipH);
+            }
+            if (g.hasFill) RRect(c.x, c.y, c.w, c.h, c.r, alpha(g.fill, g.fill.a * powf(g.a, 1.35f)));
+            StrokeCursor(c, g.a);
+            if (keyed) PopClip();
         }
     }
     ghosts.erase(std::remove_if(ghosts.begin(), ghosts.end(), [](const Ghost& g) { return g.a <= 0; }), ghosts.end());
@@ -3682,6 +3727,16 @@ void DrawAll(float dt) {
         if (top + AL().tile > AL().bottom) target = AL().y0 + row * step + AL().tile - AL().bottom;
         if (MouseOwns(&allScroll)) target = allScroll;
         Smooth(allScroll, target, dt);
+        // The easing never leaves the focused tile (with its outline) out of
+        // view: a move to a row below the edge would otherwise show the new
+        // game's name in the header for a few frames with no outline under
+        // it, the old row still in view (issue #10). The rest of the way is
+        // eased as before.
+        if (!MouseOwns(&allScroll)) {
+            const float tileY = AL().y0 + row * step, pad = 10;
+            allScroll = (std::max)(allScroll, tileY + AL().tile + pad - 646);
+            allScroll = (std::min)(allScroll, tileY - pad - AL().top);
+        }
         if (allScroll != target) Touch();
     }
 
@@ -3718,7 +3773,14 @@ void DrawAll(float dt) {
         DrawTile(games[i], x, y, AL().tile);
         if (i == allSel && settled) {
             // Outline 6 px wide with its outer edge 10 px outside the tile.
-            if (s2) Cursor(x - Px(7), y - Px(7), AL().tile + Px(14), AL().tile + Px(14), 9);
+            // (The grid's glide moves a tile further in a frame than a short
+            // move does: the cursor is told which tile it is on, so that the
+            // old outline fades on its own tile, not where it was on the
+            // screen, where the glide has brought another one.)
+            if (s2) {
+                CursorItem(&allScroll, i, 0, AL().top, W, 646 - AL().top);
+                Cursor(x - Px(7), y - Px(7), AL().tile + Px(14), AL().tile + Px(14), 9);
+            }
             else Cursor(x - 7, y - 7, AL().tile + 14, AL().tile + 14, 3.0f);
         }
         AddHit(x, y, AL().tile, AL().tile, [i] {
