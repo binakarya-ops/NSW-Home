@@ -12,6 +12,7 @@ cd "$(dirname "$0")/.."
 if [ -n "$WINDIR" ]; then EXE=${EXE:-./build/dev.exe}; W() { cygpath -w "$1"; }
 else EXE=${EXE:-./build/unix/nsw-home}; W() { echo "$1"; }; fi
 T=${T:-${TMPDIR:-/tmp}/nswhome_gamechat_test}
+PY=python; command -v python >/dev/null || PY=python3
 rm -rf "$T"
 mkdir -p "$T/data" "$T/appdata" "$T/empty" "$T/prog dir"
 export NSWHOME_DATA="$(W "$T/data")" NSWHOME_EMUDATA="$(W "$T/appdata")" XDG_DATA_HOME="$T/empty" HOME="${HOME:-$T/empty}"
@@ -32,7 +33,7 @@ PROG="$(W "$PROGF")"
 
 # seed <python dict of console keys>: one user, the second console's style (its bar has GameChat).
 seed() {
-python - "$(W "$CFG")" "$1" "$PROG" <<'PY'
+"$PY" - "$(W "$CFG")" "$1" "$PROG" <<'PY'
 import json, sys
 cfgf, extra, prog = sys.argv[1:4]
 c = {"setupDone": True, "friendsAsked": True, "menuStyle": 2, "identical": False, "sounds": False,
@@ -42,7 +43,7 @@ json.dump(c, open(cfgf, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 PY
 }
 q() {
-python - "$(W "$CFG")" "$1" <<'PY'
+"$PY" - "$(W "$CFG")" "$1" <<'PY'
 import io, json, sys
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', newline='\n')
 c = json.load(open(sys.argv[1], encoding='utf-8'))
@@ -55,7 +56,7 @@ press() {
     NSWHOME_A11Y_LOG="$(W "$T/say.log")" nsw "$EXE" --no-setup --log --shotseq "a11y:tts=on:gamechat-go" "" 150 "A@4" >/dev/null 2>&1 || bad "press: exit $?"
     touch "$T/data/debug.log" "$T/say.log"
 }
-typed() { python -c "import sys; s=sys.argv[1]; print(','.join('CHAR:%s@%d' % (ch, 4 + 2 * i) for i, ch in enumerate(s)) + ',ENTER@%d' % (8 + 2 * len(s)))" "$1"; }
+typed() { "$PY" -c "import sys; s=sys.argv[1]; print(','.join('CHAR:%s@%d' % (ch, 4 + 2 * i) for i, ch in enumerate(s)) + ',ENTER@%d' % (8 + 2 * len(s)))" "$1"; }
 
 echo "1. nothing chosen (an older configuration): OBS Studio"
 seed "{}"
