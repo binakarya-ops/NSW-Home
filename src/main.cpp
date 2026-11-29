@@ -4717,7 +4717,23 @@ static void RunStep(std::wstring what) {
             return;
         }
     float x = 0, y = 0, d = 0;
-    if (swscanf_s(what.c_str(), L"MDOWN:%f:%f", &x, &y) == 2) {
+    int pad = 0, button = 0;
+    if (swscanf_s(what.c_str(), L"PAD:%d:%d", &pad, &button) == 2) {
+        // A made-up pad's own button (0-based; -1 lets go) held down, read as
+        // the window's pad loop reads the pads: the pages see it at once, the
+        // menu gets the press of the A B X Y it turns into.
+        static WORD prev = 0;
+        pads::GenericInput in;
+        if (button >= 0) in.buttons = 1u << button;
+        pads::DebugFeedGeneric(pad, in);
+        const WORD held = pads::Poll(cfg.swapAB).buttons, pressed = held & ~prev;
+        prev = held;
+        const bool swap = cfg.swapAB;
+        if (pressed & XINPUT_GAMEPAD_A) ui::OnButton(swap ? Btn::B : Btn::A);
+        if (pressed & XINPUT_GAMEPAD_B) ui::OnButton(swap ? Btn::A : Btn::B);
+        if (pressed & XINPUT_GAMEPAD_X) ui::OnButton(swap ? Btn::Y : Btn::X);
+        if (pressed & XINPUT_GAMEPAD_Y) ui::OnButton(swap ? Btn::X : Btn::Y);
+    } else if (swscanf_s(what.c_str(), L"MDOWN:%f:%f", &x, &y) == 2) {
         ui::OnMouse(x, y, false); // the pointer gets there first, as a real press
         ui::OnMouse(x, y, true);
     } else if (swscanf_s(what.c_str(), L"MMOVE:%f:%f", &x, &y) == 2) {
@@ -4769,6 +4785,7 @@ static void RunStep(std::wstring what) {
 // `script` is a comma-separated list of <step>@<frame>, e.g. "A@0,RIGHT@40,A@90,B@200".
 // Steps: A B X Y UP DOWN LEFT RIGHT PLUS MINUS L R, plus HOME, RUN and EXIT (see RunStep),
 // STATE (--log: the menu's state, ui::DebugState) and NOCLOSE (the game ignores a close).
+// PAD:<pad>:<button> holds a made-up pad's own button (pads::DebugFake; -1 lets go).
 // A direction followed by '+' (LEFT+@24) arrives as a repeat of a held key.
 // While something takes text: TYPE (the letter x), ENTER, ESC, CHAR:<c> (that
 // character, e.g. CHAR:7 on a number pad), BKSP (the erase key) and
