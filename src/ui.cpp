@@ -17113,13 +17113,67 @@ void WhoButton(Btn b) {
 
 double launchOutAt = -1; // the game is ready: the loading mark fades out
 
+// How much of the launch screen's logos is left `n` frames after they start
+// to go. Measured on the mean of the logos' pixels over black, the same on
+// three captures (w5 27.05 s, rec_1129b 2:13.85 and the Switch 1 wordmark at
+// 5:19.2): gone on the 12th frame, slow at first.
+float LaunchFade(float n) {
+    static const float k[] = {1, 0.995f, 0.975f, 0.948f, 0.909f, 0.866f, 0.807f,
+                              0.740f, 0.664f, 0.577f, 0.466f, 0.331f, 0};
+    return Lerp(k, 13, n);
+}
+
+// The logo in the top-left corner (the publisher's, e.g. "Nintendo"), cut by
+// tools\pack_game.py with the mark; it comes and goes with the mark, frame
+// for frame (w5 20.28 s and 27.05 s, rec_1129b 2:07.05 and 2:13.85).
+void LaunchCornerLogo(const wchar_t* name, float opacity) {
+    if (opacity <= 0) return;
+    Shifted left(-2 * SideRoom()); // to the other corner, however wide
+    if (Img* img = PackIcon(name)) Image(*img, 20, 13.33f, 200, 83.33f, opacity);
+}
+
+// A Switch 1 program starts with the Switch 1 wordmark instead of the
+// Switch 2 mark (rec_1129b 5:16 and 6:38, Cuphead), when the owner's pack has
+// it (pack_game.py --switch1). Every game an emulator starts is Switch 1
+// software; programs of this PC keep the Switch 2 mark.
+bool LaunchSwitch1() {
+    if (!PackIcon(L"launch1_00")) return false;
+    const Game* g = FindGame(launchId);
+    return g && !g->pc;
+}
+
 void DrawLaunch() {
     // Nothing but black and a small busy mark in the corner, as on the
     // console. B cancels and Y shows the emulator, without any on-screen hint.
     FullRect(0, H, rgb(0x000000));
     float a = (std::min)(1.0f, static_cast<float>(now - launchAt) / 0.3f);
     Shifted corner(SideRoom()); // the mark keeps to the screen's corner, however wide
-    if (S2() && PackIcon(L"launch_00")) {
+    if (S2() && LaunchSwitch1()) {
+        // Played once, not looped. Counted from the first black frame, the
+        // logos show on frame 90 and 88 (two starts, 5:16.25 and 6:38.35);
+        // from there, in frames, the same both times:
+        //   0-5    fade in, as the Switch 2 mark's
+        //   6-44   still
+        //   45-85  the wordmark's letters turn (30 a second)
+        //   86-97  fade out (LaunchFade), black from 97 until the game draws
+        float f = FramesSince(launchAt);
+        for (int i = 0; i <= 41; i++) {
+            wchar_t name[16];
+            swprintf_s(name, L"launch1_%02d", i);
+            PackAhead(name);
+        }
+        float k = f - 89;
+        if (k >= -1 && k < 97) {
+            float lit = (std::min)(1.0f, (k + 1) / 5.0f);
+            float op = powf((std::max)(0.0f, lit), 1 / 2.2f) * (k >= 85 ? LaunchFade(k - 85) : 1.0f);
+            if (launchOutAt >= 0) op *= LaunchFade(FramesSince(launchOutAt));
+            int frame = k < 45 ? 0 : k < 86 ? static_cast<int>(k) - 44 : 41;
+            wchar_t name[16];
+            swprintf_s(name, L"launch1_%02d", (std::min)(frame, 41));
+            if (Img* img = PackIcon(name)) Image(*img, 980, 613.33f, 273.33f, 93.33f, op);
+            LaunchCornerLogo(L"launch1_tl", op);
+        }
+    } else if (S2() && PackIcon(L"launch_00")) {
         // The owner's own loading mark, cut by tools\pack_game.py. Timed on w5
         // from the first black frame (19.567 s), in frames:
         //   0-41    black
@@ -17127,8 +17181,9 @@ void DrawLaunch() {
         //   then a loop of 320 frames (5.33 s) that began on frame 39:
         //     0-18 still, 19-73 the mark draws itself, 74-302 held,
         //     303-319 it folds back into the still mark.
-        // When the game is ready everything fades out in 12 frames, linear in
-        // light (w5 27.05 s).
+        // When the game is ready everything fades out in 12 frames (w5
+        // 27.05 s; the curve is LaunchFade's). The publisher's logo in the
+        // top-left corner comes and goes with the mark.
         float f = FramesSince(launchAt);
         // (All its frames are wanted within the next second or two, one new
         // one on every frame of the screen while the mark draws itself.)
@@ -17141,10 +17196,12 @@ void DrawLaunch() {
             int c = static_cast<int>(f - 39 + 0.5f) % 320;
             int frame = c < 19 ? 0 : c < 74 ? c - 18 : c < 303 ? 55 : c - 247;
             float lit = (std::min)(1.0f, (f - 42) / 5.0f);
-            if (launchOutAt >= 0) lit *= (std::max)(0.0f, 1 - FramesSince(launchOutAt) / 12);
+            float op = powf((std::max)(0.0f, lit), 1 / 2.2f);
+            if (launchOutAt >= 0) op *= LaunchFade(FramesSince(launchOutAt));
             wchar_t name[16];
             swprintf_s(name, L"launch_%02d", frame);
-            if (Img* img = PackIcon(name)) Image(*img, 1040, 513.33f, 220, 200, powf((std::max)(0.0f, lit), 1 / 2.2f));
+            if (Img* img = PackIcon(name)) Image(*img, 1040, 513.33f, 220, 200, op);
+            LaunchCornerLogo(L"launch_tl", op);
         }
     } else if (PackIcon(L"load_00")) {
         // From the owner's local pack: their console's loading mark, as a
@@ -17192,6 +17249,14 @@ bool DebugGame(const std::wstring& name) {
         // "launch"; HOME over a running game, "En uso", is the state "run".)
         runningId = launchId = games[0].id;
         launchAt = -100;
+        Push(Scr::Launch);
+        return true;
+    }
+    if (name == L"launchnow" && !games.empty()) {
+        // The launch screen from its first black frame, for --shotseq: its
+        // frame 0 is the first saved one (120 frames are drawn before it).
+        launchId = games[0].id;
+        launchAt = now + 120.0 / 60.0;
         Push(Scr::Launch);
         return true;
     }
