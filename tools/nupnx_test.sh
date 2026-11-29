@@ -203,9 +203,12 @@ expect "update-only.nup (standalone) is listed" "$(lib update-only.nup name) | $
 expect "an update with its own ExeFS and DLC, name off ASCII, is listed" "$(listed 0400f00000110000 ryujinx)" "Pokémon Pokopia (0400f00000110000)"
 expect "an NX of an update alone and a standalone-update NX are listed" "$(listed 0400f100000d0000 ryujinx) | $(listed 0400f100000e0000 ryujinx)" "Mario Kart World (0400f100000d0000) | Standalone NX (0400f100000e0000)"
 expect "patch-only.nup holds no game: read, and not listed" "$(lib patch-only.nup name) | $(listed 0400f00000120000 ryujinx)" "Patch Only | (not listed)"
+expect "exefs-patch.nup (an ExeFS, no standalone mark) is no game" "$(listed 0400f00000130000 ryujinx)" "(not listed)"
+expect "a base beats a standalone update of its id that sorts first (NUP, NX)" "$(listed 0400f00000140000 ryujinx) | $(listed 0400f100000f0000 ryujinx)" "Twin Base (0400f00000140000) | Twin NX Base (0400f100000f0000)"
 SL="$T/data/scan.log"
 has "scan.log: one line per file" "$(cat "$SL" 2>/dev/null)" "patch-only.nup | nup | skipped: updates/DLC only"
 has "scan.log: an added container" "$(cat "$SL" 2>/dev/null)" "| nx | added: title id 0400f100000d0000, version 1.8.0, \"Mario Kart World\""
+has "scan.log: the standalone update is the duplicate" "$(cat "$SL" 2>/dev/null)" "Twin + Update 1.0.1.nup | nup | skipped: duplicate of "
 has "scan.log: summary" "$(cat "$SL" 2>/dev/null)" "summary | "
 
 expect "icons: the default one (the menu is in Spanish), as the file has it" "$(icon $N1) $(iconkind $N1) | $(icon $X1) $(iconkind $X1)" "FDEF ffd8fffe | XFDEF ffd8fffe"

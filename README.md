@@ -321,7 +321,7 @@ came from the dump or the file name; `added, unreadable (<code>)` when the dump 
 read, still listed by its file name) or `skipped` with the reason: not a NUP or NX container,
 updates/DLC only, a title id that is an update or DLC, or a duplicate of an earlier file of the
 same game (named). The log is rewritten on each search, stays under 1 MiB, and holds paths,
-title ids, versions and names only, nothing of your keys. A NUP or NX file of a game's updates
+title ids, versions and names only, nothing of your keys. The paths include your folder names (often your Windows user name): look the log over before you attach it to an issue. A NUP or NX file of a game's updates
 without its base (a dump whose base was empty) is listed as a game when the update starts on its
 own, as Lichii does: a NUP update with its own ExeFS or marked standalone, an NX update snapshot.
 

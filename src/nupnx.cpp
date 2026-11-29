@@ -571,7 +571,10 @@ void ReadNup(Src& s, Raw& raw, Info& info) {
         uint64_t id = 0, metaOff = 0;
         uint32_t version = 0, metaSize = 0;
         int kind = 0;
-        bool program = false;  // its own ExeFS, or marked standalone_update (flags bit 0)
+        // Marked standalone_update (flags bit 0): the packer's mark for updates packed
+        // from a dump whose base/ was empty. An ExeFS alone is not enough: nearly every
+        // update has one, and its RomFS is still a patch of a base found elsewhere.
+        bool program = false;
     };
     std::vector<Pkg> pkgs;
     for (uint32_t i = 0; i < count; i++) {
@@ -582,7 +585,7 @@ void ReadNup(Src& s, Raw& raw, Info& info) {
         p.kind = r[0x18];
         p.metaOff = rd64(r + 0x20);
         p.metaSize = rd32(r + 0x28);
-        p.program = rd32(r + 0x0c) != 0xffffffffu || (r[0x19] & 1) != 0;
+        p.program = (r[0x19] & 1) != 0;
         pkgs.push_back(p);
     }
 

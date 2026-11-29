@@ -3205,6 +3205,7 @@ std::vector<Game> ScanLibrary() {
         std::wstring file;
         uint64_t size, mtime;
         Loose loose; // an unpacked game: a folder (loose.kind != 0)
+        bool late = false; // a container of a standalone update and no base: comes after every base
     };
     std::vector<Found> files;
     std::function<void(const std::wstring&, int)> walk = [&](const std::wstring& dir, int depth) {
@@ -3265,9 +3266,24 @@ std::vector<Game> ScanLibrary() {
     // the plain dump (.nsp, .xci), which all of them do; then the compressed
     // one (.nsz, .xcz); then the two containers of decrypted dumps, .nup before
     // .nx; last the unpacked games, which fewer emulators start.
+    // A container of a standalone update and no base starts the game too, but
+    // only stands in for it: the real base of the same id, in any form, comes
+    // first ("X + Update.nup" sorts before "X.nup" in a folder).
+    content::SetCache(DataDir() + L"\\content.json");
+    for (Found& f : files) {
+        if (f.loose.kind || !nupnx::IsName(f.file)) continue;
+        content::Dump d;
+        if (!content::Probe(f.file, keys, d) || d.metas.empty()) continue;
+        bool base = false, alone = false;
+        for (const content::Meta& m : d.metas) {
+            base = base || m.type == content::kGame;
+            alone = alone || (m.type == content::kUpdate && m.standalone);
+        }
+        f.late = alone && !base;
+    }
     std::stable_sort(files.begin(), files.end(), [](const Found& a, const Found& b) {
         auto rank = [](const Found& f) {
-            return f.loose.kind ? 4 : EndsWithI(f.file, L".nx") ? 3 : EndsWithI(f.file, L".nup") ? 2 : nsw::IsPackedName(f.file) ? 1 : 0;
+            return f.late ? 5 : f.loose.kind ? 4 : EndsWithI(f.file, L".nx") ? 3 : EndsWithI(f.file, L".nup") ? 2 : nsw::IsPackedName(f.file) ? 1 : 0;
         };
         return rank(a) < rank(b);
     });
@@ -3289,7 +3305,6 @@ std::vector<Game> ScanLibrary() {
     std::vector<Game> out;
     std::set<std::string> seen;
     std::string newCache = "{\n";
-    content::SetCache(DataDir() + L"\\content.json");
     // What every game gets once it is known to be one: its icon file, its play time.
     auto finish = [&](Game& g) {
         if (!g.titleId.empty()) {
@@ -3333,7 +3348,7 @@ std::vector<Game> ScanLibrary() {
                 skipped++;
                 continue;
             }
-            firstOf[g.id] = f.loose.dir;
+            if (scanLog) firstOf[g.id] = f.loose.dir;
             note(f.loose.dir, "folder", "added: " + (g.titleId.empty() ? std::string("no title id") : g.titleId) + ", version " +
                                             (g.version.empty() ? std::string("-") : Narrow(g.version)) + ", \"" + Narrow(g.name) + "\"");
             added++;
@@ -3494,7 +3509,7 @@ std::vector<Game> ScanLibrary() {
             skipped++;
             continue;
         }
-        firstOf[g.id] = f.file;
+        if (scanLog) firstOf[g.id] = f.file;
         if (scanLog) {
             std::string o = g.error.empty() ? "added: " : "added, unreadable (" + g.error + "): ";
             o += (g.titleId.empty() ? std::string("no title id") : "title id " + g.titleId) + ", version " +
