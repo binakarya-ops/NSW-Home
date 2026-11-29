@@ -1870,14 +1870,19 @@ bool EmuNameTaken(const std::wstring& name) {
 // The id the program at `exe`, an emulator of that kind, is configured under
 // from now on: the one it already has; the kind's own when that is free or its
 // program is gone (the emulator was moved: this is how it is pointed at
-// again); otherwise a new install beside the one there is.
-std::string PlaceInstall(const std::string& kind, const std::wstring& exe) {
+// again); otherwise a new install beside the one there is. `here`: it was
+// configured already and keeps its data folder, so who each user is there
+// stands as it is (see InstallAdded).
+std::string PlaceInstall(const std::string& kind, const std::wstring& exe, bool& here) {
     const std::string same = EmulatorWithExe(exe);
-    if (!same.empty()) return same;
+    here = !same.empty();
+    if (here) return same;
     const EmuDef* def = TableEmu(kind);
     auto it = cfg.emulators.find(kind);
     if (!def || it == cfg.emulators.end() || !Exists(it->second)) {
+        const std::wstring before = def && it != cfg.emulators.end() ? EmuDataDir(*def) : std::wstring();
         cfg.emulators[kind] = exe;
+        here = !before.empty() && !_wcsicmp(before.c_str(), EmuDataDir(*def).c_str());
         return kind;
     }
     // Its name until the user gives it one: what its folder says it is, else a number.
@@ -1893,10 +1898,14 @@ std::string PlaceInstall(const std::string& kind, const std::wstring& exe) {
     return id;
 }
 
-// What every newly configured emulator gets.
-void InstallAdded(const std::string& id) {
+// What every newly configured emulator gets. `here`: not a new one, only its
+// program changed and its profiles are the ones it had. Who the first user is
+// there was decided when it came, and may have been changed since on the
+// user's page (LinkUserProfile): it is not decided again, which would put the
+// user who chose the profile NSW-Home keeps back on the emulator's current one.
+void InstallAdded(const std::string& id, bool here = false) {
     if (cfg.defaultEmu.empty() || !cfg.emulators.count(cfg.defaultEmu)) cfg.defaultEmu = id;
-    LinkFirstUser(*FindEmu(id)); // the profile it was used with stays the player's
+    if (!here) LinkFirstUser(*FindEmu(id)); // the profile it was used with stays the player's
     SaveConfig();
     SyncEmu(*FindEmu(id), nullptr, true); // and it gets the other users at once
 }
@@ -1924,8 +1933,9 @@ std::string EmulatorWithExe(const std::wstring& exe) {
 std::string AddEmulator(const std::wstring& exe) {
     const std::string kind = IdentifyExe(exe).id;
     if (kind.empty()) return {};
-    const std::string id = PlaceInstall(kind, exe);
-    InstallAdded(id);
+    bool here = false;
+    const std::string id = PlaceInstall(kind, exe, here);
+    InstallAdded(id, here);
     return id;
 }
 
@@ -1984,9 +1994,10 @@ std::string SetEmulatorProgram(const std::string& id, const std::wstring& exe) {
     it->second = exe;
     // With a data folder of its own beside the new program, who the first
     // user is there is decided again, as for a newly added one.
-    if (_wcsicmp(before.c_str(), EmuDataDir(*def).c_str()))
+    const bool moved = _wcsicmp(before.c_str(), EmuDataDir(*def).c_str()) != 0;
+    if (moved)
         for (User& u : cfg.users) u.emu.erase(id);
-    InstallAdded(id);
+    InstallAdded(id, !moved);
     return {};
 }
 
@@ -2119,12 +2130,14 @@ std::string FindEmulatorIn(const std::wstring& where, std::wstring& exe) {
 }
 
 std::string AdoptEmulator(const std::string& kind, const std::wstring& exe) {
-    const std::string id = PlaceInstall(kind, exe);
+    bool here = false;
+    const std::string id = PlaceInstall(kind, exe, here);
     cfg.defaultEmu = id;
     if (cfg.gameDirs.empty()) SeedGameDirs();
     // The first user is the profile it was being used with, which has the
     // saves; its other profiles come in only when asked for (AdoptProfile).
-    LinkFirstUser(*FindEmu(id));
+    // (Not decided again for an emulator that was here: see InstallAdded.)
+    if (!here) LinkFirstUser(*FindEmu(id));
     CurUser();
     SaveConfig();
     SyncEmu(*FindEmu(id), nullptr, true); // and it gets the users it did not have
