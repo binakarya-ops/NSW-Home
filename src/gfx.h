@@ -186,6 +186,15 @@ bool MakeAvatar(const std::wstring& srcImage, Color bg, const std::wstring& init
 bool MakeThumbJpeg(const std::wstring& srcImage, int side, int quality, uint32_t matte, std::vector<uint8_t>& out,
                    std::vector<uint8_t>* pixels = nullptr);
 
+// A picture file's pixels, for work done on them away from the drawing: four
+// bytes each (red, green, blue, alpha; not premultiplied), the top row first,
+// reduced to fit `maxSide` pixels both ways (0: as it is). Like MakeThumbJpeg,
+// callable from any thread at any time. False, and nothing, when it cannot be
+// read (on Windows whatever WIC reads: PNG, JPEG, BMP, GIF, WebP with its codec).
+bool LoadPixels(const std::wstring& file, int maxSide, int& w, int& h, std::vector<uint8_t>& rgba);
+// Such pixels written as a PNG file (replaced when there). Any thread.
+bool SavePixelsPng(const std::wstring& file, int w, int h, const std::vector<uint8_t>& rgba);
+
 // ---- framing a picture into a square (the profile picture's "Ajustar imagen") ----
 // The picture's size as decoded (pixels after maxSize; on Windows in the
 // bitmap's own units, which keep its proportions). False if it cannot be read.

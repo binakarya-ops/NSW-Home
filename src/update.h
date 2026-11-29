@@ -145,4 +145,11 @@ void AtStart(const std::wstring& dataDir);
 // Opens PageUrl(tag) in the browser. False if it could not (or offscreen).
 bool OpenPage(const std::string& tag);
 
+// One HTTPS GET of a public file (a game's picture; gameart.cpp says which hosts):
+// up to `most` bytes into `body`. Blocks (seconds at most): for a worker thread.
+// "" or NOT_FOUND (the server has no such file), NETWORK (no answer, or not whole),
+// REFUSED (too large; offscreen), UNAVAILABLE (no way to fetch on this system:
+// elsewhere than Windows, curl is used when it is installed).
+std::string GetPublic(const std::string& host, const std::string& path, std::string& body, size_t most);
+
 } // namespace update
