@@ -2074,7 +2074,19 @@ std::wstring EmuLaunchArgs(const std::string& emuId, const std::wstring& gameFil
         std::wstring name = CurUser().name;
         for (const EmuProfile& p : ReadProfiles(*def, EmuDataDir(*def)))
             if (p.id == profile) name = p.name;
-        if (!name.empty() && name.size() < 200) swprintf_s(user, def->profileFmt, (L"\"" + name + L"\"").c_str());
+        // (Inside the quotes a quote of the name's takes a backslash, and so
+        // does each backslash right before one or at the end: the emulator
+        // must get the name as it is, or it plays as another profile.)
+        std::wstring quoted = L"\"";
+        size_t slashes = 0;
+        for (wchar_t c : name) {
+            if (c == L'"') quoted.append(slashes + 1, L'\\');
+            slashes = c == L'\\' ? slashes + 1 : 0;
+            quoted += c;
+        }
+        quoted.append(slashes, L'\\');
+        quoted += L'"';
+        if (!name.empty() && quoted.size() < 250) swprintf_s(user, def->profileFmt, quoted.c_str());
     } else if (def->family == 'y') {
         int index = YuzuUserIndex(*def, profile);
         if (index >= 0) swprintf_s(user, L"-u %d ", index);
