@@ -875,17 +875,32 @@ void PopNow() {
 //             empty; from frame 21 the menu fades in over 7 frames (fast at
 //             first) while it grows from 97.5 % to full size over 9.5 frames.
 // The footer stays put throughout.
+// The user page has its own timeline, read from rec_1129b_fixed.mkv (frame 0
+// = the first frame that shows the press; 8:30 dark, 32:42 light, 11:10 back):
+//   opening from HOME's picture: the picture plays its reaction (DrawHome); the
+//             menu fades out and shrinks as above but a frame later, from frame
+//             22 to 31. The page comes on frame 49 (51 in the light theme) and
+//             is in within 7 frames, fast at first; its right-hand side
+//             follows (DrawUserProfile).
+//   going back: the page's cursor fades in three frames (0.88 0.56 0); the
+//             page fades from frame 14 to 23, slowly at first, and the menu
+//             comes back from frame 23 as above (two frames later).
+// The console blends in linear light, so on the light theme a fade reads
+// differently (light pictures on a light ground): those tables are its own.
 struct Transition {
     bool on = false;
     bool applied = false;
     bool quiet = false;   // only a delay before `apply`: nothing fades, the screen stays
     bool homeOut = false; // the HOME menu is the screen leaving
     bool homeIn = false;  // the HOME menu is the screen arriving
+    bool user = false;    // the user page opening from HOME or going back to it (its own tables)
     double t0 = 0;
     float outAt = 0, outDur = 0, blank = 0, inDur = 0;
     std::function<void()> apply;
 } trans;
 float coverNow = 0; // this frame's TransitionCover(), for code that fades with the screen
+double userArriveAt = -1; // the user page's first frame (its right-hand side arrives after it)
+double userLeaveAt = -1;  // the user page is being left for HOME from this frame (its cursor fades)
 double allShownAt = -1; // when the software grid was first drawn after being opened (-1: not yet)
 
 void OnScreenSwitched(); // cursor and footer bookkeeping, defined with them below
@@ -915,6 +930,7 @@ void StartTransition(bool opening, std::function<void()> apply) {
     trans.quiet = false;
     trans.homeOut = opening && fromHome;
     trans.homeIn = !opening && stack.size() == 2 && stack[0] == Scr::Home;
+    trans.user = false;
     trans.t0 = ReactionStart();
     if (opening) {
         trans.outAt = fromHome ? 21 * kFrame : 0.41f;
@@ -972,12 +988,19 @@ float TransitionCover() {
     static const float homeOut[] = {0, 0.02f, 0.05f, 0.11f, 0.20f, 0.32f, 0.474f, 0.67f, 0.883f, 1};
     static const float homeIn[] = {1, 0.65f, 0.445f, 0.29f, 0.17f, 0.095f, 0.033f, 0};
     static const float pageIn[] = {1, 0.82f, 0.555f, 0.31f, 0.185f, 0.085f, 0.05f, 0.015f, 0};
+    // The user page (rec_1129b_fixed.mkv 8:37 and 12:02 dark, 32:43 light).
+    static const float homeOutLight[] = {0.03f, 0.113f, 0.212f, 0.347f, 0.5f, 0.648f, 0.786f, 0.915f, 1, 1};
+    static const float userIn[] = {0.76f, 0.48f, 0.27f, 0.14f, 0.08f, 0.04f, 0.01f, 0};
+    static const float userInLight[] = {0.963f, 0.81f, 0.61f, 0.43f, 0.3f, 0.19f, 0.075f, 0};
+    static const float userOut[] = {0, 0.076f, 0.176f, 0.293f, 0.422f, 0.578f, 0.736f, 0.909f, 0.993f, 1};
     if (t < trans.outAt + trans.outDur) {
-        if (trans.homeOut) return FrameTable(homeOut, 10, t - trans.outAt);
+        if (trans.homeOut) return FrameTable(trans.user && !cfg.dark ? homeOutLight : homeOut, 10, t - trans.outAt);
+        if (trans.user) return FrameTable(userOut, 10, t - trans.outAt);
         return (t - trans.outAt) / trans.outDur; // a page leaves evenly
     }
     if (t < inAt) return 1;
     if (t >= inAt + trans.inDur) return 0;
+    if (trans.user && trans.homeOut) return FrameTable(cfg.dark ? userIn : userInLight, 8, t - inAt);
     return trans.homeIn ? FrameTable(homeIn, 8, t - inAt) : FrameTable(pageIn, 9, t - inAt);
 }
 
@@ -1004,10 +1027,19 @@ void Push(Scr s) {
         PushNow(s);
         return;
     }
-    StartTransition(true, [s] { stack.push_back(s); });
+    StartTransition(true, [s] {
+        stack.push_back(s);
+        if (s == Scr::User) userArriveAt = now;
+    });
     // How long the console shows nothing before each page (frames from fully
     // faded out, frame 30, to the first frame with the page in it).
-    if (s == Scr::Settings) trans.blank = 22 * kFrame;
+    if (s == Scr::User && trans.homeOut) {
+        // (See the user page's timeline above Transition.)
+        trans.user = true;
+        trans.outAt = 22 * kFrame;
+        trans.blank = (cfg.dark ? 18 : 20) * kFrame;
+        trans.inDur = 7 * kFrame;
+    } else if (s == Scr::Settings) trans.blank = 22 * kFrame;
     else if (s == Scr::Pads) trans.blank = 15 * kFrame;
     else if (s == Scr::Album) trans.blank = 17 * kFrame;
     else if (s == Scr::All) {
@@ -1018,8 +1050,27 @@ void Push(Scr s) {
     }
 }
 void Pop() {
-    if (cfg.menuStyle != 2 || stack.back() == Scr::Who || stack.back() == Scr::Viewer || stack.back() == Scr::Sleep) PopNow();
-    else StartTransition(false, [] { if (stack.size() > 1) stack.pop_back(); });
+    if (cfg.menuStyle != 2 || stack.back() == Scr::Who || stack.back() == Scr::Viewer || stack.back() == Scr::Sleep) {
+        PopNow();
+        return;
+    }
+    const bool user = stack.back() == Scr::User;
+    StartTransition(false, [] { if (stack.size() > 1) stack.pop_back(); });
+    if (user && trans.homeIn) {
+        // (See the user page's timeline above Transition.)
+        trans.user = true;
+        trans.outAt = 14 * kFrame;
+        trans.outDur = 9 * kFrame;
+        trans.blank = 0;
+        userLeaveAt = trans.t0;
+    }
+}
+
+// How much of the user page's cursor is left as the page is left for HOME.
+float UserCursorFade() {
+    if (!trans.on || trans.applied || userLeaveAt != trans.t0) return 1;
+    static const float k[] = {0.88f, 0.56f, 0};
+    return FrameTable(k, 3, static_cast<float>(now - userLeaveAt));
 }
 
 Game* FindGame(const std::string& id) {
@@ -1100,9 +1151,113 @@ std::string DefaultEmuShown() {
 
 // ---- shared pieces --------------------------------------------------------
 
+void S1BarIcon(int index, float cx, float cy, Color c, Color disc);
+
+// The second console's pictures for its bar buttons, which its page headers
+// and "who will use" prompts repeat in the text colour (walkthrough.mp4:
+// Album 222 s, System Settings 137 s, Controllers 83 s, virtual game cards
+// 192 s, the News prompt 229 s). Measured on the bar (2.025 px a unit, the
+// owner's pack) and on the headers (1.725 px a unit); both give the same
+// shapes. False for the kinds it has no picture for.
+bool S2Picture(int kind, float cx, float cy, Color c) {
+    const auto corner = [&](float x, float y, float sw) { Circle(x, y, sw / 2, c); };
+    switch (kind) {
+    case 1: { // News: a page with three lines of text, rolled up into a tab at its lower left
+        const float sw = 2.2f;
+        RRectStroke(cx - 5.3f, cy - 12, 17.5f, 23.5f, 1.5f, c, sw);
+        Line(cx - 12.2f, cy - 0.25f, cx - 5.3f, cy - 0.25f, c, sw);
+        corner(cx - 12.2f, cy - 0.25f, sw);
+        Line(cx - 12.2f, cy - 0.25f, cx - 12.2f, cy + 8.5f, c, sw);
+        Arc(cx - 9.2f, cy + 8.5f, 3, 90, 180, c, sw);
+        Line(cx - 9.2f, cy + 11.5f, cx - 5.3f, cy + 11.5f, c, sw);
+        for (float y : {-5.2f, -0.25f, 5.7f}) Rect(cx - 1.5f, cy + y - 1, 9.9f, 2, c);
+        return true;
+    }
+    case 2: { // Nintendo eShop: an outlined bag, wider at the bottom, the handle's ends through its top
+        const float sw = 2.4f;
+        Line(cx - 4.45f, cy - 2.2f, cx - 4.45f, cy - 11, c, 2.1f);
+        Arc(cx - 2.35f, cy - 11, 2.1f, 180, 270, c, 2.1f);
+        Line(cx - 2.35f, cy - 13.1f, cx + 2.35f, cy - 13.1f, c, 2.1f);
+        Arc(cx + 2.35f, cy - 11, 2.1f, 270, 360, c, 2.1f);
+        Line(cx + 4.45f, cy - 11, cx + 4.45f, cy - 2.2f, c, 2.1f);
+        const float x[4] = {cx - 11.1f, cx + 11.1f, cx + 12.1f, cx - 12.1f}, y[4] = {cy - 6.7f, cy - 6.7f, cy + 10.35f, cy + 10.35f};
+        for (int i = 0; i < 4; i++) {
+            Line(x[i], y[i], x[(i + 1) % 4], y[(i + 1) % 4], c, sw);
+            corner(x[i], y[i], sw);
+        }
+        return true;
+    }
+    case 3: { // Album: a frame, and inside it a line rising from its foot over a tall and a low hump
+        const float sw = 2.3f;
+        RRectStroke(cx - 13.2f, cy - 8.95f, 26.4f, 17.9f, 1.2f, c, sw);
+        Line(cx - 6.8f, cy + 8.95f, cx - 6.8f, cy + 0.3f, c, sw);
+        Arc(cx - 3.05f, cy + 0.3f, 3.75f, 180, 360, c, sw);
+        Line(cx + 0.7f, cy + 0.3f, cx + 0.7f, cy + 3, c, sw);
+        Arc(cx + 3.75f, cy + 3, 3.05f, 180, 360, c, sw);
+        Line(cx + 6.8f, cy + 3, cx + 6.8f, cy + 8.95f, c, sw);
+        return true;
+    }
+    case 4: { // Controllers: one controller lying at 45 degrees, flat side up, stick at the lower end
+        const float sw = 2.4f, x0 = cx - 14.6f, x1 = cx + 15.1f, y0 = cy - 4.3f, y1 = cy + 8.2f, rt = 1.5f, rb = 5.5f;
+        PushRotate(-45, cx, cy);
+        Line(x0 + rt, y0, x1 - rt, y0, c, sw);
+        Arc(x1 - rt, y0 + rt, rt, 270, 360, c, sw);
+        Line(x1, y0 + rt, x1, y1 - rb, c, sw);
+        Arc(x1 - rb, y1 - rb, rb, 0, 90, c, sw);
+        Line(x1 - rb, y1, x0 + rb, y1, c, sw);
+        Arc(x0 + rb, y1 - rb, rb, 90, 180, c, sw);
+        Line(x0, y1 - rb, x0, y0 + rt, c, sw);
+        Arc(x0 + rt, y0 + rt, rt, 180, 270, c, sw);
+        Circle(cx - 5.2f, cy + 1.7f, 2.7f, c);
+        for (int i = 0; i < 4; i++)
+            Circle(cx + 5.4f + (i == 1 ? 2.7f : i == 3 ? -2.7f : 0.0f), cy + 1.7f + (i == 0 ? -2.95f : i == 2 ? 2.95f : 0.0f), 1.25f, c);
+        PopTransform();
+        return true;
+    }
+    case 5: // System Settings: a thin ring with eight straight rays touching it
+        CircleStroke(cx, cy, 8.35f, c, 2.5f);
+        for (int i = 0; i < 8; i++) {
+            const float a = i * 0.7853982f, ca = cosf(a), sa = sinf(a);
+            Line(cx + ca * 9.0f, cy + sa * 9.0f, cx + ca * 13.85f, cy + sa * 13.85f, c, 2.5f);
+        }
+        return true;
+    case 9: // GameChat: a square with sharp corners round a thick C
+        RRectStroke(cx - 11.6f, cy - 11.6f, 23.2f, 23.2f, 0.8f, c, 2.4f);
+        Arc(cx, cy + 0.25f, 4.95f, 45, 315, c, 2.9f);
+        return true;
+    case 10: { // GameShare: an open tray, three waves falling into it
+        const float sw = 2.4f;
+        for (int s = -1; s <= 1; s += 2) {
+            Line(cx + s * 9.4f, cy - 6.7f, cx + s * 13.1f, cy - 6.7f, c, sw);
+            corner(cx + s * 13.1f, cy - 6.7f, sw);
+            Line(cx + s * 13.1f, cy - 6.7f, cx + s * 13.1f, cy + 8.9f, c, sw);
+        }
+        Arc(cx - 11.6f, cy + 8.9f, 1.5f, 90, 180, c, sw);
+        Arc(cx + 11.6f, cy + 8.9f, 1.5f, 0, 90, c, sw);
+        Line(cx - 11.6f, cy + 10.4f, cx + 11.6f, cy + 10.4f, c, sw);
+        const float r[3] = {9.9f, 14.9f, 19.8f}, half[3] = {33, 25.4f, 22};
+        for (int i = 0; i < 3; i++) Arc(cx, cy - 19.8f, r[i], 90 - half[i], 90 + half[i], c, 2.2f);
+        return true;
+    }
+    case 11: // virtual game cards: an upright card with a small arrowhead pointing down near its foot
+        RRectStroke(cx - 9.15f, cy - 11.85f, 18.3f, 23.2f, 1.5f, c, 2.5f);
+        Triangle(cx - 4, cy + 5.7f, cx + 4, cy + 5.7f, cx, cy + 9.6f, c);
+        return true;
+    }
+    return false;
+}
+
 // kind: 0 online, 1 news, 2 shop, 3 album, 4 controllers, 5 settings,
 //       6 power, 7 user, 8 all software
 void SysIcon(int kind, float cx, float cy, Color c) {
+    if (S2() && S2Picture(kind, cx, cy, c)) return;
+    if (!S2() && kind >= 1 && kind <= 6 && kind != 4) {
+        // The first console's pages repeat its bar's pictures (the bar's are a little larger).
+        PushScale(0.85f, cx, cy);
+        S1BarIcon(kind, cx, cy, c, Th().bg);
+        PopTransform();
+        return;
+    }
     switch (kind) {
     case 0:
         CircleStroke(cx, cy, 13, c, 2.4f);
@@ -1375,6 +1530,33 @@ float DrawHints(const std::vector<Hint>& hints, float a, bool clickable) {
 // (HOME in pointer mode).
 float hintDim = 1;
 
+// The second console's footer mark drawn (no local pack), in the box the pack's
+// picture fills (46, 654, 68 x 54); `ground` shows through the buttons.
+void S2PadMark(Color ground) {
+    const Color ink = Th().text;
+    // Player lights as on the capture: the lit one is another green in each theme,
+    // and larger than the others (8 units to 6.67, 10.67 apart).
+    for (int i = 0; i < 4; i++) {
+        const float s = i == 0 ? 8.0f : 6.67f;
+        Rect(54.7f - s / 2, 663.7f + i * 10.67f - s / 2, s, s,
+             rgb(cfg.dark ? (i == 0 ? 0x82ED0D : 0x616161) : (i == 0 ? 0x12C007 : 0xB4B1B5)));
+    }
+    // The pair of controllers, measured on the owner's pack picture: rounded
+    // outside, straight where they meet; the left one's stick above its four
+    // buttons, the right one's below.
+    RRect(67.3f, 657.6f, 16.7f, 44.7f, 8, ink);
+    Rect(75.7f, 657.6f, 8.3f, 44.7f, ink);
+    RRect(92.0f, 657.6f, 16.7f, 44.7f, 8, ink);
+    Rect(92.0f, 657.6f, 8.3f, 44.7f, ink);
+    Circle(75.7f, 669.9f, 3.6f, ground);
+    Circle(100.35f, 685.0f, 3.6f, ground);
+    for (int i = 0; i < 4; i++) {
+        const float dx = i == 1 ? 4.0f : i == 3 ? -4.0f : 0.0f, dy = i == 0 ? -4.0f : i == 2 ? 4.0f : 0.0f;
+        Circle(75.65f + dx, 683.0f + dy, 1.5f, ground);
+        Circle(100.3f + dx, 671.4f + dy, 1.5f, ground);
+    }
+}
+
 void Footer(const std::vector<Hint>& hints, bool line = true) {
     Theme T = Th();
     if (S2()) {
@@ -1397,13 +1579,7 @@ void Footer(const std::vector<Hint>& hints, bool line = true) {
             Image(*pad, 46 + ScreenL(), 654, 68, 54);
         } else {
             Shifted corner(ScreenL());
-            // Player lights as on the capture: the lit one is another green in each theme.
-            for (int i = 0; i < 4; i++)
-                Rect(51, 661 + i * 10.0f, 6, 6, rgb(cfg.dark ? (i == 0 ? 0x82ED0D : 0x616161) : (i == 0 ? 0x12C007 : 0xB4B1B5)));
-            RRect(67, 660, 19, 42, 8, T.text);
-            RRect(90, 660, 19, 42, 8, T.text);
-            Circle(76.5f, 672, 3, T.bg);
-            Circle(99.5f, 690, 3, T.bg);
+            S2PadMark(T.bg);
         }
         // (As far left as the controller pair's right edge and a gap.)
         footLeft = 1e9f; // (the leftmost of both, while they cross-fade)
@@ -2048,8 +2224,13 @@ void DrawPackNumeral(wchar_t ch, float cx, float w = 16.0f) {
 bool PcBatteryShown();
 void PcLogError(const std::string& gameId, const std::string& code);
 
+// Set by the quick power panel: the status bar over it is drawn lighter
+// (rec_1129b 2:52, f010314 -> f010315: 211 -> 235).
+bool statusLift = false;
+
 void DrawStatus() {
     Theme T = Th();
+    if (statusLift) T.text = rgb(0xEBE9EA);
     SYSTEMTIME st;
     GetLocalTime(&st);
     wchar_t tb[16];
@@ -2240,6 +2421,7 @@ struct LaunchFlow {
     double endAt = -1;    // the running game ended with the menu showing: its mark fades
     std::string endedId;
     double homeAt = -1;   // the menu came back over a game
+    double resumeAt = -1; // the game was resumed: the menu goes from over it
     double xAt = -1;      // X on the running game: the tile reacts, then the dialog opens
 } flow;
 
@@ -2263,6 +2445,25 @@ float Lerp(const float* table, int count, float n) {
     int i = static_cast<int>(n);
     return table[i] + (table[i + 1] - table[i]) * (n - i);
 }
+
+// Resuming the game from HOME (rec_1129b 2:29.63 and 2:38.08): the menu is
+// not cut away but goes from over the game in five frames, growing 4 % as
+// it goes (DrawHome). Its share of the picture, frame by frame from the first
+// that changes, fitted on both: 0.90 0.66 0.25 0.10 0.04, then the game.
+// Only an emulator's game is in our window (the game viewer) to go over; a
+// PC game's window is shown at once.
+static const float kResumeShare[] = {0.90f, 0.66f, 0.25f, 0.10f, 0.04f, 0.0f};
+
+// (Drawn up to its frame 5, where it has gone: no frame of it is left under
+// the picture once that shows in full.)
+bool MenuGoing() {
+    return flow.resumeAt >= 0 && FramesSince(flow.resumeAt) < 4.5f;
+}
+
+// The menu's share of the picture over the game coming back to HOME
+// (rec_1129b 2:18.28 and 2:36.78, from the first frame it shows; averaged).
+static const float kBackShare[] = {0.184f, 0.374f, 0.521f, 0.638f, 0.732f, 0.812f,
+                                   0.870f, 0.921f, 0.944f, 0.978f, 0.989f, 1.0f};
 
 // How far the home menu is dimmed behind the user sheet, 0..1.
 // Measured: A on a game darkens the menu to 66 % (black at 0.336) along a
@@ -2579,6 +2780,11 @@ struct BarGhost {
     int i = -1;
     double t0 = 0;
 } barGhost;
+// The second console's HOME picture that was pressed (DrawHome plays its reaction).
+struct AvatarPress {
+    int user = -1;
+    double t0 = 0;
+} avatarPress;
 int barFocus = -1; // the bar button that had the focus on the previous frame
 bool barRing = false; // ... and whether its ring was showing (no dialog over the menu)
 
@@ -3854,7 +4060,9 @@ void DrawHome(float dt) {
     // Coming back from a game the whole menu is 4 % too large and settles in
     // nine frames (the fade that goes with it is at the end of this function).
     float back = flow.homeAt >= 0 ? (std::max)(0.0f, 1 - FramesSince(flow.homeAt) / 9) : 0.0f;
-    PushScale(HomeZoom() * (1 + 0.04f * back * back), W / 2, H / 2);
+    // Going back to the game it grows the same 4 % as it goes (MenuLeaving).
+    float away = flow.resumeAt >= 0 && FramesSince(flow.resumeAt) < 6 ? (std::max)(0.0f, 1 - (FramesSince(flow.resumeAt) + 1) / 5) : 1.0f;
+    PushScale(HomeZoom() * (1 + 0.04f * back * back + 0.04f * (1 - away * away)), W / 2, H / 2);
 
     // Users
     int userCount = static_cast<int>(cfg.users.size());
@@ -3863,10 +4071,46 @@ void DrawHome(float dt) {
         // Second console (walkthrough.mp4 96 s): pictures 80 px across, 112 px
         // apart, in a ring 6 px wide (74..166 px for the first).
         float ax = (s2 ? 80 + i * Px(112) : 92 + i * 76.0f) + ScreenL(), ay = s2 ? 76.0f : 62.0f;
+        // Pressed, the picture reacts (rec_1129b_fixed.mkv 8:36.7, frame 0 =
+        // the first frame that shows the press): it is tinted for a frame and
+        // squashed from the next, flat at once and narrow a little later, with
+        // its ring and outline, back to round on frame 10, the tint fading by
+        // frame 8. From frame 3 a larger copy of it, a third opaque, grows
+        // behind it (over the ring) to 61 px across the middle and fades out
+        // from frame 9 to 20. The menu then leaves on frame 22.
+        float sx = 1, sy = 1, tint = 0, echoR = 0, echoA = 0;
+        if (s2 && i == avatarPress.user) {
+            static const float kx[] = {1, 0.981f, 0.933f, 0.885f, 0.856f, 0.865f, 0.885f, 0.913f, 0.952f, 0.99f, 1};
+            static const float ky[] = {1, 0.75f, 0.75f, 0.817f, 0.856f, 0.904f, 0.933f, 0.962f, 0.981f, 0.99f, 1};
+            static const float kt[] = {1, 0.74f, 0.68f, 0.68f, 0.64f, 0.55f, 0.42f, 0.23f, 0};
+            static const float kr[] = {42, 46, 50, 53, 55, 57, 58.5f, 59.5f, 60, 60.5f, 61}; // px, from frame 3
+            static const float ka[] = {0.35f, 0.34f, 0.32f, 0.28f, 0.24f, 0.21f, 0.16f, 0.13f, 0.09f, 0.04f, 0.02f, 0}; // from frame 9
+            const float age = static_cast<float>(now - avatarPress.t0);
+            sx = FrameTable(kx, 11, age);
+            sy = FrameTable(ky, 11, age);
+            tint = FrameTable(kt, 9, age);
+            echoR = Px(FrameTable(kr, 11, age - 3 * kFrame));
+            echoA = age < 3 * kFrame ? 0.0f : FrameTable(ka, 12, age - 9 * kFrame);
+            if (age < 21 * kFrame) Touch();
+        }
+        const bool squash = sx != 1 || sy != 1;
+        if (squash) PushScale(sx, sy, ax, ay);
         if (s2) Circle(ax, ay, Px(46), T.avRing);
+        if (echoA > 0) {
+            if (squash) PopTransform();
+            PushLayer(echoA);
+            DrawAvatar(i, ax, ay, echoR);
+            PopLayer();
+            if (squash) PushScale(sx, sy, ax, ay);
+        }
         DrawAvatar(i, ax, ay, s2 ? Px(40) : 30.0f);
+        // (The tint fitted on the capture's picture, its ring and its black.)
+        if (tint > 0) Circle(ax, ay, Px(46), cfg.dark ? rgb(0x4A96C7, 0.26f * tint) : rgb(0xA4B7F6, 0.59f * tint));
         FriendsMarkUser(i, ax, ay, s2 ? Px(40) : 30.0f);
-        if (homeRow == 0 && i == homeUser) CircleCursor(ax, ay, s2 ? 35.5f : 36.0f);
+        // (The second console's outline lies on the ring: 45-53 px from the
+        // centre, rec_1129b_fixed.mkv 8:36.)
+        if (homeRow == 0 && i == homeUser) CircleCursor(ax, ay, s2 ? Px(49.3f) : 36.0f);
+        if (squash) PopTransform();
         HitShape(ax - Px(46), ay - Px(46), Px(92), Px(92), Px(46)); // (the picture and its ring)
         AddHit(ax - 34, ay - 34, 68, 68, [i] {
             homeRow = 0;
@@ -3888,9 +4132,11 @@ void DrawHome(float dt) {
             OnButtonImpl(Btn::A);
         });
     }
+    // Second console (rec_1129b 1:57.5, 8:30-8:36): "Página de Zeik" in the
+    // game title's size, ink from pixel column 70, rows 182..217.
     if (homeRow == 0 && !PointerMode())
         Text(homeUser < userCount ? PageOf(homeUser) : std::wstring(L"Añadir usuario"),
-             (s2 ? 52.0f : 66.0f) + ScreenL(), s2 ? 116.0f : 100.0f, 500, 34, 20, T.title);
+             (s2 ? 44.5f : 66.0f) + ScreenL(), s2 ? 113.3f : 100.0f, 500, 34, s2 ? 22.7f : 20.0f, T.title);
     {
         Shifted corner(SideRoom()); // the clock keeps to the screen's right edge
         DrawStatus();
@@ -4198,8 +4444,9 @@ void DrawHome(float dt) {
         Color ic = sys[i].color ? rgb(sys[i].color) : T.icon;
         if (s2 && !cfg.dark) {
             // The drawn pictures (no local pack) in the light theme: the console's
-            // are deeper there (w5: chat, shop, album and share).
-            static const uint32_t light[10] = {0, 0xE68119, 0, 0xDB3B2E, 0x3368DA, 0x1AA5B2, 0, 0, 0, 0};
+            // are deeper there (w5: chat, shop, album and share), and News a
+            // yellower green (the pack's light picture).
+            static const uint32_t light[10] = {0, 0xE68119, 0x41A400, 0xDB3B2E, 0x3368DA, 0x1AA5B2, 0, 0, 0, 0};
             if (sys[i].index < 10 && light[sys[i].index]) ic = rgb(light[sys[i].index]);
         }
         if (s2) {
@@ -4391,18 +4638,23 @@ void DrawHome(float dt) {
     }
 
     // Back from a game (w5 31.62 s): the menu is there on the next frame,
-    // 4 % too large and see-through, and settles in nine frames. Opacity read
-    // off the page colour: 0.56 0.70 0.78 0.83 0.89 0.92 0.95 0.97 0.99; size
-    // 1 + 0.04 (1 - n/9)^2 about the centre of the screen. The game is another
-    // window here, so the menu fades in from black instead of over the game.
-    // (The size is applied at the top of this function.)
+    // 4 % too large and see-through; size 1 + 0.04 (1 - n/9)^2 about the
+    // centre of the screen, applied at the top of this function. Its opacity
+    // takes 12 frames (rec_1129b 2:18.28 and 2:36.78, the same within 0.01
+    // on both; MenuBackShare). With an emulator the game's picture is in our
+    // window and fades out over the menu (main.cpp, ViewerUpdate); a PC game
+    // is another window, so the menu fades in from black, as strong over the
+    // black as the console's over its dark game.
     if (flow.homeAt >= 0) {
         float fr = FramesSince(flow.homeAt);
-        if (fr > 9.5f) {
+        if (fr > 11.5f) {
             flow.homeAt = -1;
+        } else if (!ViewerOn()) {
+            static const float cover[] = {0.724f, 0.530f, 0.385f, 0.278f, 0.195f, 0.128f,
+                                          0.081f, 0.044f, 0.037f, 0.015f, 0.007f, 0.0f};
+            FullRect(0, H, rgb(0x000000, Lerp(cover, 12, fr)));
+            Touch();
         } else {
-            static const float cover[] = {0.44f, 0.30f, 0.22f, 0.17f, 0.11f, 0.08f, 0.05f, 0.03f, 0.01f, 0.0f};
-            FullRect(0, H, rgb(0x000000, Lerp(cover, 10, fr)));
             Touch();
         }
     }
@@ -4458,6 +4710,7 @@ void HomeButton(Btn b) {
             });
         } else if (homeRow == 0) {
             PlaySfx(Sfx::UserPage);
+            if (S2()) avatarPress = {homeUser, ReactionStart()};
             OpenUserPage(homeUser);
         } else if (homeRow == 1 && count > 0) {
             if (gi < shown) StartLaunch(games[gi].id);
@@ -5426,7 +5679,7 @@ const ListPage* catFor = nullptr;
 // Said, in the console's dialog, by every console option that leads to a page
 // nobody captured and that has nothing to act on in a PC.
 const wchar_t* const kOnlyConsole = L"Esta función solo está disponible en la consola.";
-const wchar_t* const kNSWHomeVersion = L"0.3.7";
+const wchar_t* const kNSWHomeVersion = L"0.3.8";
 
 void Notice() {
     Info(kOnlyConsole);
@@ -6597,9 +6850,9 @@ void DrawOptionsPanel(ListPage& p, float dt) {
     if (Img* pad = PackIcon(cfg.dark ? L"pad_d" : L"pad_l")) {
         Image(*pad, 120.67f, 654, 68, 54);
     } else {
-        for (int i = 0; i < 4; i++) Rect(125.67f, 661 + i * 10.0f, 6, 6, rgb(cfg.dark ? (i == 0 ? 0x82ED0D : 0x616161) : (i == 0 ? 0x12C007 : 0xB4B1B5)));
-        RRect(141.67f, 660, 19, 42, 8, T.text);
-        RRect(164.67f, 660, 19, 42, 8, T.text);
+        PushOffset(74.67f, 0);
+        S2PadMark(cfg.dark ? rgb(0x2E2E2E) : rgb(0xE0DDE1)); // the panel's ground
+        PopTransform();
     }
     size_t firstHit = hits.size();
     // (DrawHints keeps to the screen's right edge; the panel stays centred.)
@@ -11390,8 +11643,29 @@ void RemapButton(Btn b) {
 // Once a frame, whatever page is up: HOME held for a second on a pad opens the
 // remapping, when the console's "configuración de acceso rápido" row is on
 // (the console opens its quick settings that way; NSW-Home has no such panel).
+// The second console's quick settings (HOME held, rec_1129b 2:52, 3:56): a
+// panel down the right of the screen with "Modo de espera" and "Modo avión".
+// Drawn by DrawQuick, with the dialogs.
+struct QuickPanel {
+    bool open = false;
+    double closeAt = -1; // B / HOME: the panel fades from this frame on
+    double openAt = 0;
+} quickPanel;
+
+void OpenQuick() {
+    quickPanel.open = true;
+    quickPanel.closeAt = -1;
+    quickPanel.openAt = now;
+    PlaySfx(Sfx::Dialog);
+}
+
 void PadsFrame() {
-    if (!pads::TakeHomeHold() || Cos("accessibility.remap_quick", "off") != "on") return;
+    if (!pads::TakeHomeHold()) return;
+    if (Cos("accessibility.remap_quick", "off") != "on") {
+        // (NSW-Home's first style has no such panel: the hold does nothing there.)
+        if (S2() && stack.back() == Scr::Home && !trans.on && !dlg.open && !entry.open && !quickPanel.open) OpenQuick();
+        return;
+    }
     const Scr top = stack.back();
     if (trans.on || dlg.open || entry.open || top == Scr::Remap || top == Scr::Setup || top == Scr::Launch || top == Scr::Sleep ||
         top == Scr::Who || top == Scr::Viewer)
@@ -16177,16 +16451,37 @@ void ViewerButton(Btn b) {
 
 // ---- controllers, user, launch, sleep -------------------------------------
 
-// A game controller as plain shapes, centred on (cx, cy), about 78 x 52.
+// The console's picture of its Pro Controller (every pad that is not a Joy-Con
+// is one to the emulators), centred on (cx, cy), about 84 x 66: a body with a
+// grip leaning out under each end, the left stick high, the cross low on the
+// left, the four buttons high and the right stick low on the right. Measured on
+// the Controllers page (walkthrough.mp4 83.25 s, 1.5 px a unit).
 void PadPicture(float cx, float cy, Color body, Color edge, Color mark) {
-    RRect(cx - 39, cy - 26, 78, 52, 20, body);
-    RRectStroke(cx - 39, cy - 26, 78, 52, 20, edge, 1.6f);
-    Rect(cx - 27, cy - 3.5f, 16, 3, mark);
-    Rect(cx - 20.5f, cy - 10, 3, 16, mark);
-    Circle(cx + 22, cy - 8, 3.4f, mark);
-    Circle(cx + 14, cy + 2, 3.4f, mark);
-    Circle(cx + 4, cy + 10, 5.0f, mark);
-    Circle(cx - 6, cy - 12, 5.0f, mark);
+    // Each part drawn a stroke wider in the outline colour first, then filled,
+    // so that the outline runs round the parts' union. The grips are a lighter
+    // grey than the body, from a slant across the body's ends down.
+    // Each grip runs from the shoulder (its top end) down and out at 10 degrees.
+    const Color grip = mix(body, rgb(0xFFFFFF), 0.08f);
+    for (int pass = 0; pass < 2; pass++) {
+        const float o = pass ? 0.0f : 1.3f;
+        for (int s = -1; s <= 1; s += 2) {
+            PushRotate(-10.0f * s, cx + 29.85f * s, cy + 3);
+            RRect(cx + 29.85f * s - 6.75f - o, cy - 27.5f - o, 13.5f + 2 * o, 61 + 2 * o, 6.75f + o, pass ? grip : edge);
+            PopTransform();
+        }
+        RRect(cx - 31 - o, cy - 27 - o, 62 + 2 * o, 42 + 2 * o, 12 + o, pass ? body : edge);
+    }
+    for (int s = -1; s <= 1; s += 2) { // the shoulders stay the body's grey down to the slant
+        Triangle(cx + 19.5f * s, cy - 26.6f, cx + 30 * s, cy - 26.6f, cx + 35.8f * s, cy - 3, body);
+        Triangle(cx + 19.5f * s, cy - 26.6f, cx + 35.8f * s, cy - 3, cx + 22 * s, cy + 15, body);
+    }
+    Circle(cx - 22.7f, cy - 9, 4.3f, mark); // left stick
+    Circle(cx + 9.7f, cy + 4.3f, 4.3f, mark); // right stick
+    Rect(cx - 18.4f, cy + 0.9f, 11.4f, 4, mark); // the cross
+    Rect(cx - 14.7f, cy - 2.8f, 4, 11.4f, mark);
+    for (int i = 0; i < 4; i++) // the four buttons
+        Circle(cx + 20.7f + (i == 1 ? 5.65f : i == 3 ? -5.65f : 0.0f), cy - 9 + (i == 0 ? -5.3f : i == 2 ? 5.3f : 0.0f), 2.65f,
+               mark);
 }
 
 // ---- controllers: the page, the order screen, test states -------------------
@@ -16258,21 +16553,36 @@ void KeyboardPicture(float cx, float cy, Color body, Color edge) {
     Line(mx + 15, ky + 4, mx + 15, ky + 22, edge, 1.6f);
 }
 
-// Each kind of pad as plain shapes of its own outline (no console artwork).
+// Each kind of pad as drawn shapes (the pack's pictures, where there are any, are drawn instead by the caller).
 void PadShape(pads::Kind kind, float cx, float cy, Color body, Color edge) {
-    const auto half = [&](float x, bool left) { // one upright Joy-Con, 30 x 72
-        RRect(x, cy - 36, 30, 72, 13, body);
-        RRectStroke(x, cy - 36, 30, 72, 13, edge, 1.6f);
-        Circle(x + 15, cy + (left ? -14.0f : 12.0f), 5.5f, edge);
-        for (int i = 0; i < 4; i++)
-            Circle(x + 15 + (i == 0 ? -6.0f : i == 1 ? 6.0f : 0.0f), cy + (left ? 12.0f : -14.0f) + (i == 2 ? -6.0f : i == 3 ? 6.0f : 0.0f),
-                   2.3f, edge);
-    };
     switch (kind) {
-    case pads::Kind::JoyConPair:
-        half(cx - 35, true);
-        half(cx + 5, false);
+    case pads::Kind::JoyConPair: {
+        // The console's picture of the pair (Controllers page, walkthrough.mp4 83.25 s):
+        // round outside, straight inside, a coloured rail standing along each inner
+        // side; the left one's minus and stick ring above its buttons, the right
+        // one's plus and buttons above its stick ring.
+        for (int pass = 0; pass < 2; pass++) {
+            const Color c = pass ? body : edge;
+            const float o = pass ? 0.0f : 0.9f;
+            RRect(cx - 32.7f - o, cy - 36.3f - o, 24 + 2 * o, 73 + 2 * o, 13 + o, c);
+            Rect(cx - 20 - o, cy - 36.3f - o, 11.3f + 2 * o, 73 + 2 * o, c);
+            RRect(cx + 11.3f - o, cy - 36.3f - o, 26 + 2 * o, 73 + 2 * o, 13 + o, c);
+            Rect(cx + 11.3f - o, cy - 36.3f - o, 13 + 2 * o, 73 + 2 * o, c);
+        }
+        Rect(cx - 8, cy - 31.7f, 5.33f, 63.4f, rgb(0x8BC8CF));
+        Rect(cx + 6.67f, cy - 31.7f, 4.66f, 63.4f, rgb(0xEF805A));
+        Rect(cx - 20, cy - 28.7f, 8, 2, edge);                       // minus
+        Rect(cx + 14.7f, cy - 28.7f, 7.3f, 2, edge);                 // plus
+        Rect(cx + 17.35f, cy - 31.35f, 2, 7.3f, edge);
+        CircleStroke(cx - 21.3f, cy - 14.3f, 5.7f, rgb(0x8BC8CF), 2); // the sticks
+        CircleStroke(cx + 24.3f, cy + 8.5f, 6.0f, rgb(0xEF805A), 2);
+        for (int i = 0; i < 4; i++) {
+            const float dx = i == 1 ? 1.0f : i == 3 ? -1.0f : 0.0f, dy = i == 0 ? -1.0f : i == 2 ? 1.0f : 0.0f;
+            Circle(cx - 21.3f + dx * 5.6f, cy + 5.6f + dy * 5.4f, 2.0f, edge);
+            Circle(cx + 23.8f + dx * 5.7f, cy - 11 + dy * 6.0f, 2.3f, edge);
+        }
         break;
+    }
     case pads::Kind::JoyConL:
     case pads::Kind::JoyConR:
         // Held sideways.
@@ -16287,7 +16597,7 @@ void PadShape(pads::Kind kind, float cx, float cy, Color body, Color edge) {
         KeyboardPicture(cx + 10, cy, body, edge);
         PopTransform();
         break;
-    default: PadPicture(cx, cy, body, edge, edge); break;
+    default: PadPicture(cx, cy, body, edge, Th().text); break; // sticks and buttons near white (D8D5D9)
     }
 }
 
@@ -16637,7 +16947,13 @@ void DrawPadsS2() {
         if (p.kind == pads::Kind::Keyboard || shown >= 4) continue;
         float cx = 199.33f + shown * 152.0f;
         PadLights(cx, 463.33f, p.player);
-        PadShape(p.kind, cx, 523.0f, body, edge);
+        // The console's own pictures when the local pack has them (tools\make_icon_pack.py
+        // --pads, dark theme only): the Joy-Con pair, or the Pro Controller for any pad
+        // the emulators see as one. A single Joy-Con held sideways is in no capture.
+        const bool single = p.kind == pads::Kind::JoyConL || p.kind == pads::Kind::JoyConR;
+        Img* pic = cfg.dark && !single ? PackIcon(p.kind == pads::Kind::JoyConPair ? L"pads_jc_d" : L"pads_pro_d") : nullptr;
+        if (pic) Image(*pic, Snap(cx - 50), Snap(483), 100, 80);
+        else PadShape(p.kind, cx, 523.0f, body, edge);
         if (p.battery >= 0 && p.battery2 >= 0) {
             PadBattery(cx - Px(35), Px(885.5f), p.battery, p.charging); // marks 70 px apart
             PadBattery(cx + Px(35), Px(885.5f), p.battery2, p.charging);
@@ -17538,6 +17854,36 @@ void DrawUserNotice(const std::string& section) {
 // (Pixel rows: the card's rules on 192 and 405, the history's on 586 and every 139 after.)
 constexpr float kUserCardY = 128, kUserCardH = 142, kUserHeadY = 355, kUserRowsY = Px(586), kUserRowH = Px(139);
 
+// The profile as the page opens comes after the page itself
+// (rec_1129b_fixed.mkv 12:02 dark, 32:43 light; frames from the page's first):
+// the card, the friend code and the history's heading fade in together from
+// frame 7 (8 in the light theme), the history's rows one after another a little
+// later, each row's rule with the card. How much of each is in (row -1: the card).
+float UserArrive(int row) {
+    if (userArriveAt < 0) return 1;
+    struct Step {
+        float start; // frame of the table's first value
+        int n;
+        const float* v;
+    };
+    static const float cd[] = {0, 0.21f, 0.45f, 0.67f, 0.84f, 0.956f, 0.99f, 1};
+    static const float r0d[] = {0, 0.28f, 0.465f, 0.66f, 0.84f, 0.96f, 1};
+    static const float r1d[] = {0, 0.08f, 0.29f, 0.49f, 0.69f, 0.86f, 0.96f, 1};
+    static const float r2d[] = {0, 0.25f, 0.49f, 0.7f, 0.85f, 0.96f, 1};
+    static const float cl[] = {0, 0.035f, 0.154f, 0.353f, 0.574f, 0.81f, 1};
+    static const float r0l[] = {0, 0.106f, 0.193f, 0.38f, 0.6f, 0.84f, 1};
+    static const float r1l[] = {0, 0.03f, 0.066f, 0.13f, 0.24f, 0.42f, 0.63f, 0.85f, 1};
+    static const float r2l[] = {0, 0.04f, 0.064f, 0.11f, 0.15f, 0.24f, 0.37f, 0.57f, 0.75f, 0.89f, 1};
+    static const Step dark[] = {{6, 8, cd}, {8, 7, r0d}, {9, 8, r1d}, {11, 7, r2d}};
+    static const Step light[] = {{7, 7, cl}, {10, 7, r0l}, {9, 9, r1l}, {9, 11, r2l}};
+    const Step* steps = cfg.dark ? dark : light;
+    Step s = steps[(std::min)(row + 1, 3)];
+    if (row > 2) s.start += 1.7f * (row - 2); // the rows further down, as the third
+    float t = static_cast<float>(now - userArriveAt) - s.start * kFrame;
+    if (t < s.n * kFrame) Touch();
+    return t < 0 ? 0.0f : FrameTable(s.v, s.n, t);
+}
+
 void DrawUserProfile(int u, bool live) {
     Theme T = Th();
     const ListLay L = LL();
@@ -17576,14 +17922,16 @@ void DrawUserProfile(int u, bool live) {
     const Color grey = cfg.dark ? T.sub : rgb(0x636162); // the pencil and the "?" (99, 97, 98 in the capture)
 
     PushClip(L.rowX - 14, Px(128), L.rowW + 28, Px(968) - Px(128));
+    const float card = UserArrive(-1), leaving = UserCursorFade();
+    if (card < 1) PushLayer(card);
     float cy = kUserCardY - userScroll;
-    bool cardFocus = live && userInRows && userRow == 0;
+    bool cardFocus = live && userInRows && userRow == 0 && leaving > 0;
     // An outline reaches 5 px above the rule over its row and 6 below the one
     // under it (308 s: rows 613 to 762 round a history row of 618 to 757).
     const CursorRect cardFrame = {bx, Snap(cy) - Px(2), bw, kUserCardH + Px(5), L.radius};
     HRule(L.rowX, L.rowX + L.rowW, cy, T.sep);
     HRule(L.rowX, L.rowX + L.rowW, cy + kUserCardH, T.sep);
-    if (cardFocus && !PointerMode()) RRect(cardFrame.x, cardFrame.y, cardFrame.w, cardFrame.h, cardFrame.r, T.focusBg);
+    if (cardFocus && !PointerMode()) RRect(cardFrame.x, cardFrame.y, cardFrame.w, cardFrame.h, cardFrame.r, alpha(T.focusBg, leaving));
     DrawAvatar(u, 541, cy + 71.5f, 56);
     uint64_t total = 0;
     for (auto& e : list) total += e.first.seconds;
@@ -17602,8 +17950,10 @@ void DrawUserProfile(int u, bool live) {
         PopTransform();
     }
     if (cardFocus) {
+        if (leaving < 1) PushLayer(leaving);
         CursorFill(T.focusBg);
         Cursor(cardFrame.x, cardFrame.y, cardFrame.w, cardFrame.h, cardFrame.r);
+        if (leaving < 1) PopLayer();
     }
     if (live)
         AddHit(bx, cy, bw, kUserCardH, [] {
@@ -17626,6 +17976,7 @@ void DrawUserProfile(int u, bool live) {
         Text(L"?", 1114.33f - 15, hy + 11.33f - 15, 30, 30, 21, grey, Center);
     }
     HRule(L.rowX, L.rowX + L.rowW, kUserRowsY - userScroll, T.sep);
+    if (card < 1) PopLayer();
     uint64_t most = 0;
     for (auto& e : list) most = (std::max)(most, e.first.seconds);
     // (The focused row last, so that its outline lies over the rules.)
@@ -17637,10 +17988,12 @@ void DrawUserProfile(int u, bool live) {
         if (ry > 660 || ry + kUserRowH < 60) continue;
         Game& g = *list[i].second;
         const Played& p = list[i].first;
-        bool focused = live && userInRows && userRow == i + 1;
+        bool focused = live && userInRows && userRow == i + 1 && leaving > 0;
         const CursorRect frame = {bx, Snap(ry) - Px(2), bw, kUserRowH + Px(5), L.radius};
-        HRule(L.rowX, L.rowX + L.rowW, ry + kUserRowH, T.sep);
-        if (focused && !PointerMode()) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
+        HRule(L.rowX, L.rowX + L.rowW, ry + kUserRowH, alpha(T.sep, card));
+        const float in = UserArrive(i);
+        if (in < 1) PushLayer(in);
+        if (focused && !PointerMode()) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, alpha(T.focusBg, leaving));
         // The picture: 112 px square from 14 px under the rule, 24 px inside the row.
         // Its corners are square there, unlike a tile's.
         if (!g.icon.empty() && !g.icon.failed) Image(g.icon, L.rowX + 16, Snap(ry) + Px(14), Px(112), Px(112));
@@ -17654,9 +18007,12 @@ void DrawUserProfile(int u, bool live) {
             Text(L"Tiempo de juego: " + PlayTime(p.seconds) + L"  ·  " + DateOf(p.last), 582, ry + 50, 550, 28, 17.8f,
                  p.seconds == most ? T.accent : T.sub);
         if (focused) {
+            if (leaving < 1) PushLayer(leaving);
             CursorFill(T.focusBg);
             Cursor(frame.x, frame.y, frame.w, frame.h, frame.r);
+            if (leaving < 1) PopLayer();
         }
+        if (in < 1) PopLayer();
         if (live)
             AddHit(L.rowX, ry, L.rowW, kUserRowH, [i] {
                 bool was = userInRows && userRow == i + 1;
@@ -17668,7 +18024,7 @@ void DrawUserProfile(int u, bool live) {
     }
     if (list.empty())
         Text(L"Aquí aparecerán los programas que uses.", L.rowX + 16, kUserRowsY - userScroll + 18, L.rowW, 34, 19.4f,
-             T.sub);
+             alpha(T.sub, card));
     PopClip();
     float content = kUserRowsY + list.size() * kUserRowH - L.top, view = L.bottom - L.top;
     if (content > view) {
@@ -18290,12 +18646,14 @@ void DrawUserS2() {
     // rows 282 and 649.
     VRule(L.divX, Px(147), Px(948), T.sep);
 
+    const float leaving = UserCursorFade();
     for (int i = 0; i < count; i++) {
         float y = L.catY0 + i * L.catH;
         bool sel = i == userSec, focused = sel && !userInRows;
+        const bool ring = focused && leaving > 0;
         const float mid = y + L.catH / 2;
         const CursorRect frame = {L.catX, Snap(mid - Px(62)) + Px(3), L.catW, Px(118), L.radius};
-        if (focused && !PointerMode()) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
+        if (ring && !PointerMode()) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, alpha(T.focusBg, leaving));
         if (sel) Rect(L.catX + L.catBar, Snap(mid - Px(43)), Px(6), Px(86), T.accent);
         if (secs[i].sub.empty()) {
             Text(secs[i].name, L.catX + L.catText, y, L.catW - L.catText - 14, L.catH, 21.5f, sel ? T.accent : T.text);
@@ -18306,9 +18664,11 @@ void DrawUserS2() {
             Text(secs[i].sub, L.catX + L.catText + 1, y + 15, L.catW - L.catText - 14, L.catH, 16.6f,
                  cfg.dark ? T.sub : rgb(0x5F6067));
         }
-        if (focused) {
+        if (ring) {
+            if (leaving < 1) PushLayer(leaving);
             CursorFill(T.focusBg);
             Cursor(frame.x, frame.y, frame.w, frame.h, frame.r);
+            if (leaving < 1) PopLayer();
         }
         AddHit(L.catX, y, L.catW, L.catH, [i] {
             if (userSec != i) PlaySfx(Sfx::Move);
@@ -18846,22 +19206,95 @@ void WhoButton(Btn b) {
 
 double launchOutAt = -1; // the game is ready: the loading mark fades out
 
+// How much of the launch screen's logos is left `n` frames after they start
+// to go. Measured on the mean of the logos' pixels over black, the same on
+// three captures (w5 27.05 s, rec_1129b 2:13.85 and the Switch 1 wordmark at
+// 5:19.2): gone on the 12th frame, slow at first.
+float LaunchFade(float n) {
+    static const float k[] = {1, 0.995f, 0.975f, 0.948f, 0.909f, 0.866f, 0.807f,
+                              0.740f, 0.664f, 0.577f, 0.466f, 0.331f, 0};
+    return Lerp(k, 13, n);
+}
+
+// How much of the launch screen's logos shows `n` frames after the first
+// frame they show on, measured the same way (rec_1129b 2:07.05, 5:17.75 and
+// 6:39.80, within 0.01 of each other): linear in light over five frames,
+// softening on the last.
+float LaunchFadeIn(float n) {
+    static const float k[] = {0, 0.470f, 0.660f, 0.803f, 0.908f, 0.975f, 1};
+    return Lerp(k, 7, n + 1);
+}
+
+// The logo in the top-left corner is the publisher's ("Nintendo", "Licenciado
+// por Nintendo" on Cuphead), so it differs per game: it is drawn only for a
+// game the owner cut it for (pack_game.py --corner GAME_ID writes
+// launch_tl_<id>), never one game's logo on another. It comes and goes with
+// the mark, frame for frame (w5 20.28 s and 27.05 s, rec_1129b 2:07.05 and
+// 2:13.85).
+void LaunchCornerLogo(float opacity) {
+    if (opacity <= 0 || launchId.empty()) return;
+    std::wstring name = L"launch_tl_";
+    for (char c : launchId) name += (isalnum(static_cast<unsigned char>(c)) ? static_cast<wchar_t>(c) : L'_');
+    Shifted left(-2 * SideRoom()); // to the other corner, however wide
+    if (Img* img = PackIcon(name)) Image(*img, 20, 13.33f, 200, 83.33f, opacity);
+}
+
+// A Switch 1 program starts with the Switch 1 wordmark instead of the
+// Switch 2 mark (rec_1129b 5:16 and 6:38, Cuphead), when the owner's pack has
+// it (pack_game.py --switch1). The title id tells the consoles apart: Switch 2
+// software is 04..., Switch 1 software 01.... A game without one keeps the
+// old rule: an emulator's game is Switch 1, a program of this PC the Switch 2
+// mark.
+bool LaunchSwitch1() {
+    if (!PackIcon(L"launch1_00")) return false;
+    const Game* g = FindGame(launchId);
+    if (!g) return false;
+    if (g->titleId.compare(0, 2, "04") == 0) return false;
+    if (g->titleId.compare(0, 2, "01") == 0) return true;
+    return !g->pc;
+}
+
 void DrawLaunch() {
     // Nothing but black and a small busy mark in the corner, as on the
     // console. B cancels and Y shows the emulator, without any on-screen hint.
     FullRect(0, H, rgb(0x000000));
     float a = (std::min)(1.0f, static_cast<float>(now - launchAt) / 0.3f);
     Shifted corner(SideRoom()); // the mark keeps to the screen's corner, however wide
-    if (S2() && PackIcon(L"launch_00")) {
+    if (S2() && LaunchSwitch1()) {
+        // Played once, not looped. Counted from the first black frame, the
+        // logos show on frame 90 and 88 (two starts, 5:16.25 and 6:38.35);
+        // from there, in frames, the same both times:
+        //   0-5    fade in, as the Switch 2 mark's
+        //   6-44   still
+        //   45-85  the wordmark's letters turn (30 a second)
+        //   86-97  fade out (LaunchFade), black from 97 until the game draws
+        float f = FramesSince(launchAt);
+        for (int i = 0; i <= 41; i++) {
+            wchar_t name[16];
+            swprintf_s(name, L"launch1_%02d", i);
+            PackAhead(name);
+        }
+        float k = f - 89;
+        if (k >= -1 && k < 97) {
+            float op = LaunchFadeIn(k) * (k >= 85 ? LaunchFade(k - 85) : 1.0f);
+            if (launchOutAt >= 0) op *= LaunchFade(FramesSince(launchOutAt));
+            int frame = k < 45 ? 0 : k < 86 ? static_cast<int>(k) - 44 : 41;
+            wchar_t name[16];
+            swprintf_s(name, L"launch1_%02d", (std::min)(frame, 41));
+            if (Img* img = PackIcon(name)) Image(*img, 980, 613.33f, 273.33f, 93.33f, op);
+            LaunchCornerLogo(op);
+        }
+    } else if (S2() && PackIcon(L"launch_00")) {
         // The owner's own loading mark, cut by tools\pack_game.py. Timed on w5
         // from the first black frame (19.567 s), in frames:
         //   0-41    black
-        //   42-47   the still mark fades in (linear in light, 5 frames)
+        //   43-48   the still mark fades in (LaunchFadeIn)
         //   then a loop of 320 frames (5.33 s) that began on frame 39:
         //     0-18 still, 19-73 the mark draws itself, 74-302 held,
         //     303-319 it folds back into the still mark.
-        // When the game is ready everything fades out in 12 frames, linear in
-        // light (w5 27.05 s).
+        // When the game is ready everything fades out in 12 frames (w5
+        // 27.05 s; the curve is LaunchFade's). The publisher's logo in the
+        // top-left corner comes and goes with the mark.
         float f = FramesSince(launchAt);
         // (All its frames are wanted within the next second or two, one new
         // one on every frame of the screen while the mark draws itself.)
@@ -18873,11 +19306,12 @@ void DrawLaunch() {
         if (f >= 41.5f) {
             int c = static_cast<int>(f - 39 + 0.5f) % 320;
             int frame = c < 19 ? 0 : c < 74 ? c - 18 : c < 303 ? 55 : c - 247;
-            float lit = (std::min)(1.0f, (f - 42) / 5.0f);
-            if (launchOutAt >= 0) lit *= (std::max)(0.0f, 1 - FramesSince(launchOutAt) / 12);
+            float op = LaunchFadeIn(f - 43);
+            if (launchOutAt >= 0) op *= LaunchFade(FramesSince(launchOutAt));
             wchar_t name[16];
             swprintf_s(name, L"launch_%02d", frame);
-            if (Img* img = PackIcon(name)) Image(*img, 1040, 513.33f, 220, 200, powf((std::max)(0.0f, lit), 1 / 2.2f));
+            if (Img* img = PackIcon(name)) Image(*img, 1040, 513.33f, 220, 200, op);
+            LaunchCornerLogo(op);
         }
     } else if (PackIcon(L"load_00")) {
         // From the owner's local pack: their console's loading mark, as a
@@ -18921,8 +19355,18 @@ bool DebugGame(const std::wstring& name) {
     }
     if (name == L"ingame" && !games.empty()) {
         // The first game is running and in front: HOME brings the menu back.
+        // (A still of this is the game's black stand-in, the same picture as
+        // "launch"; HOME over a running game, "En uso", is the state "run".)
         runningId = launchId = games[0].id;
         launchAt = -100;
+        Push(Scr::Launch);
+        return true;
+    }
+    if (name == L"launchnow" && !games.empty()) {
+        // The launch screen from its first black frame, for --shotseq: its
+        // frame 0 is the first saved one (120 frames are drawn before it).
+        launchId = games[0].id;
+        launchAt = now + 120.0 / 60.0;
         Push(Scr::Launch);
         return true;
     }
@@ -19120,6 +19564,9 @@ bool DebugOverlays(const std::wstring& full) {
     } else if (name == L"dlg-close" && !games.empty()) {
         Ask(L"¿Quieres cerrar el programa suspendido?\nSe perderán los datos no guardados.", {L"Cancelar", L"Cerrar"});
         dlg.iconGame = games[0].id;
+    } else if (name == L"qpanel") {
+        if (S2()) OpenQuick(); // the quick settings, as HOME held on the home menu (second style only)
+        return true;
     } else if (name == L"dlg-power") {
         homeRow = 2;
         si = SysCount() - 1; // the power button: A opens NSW-Home's three-choice dialog
@@ -19235,6 +19682,87 @@ void CloseDialog(int result) {
     dlg.done = nullptr;
     if (done) done(result);
     Touch();
+}
+
+// The quick settings panel, measured on rec_1129b (frames60\02-52, f010315
+// on; 1080p pixels):
+//   opening: all there on the first frame, no motion; the focus outline on
+//            the second.
+//   panel:   columns 1196 to the right edge, full height, black at 86 %
+//            (the page's 31 becomes 4). The status bar stays over it, bright.
+//   row:     "Modo de espera", black, cell 1225-1858 x 184-293 (its outline
+//            181-296); power mark centred on 1287,237; wording from 1346.
+//   below:   "Modo avión" from 1260 (grey 124: not available, the switch
+//            off, right end 1823) on row 344; a 1 px rule (143) on row 396
+//            from 1236 to 1847; the note from 1257, lines on 427 and 468.
+//   closing: everything fades, 8 frames after the press:
+//            0.89 0.72 0.55 0.39 0.25 0.13 0.04 0 left (170.0 s + 54..61).
+// The two rows' wording is 1.16 times the note's (258 px for "Modo de espera").
+constexpr float kQuickRowSize = kDlgMainSize * 1.16f;
+bool QuickButton(Btn b);
+void DrawQuick() {
+    if (!quickPanel.open) return;
+    float left = 1;
+    if (quickPanel.closeAt >= 0) {
+        static const float fadeLeft[] = {1, 0.89f, 0.72f, 0.55f, 0.39f, 0.25f, 0.13f, 0.04f, 0};
+        float k = FramesSince(quickPanel.closeAt);
+        if (k >= 8) {
+            quickPanel.open = false;
+            return;
+        }
+        left = Lerp(fadeLeft, 9, (std::max)(0.0f, k + 1));
+    }
+    Touch();
+    hits.clear();
+    const float R = ScreenR();
+    auto X = [&](float px) { return R - (1920 - px) / 1.5f; };
+    PushLayer(left);
+    Rect(X(1196), 0, R - X(1196), H, rgb(0x000000, 0.86f));
+    {
+        // The panel is black in every theme: its status bar stays light.
+        const bool dark = cfg.dark;
+        cfg.dark = true;
+        statusLift = true;
+        DrawStatus();
+        statusLift = false;
+        cfg.dark = dark;
+    }
+    const float cx = X(1225), cy = Px(184), cw = Px(633), ch = Px(109);
+    Rect(cx, cy, cw, ch, rgb(0x000000));
+    if (quickPanel.closeAt < 0) {
+        // Mouse / touch: the row goes to sleep, anywhere else closes the panel.
+        AddHit(0, 0, ScreenR(), H, [] { QuickButton(Btn::B); });
+        AddHit(cx, cy, cw, ch, [] { QuickButton(Btn::A); });
+    }
+    SysIcon(6, X(1287), Px(237.5f), rgb(0xEBE9EA));
+    CapText(lang::Tr(L"Modo de espera"), X(1346), Px(239), Px(500), kQuickRowSize, rgb(0xEBE9EA));
+    if (FramesSince(quickPanel.openAt) >= 0.5f && quickPanel.closeAt < 0) Cursor(cx - Px(3), cy - Px(3), cw + Px(6), ch + Px(6), 6.0f);
+    CapText(lang::Tr(L"Modo avión"), X(1260), Px(343), Px(400), kQuickRowSize, rgb(0x7C7A7C));
+    DrawSwitch(X(1824), Px(344), false, 0.5f);
+    HRule(X(1236), X(1848), Px(396), rgb(0x8F8E91));
+    const std::vector<std::wstring> note =
+        WrapText(L"Esta función no está disponible con la consola conectada al televisor.", kDlgMainSize, Px(600));
+    float mid = Px(427);
+    for (auto& l : note) {
+        CapText(l, X(1257), mid, Px(600), kDlgMainSize, rgb(0xA7A5A8));
+        mid += Px(41);
+    }
+    PopLayer();
+}
+
+// A, B, HOME while the panel is up. True when it took the press.
+bool QuickButton(Btn b) {
+    if (!quickPanel.open) return false;
+    if (quickPanel.closeAt >= 0) return true;
+    if (b == Btn::A) {
+        quickPanel.open = false;
+        PlaySfx(Sfx::Sleep);
+        Push(Scr::Sleep);
+    } else if (b == Btn::B || b == Btn::Home) {
+        PlaySfx(Sfx::Back);
+        quickPanel.closeAt = NextFrame();
+    }
+    return true;
 }
 
 void DrawDialogClassic(float dt) {
@@ -21722,12 +22250,15 @@ void DrawScreen(Scr s, float dt) {
     }
 }
 
+bool QuickButton(Btn b);
+void DrawQuick();
 void OnButtonImpl(Btn b) {
     if (PcInput()) return;
     Touch();
     if (A11yButton(b)) return;
     if (EntryButton(b)) return;
     if (entry.open || trans.on) return;
+    if (QuickButton(b)) return;
     if (b == Btn::A) StartPress();
     if (dlg.open) {
         DialogButton(b);
@@ -21898,6 +22429,7 @@ void Draw(double t, float dt) {
         hits.clear(); // a dialog blocks everything under it
         DrawDialog(dt);
     }
+    DrawQuick();
     if (entry.open) {
         hits.clear();
         DrawEntry();
@@ -22049,6 +22581,10 @@ void SwitchFrame() {
 void OnHomePressed() {
     PointerAway(Btn::Home);
     if (A11yHome()) return; // the first of two presses, or the second: the zoom's
+    if (quickPanel.open) { // HOME closes the quick power panel, nothing else
+        QuickButton(Btn::B);
+        return;
+    }
     // Nothing to go back from yet; once the emulator's window is up, Home
     // takes the launch screen away (main.cpp, DropLaunchScreen).
     if (LaunchCovering()) {
@@ -22062,7 +22598,7 @@ void OnHomePressed() {
     dlg.open = false;
     entry.open = false;
     pressAt = -1;
-    flow.sheetAt = flow.leaveAt = flow.bareAt = flow.xAt = -1;
+    flow.sheetAt = flow.leaveAt = flow.bareAt = flow.xAt = flow.resumeAt = -1;
     if (cfg.menuStyle == 2 && stack.back() == Scr::Launch) flow.homeAt = now + 1.0 / 60.0; // back from the game
     else if (stack.size() > 1 || stack.back() != Scr::Home) fade = 1;
     stack = {Scr::Home};
@@ -22071,6 +22607,23 @@ void OnHomePressed() {
     for (int i = 0; i < static_cast<int>(games.size()) && i < 12; i++)
         if (games[i].id == runningId) gi = i;
     Touch();
+}
+
+bool MenuLeaving() {
+    return MenuGoing();
+}
+
+void OnResumed() {
+    if (cfg.menuStyle != 2) return;
+    flow.resumeAt = NextFrame();
+    flow.homeAt = -1;
+    Touch();
+}
+
+float ViewerShare() {
+    if (MenuGoing()) return 1 - Lerp(kResumeShare, 6, FramesSince(flow.resumeAt));
+    if (flow.homeAt >= 0) return 1 - Lerp(kBackShare, 12, FramesSince(flow.homeAt));
+    return -1;
 }
 
 // The game's first picture is about to be shown: the loading mark fades out

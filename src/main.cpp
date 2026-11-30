@@ -1386,8 +1386,10 @@ void ViewerUpdate() {
         viewSource = game;
         viewFresh = true;
     }
+    // The menu times its own comings and goings over the game (ui::ViewerShare).
     const float step = static_cast<float>(dt / kViewFadeMs);
-    if (viewOn) viewOpacity = (std::min)(1.0f, viewOpacity + step);
+    if (const float share = ui::ViewerShare(); share >= 0) viewOpacity = share;
+    else if (viewOn) viewOpacity = (std::min)(1.0f, viewOpacity + step);
     else viewOpacity = (std::max)(0.0f, viewOpacity - step);
 
     DWM_THUMBNAIL_PROPERTIES p = {};
@@ -2786,8 +2788,9 @@ void ViewerShowMenu(bool userAsked) {
 void ViewerResume() {
     Log(L"resume");
     const bool take = OursHasFocus();
-    windowVisible = false; // the menu stops drawing; the picture fades in over its last frame
+    windowVisible = false; // the menu stops drawing (once it has gone, ui::MenuLeaving); the picture fades in over it
     ViewShow(true);
+    ui::OnResumed();
     if (emuDlg.wnd) { // a dialog of the emulator's is still waiting for its answer
         emuDlg.shown = false;
         emuDlg.since = GetTickCount64();
@@ -4018,6 +4021,10 @@ void ResumeGame() {
     if (take) SetForegroundWindow(g);
 }
 
+bool ViewerOn() {
+    return viewing && viewThumb;
+}
+
 bool LaunchCovering() {
     return gameProc && !menuHiddenForGame;
 }
@@ -4797,6 +4804,8 @@ static void RunStep(std::wstring what) {
         ui::OnWheel(d);
     } else if (what == L"HOME") {
         ui::OnHomePressed(); // the HOME button, e.g. to come back from a running game
+    } else if (what == L"RESUME") {
+        ui::OnResumed(); // the running game resumed from the menu (the menu's part of ViewerResume)
     } else if (what == L"RUN" && !games.empty()) {
         runningId = games[0].id; // a game is running (suspended) without the launch sequence
     } else if (what == L"EXIT" && !runningId.empty()) {
@@ -4825,7 +4834,7 @@ static void RunStep(std::wstring what) {
 // Debug: render an animation offscreen, one PNG per frame at 60 frames a
 // second, to lay the menu's motion next to a capture of the console's.
 // `script` is a comma-separated list of <step>@<frame>, e.g. "A@0,RIGHT@40,A@90,B@200".
-// Steps: A B X Y UP DOWN LEFT RIGHT PLUS MINUS L R, plus HOME, RUN and EXIT (see RunStep),
+// Steps: A B X Y UP DOWN LEFT RIGHT PLUS MINUS L R, plus HOME, RESUME, RUN and EXIT (see RunStep),
 // STATE (--log: the menu's state, ui::DebugState) and NOCLOSE (the game ignores a close).
 // PAD:<pad>:<button> holds a made-up pad's own button (pads::DebugFake; -1 lets go).
 // A direction followed by '+' (LEFT+@24) arrives as a repeat of a held key.
@@ -5450,7 +5459,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     while (!quit) {
         bool foreground = windowVisible && GetForegroundWindow() == hwnd;
-        bool render = windowVisible && !IsIconic(hwnd) && (foreground || ui::Animating() || paintWanted);
+        // (A resumed game's menu is still drawn while it goes from over the picture.)
+        bool render = (windowVisible || (viewing && ui::MenuLeaving())) && !IsIconic(hwnd) && (foreground || ui::Animating() || paintWanted);
         // Rendering blocks on vsync, so an active menu needs no extra wait.
         // Hidden behind a game it wakes 10 times a second for the Guide
         // button and the emulator window; otherwise it idles.
@@ -5487,6 +5497,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             last = now;
             ui::Draw(static_cast<double>(now.QuadPart - start.QuadPart) / freq.QuadPart, (std::min)(dt, 0.1f));
             if (gfx::End()) paintWanted = false;
+            // The game's picture goes with the frame just drawn when the menu
+            // times its fade (ui::ViewerShare), not one frame behind it.
+            if (viewing && ui::ViewerShare() >= 0) ViewerUpdate();
             // The interface can change under a pointer that stays still (the
             // page scrolls, another screen comes up): no mouse message tells
             // of it, so the hand is settled again after every frame drawn.
