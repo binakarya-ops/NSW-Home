@@ -197,7 +197,8 @@ for s in 1 2; do
     expect "style $s: a group made by mouse" "$(q "[(g['name'], [name(i) for i in g['members']]) for g in c.get('groups', [])]")" "[('Raton', ['alpha'])]"
     seed "{'menuStyle': $s, 'allSort': 0}"
     if [ $s = 2 ]; then
-        run all 140 "MCLICK:1150:110@70,DOWN@90,DOWN@95,A@105"
+        # (the click leaves the menu in pointer mode: the first DOWN only brings the focus back)
+        run all 140 "MCLICK:1150:110@70,DOWN@85,DOWN@90,DOWN@95,A@105"
     else
         run all 60 "MCLICK:1180:68@10,DOWN@20,DOWN@25,A@35"
     fi

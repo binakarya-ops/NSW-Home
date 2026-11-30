@@ -3506,6 +3506,8 @@ void PollPads() {
 }
 
 bool handShown = false;   // the pointer is the hand (ui::MouseWantsHand)
+bool mouseTracked = false; // WM_MOUSELEAVE asked for (TrackMouseEvent)
+bool ownPointer = false;   // the menu draws its own pointer: the system's is hidden over it
 bool swallowChar = false; // the next character message belongs to the key that opened the text box
 
 void OnKey(WPARAM vk, bool autoRepeat) {
@@ -3610,9 +3612,15 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         gfx::ToDesign(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)), x, y);
         if (msg == WM_LBUTTONDOWN) sfxPress++;
         if (msg == WM_LBUTTONDOWN) SetCapture(h); // a drag that leaves the window still comes back to end
+        if (!mouseTracked) { // so that the menu's own pointer goes when the mouse leaves
+            TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, h, 0};
+            mouseTracked = TrackMouseEvent(&tme) != FALSE;
+        }
+        // Never smaller than the system's pointer at this DPI (32 px at 96).
+        ui::SetPointerFloor(32.0f * static_cast<float>(GetDpiForWindow(h)) / 96.0f);
         ui::OnMouse(x, y, msg == WM_LBUTTONDOWN);
         // WM_SETCURSOR came before this move was known: the hand begins and ends here.
-        if (const bool hand = ui::MouseWantsHand(); hand != handShown) {
+        if (const bool hand = ui::MouseWantsHand() && !ui::DrawsPointer(); hand != handShown) {
             handShown = hand;
             if (hand) SetCursor(LoadCursorW(nullptr, IDC_HAND));
             else if (!fullscreen || ui::MouseActive()) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -3636,7 +3644,16 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         sfxPress++;
         ui::OnWheel(static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA);
         return 0;
+    case WM_MOUSELEAVE:
+        mouseTracked = false;
+        ui::OnMouseLeave();
+        return 0;
     case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && ui::DrawsPointer()) { // the menu draws its own
+            handShown = false;
+            SetCursor(nullptr);
+            return TRUE;
+        }
         if (LOWORD(lp) == HTCLIENT && ui::MouseWantsHand()) { // over text a click copies
             handShown = true;
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -4765,6 +4782,11 @@ static void RunStep(std::wstring what) {
         ui::OnMouse(x, y, true);
     } else if (swscanf_s(what.c_str(), L"MMOVE:%f:%f", &x, &y) == 2) {
         ui::OnMouse(x, y, false);
+    } else if (swscanf_s(what.c_str(), L"PMOVE:%f:%f", &x, &y) == 2) {
+        gfx::ToDesign(static_cast<int>(x), static_cast<int>(y), x, y); // (as PCLICK)
+        ui::OnMouse(x, y, false);
+    } else if (what == L"MLEAVE") {
+        ui::OnMouseLeave();
     } else if (swscanf_s(what.c_str(), L"MUP:%f:%f", &x, &y) == 2) {
         ui::OnMouseUp(x, y);
     } else if (swscanf_s(what.c_str(), L"MCLICK:%f:%f", &x, &y) == 2) {
@@ -4824,6 +4846,7 @@ static void RunStep(std::wstring what) {
 //   MDOWN:x:y  the left button pressed there     MMOVE:x:y  the pointer moved there
 //   MUP:x:y    the button let go there            MCLICK:x:y press and release in place
 //   PCLICK:px:py  MCLICK at a pixel of the picture (the window's mouse mapping)
+//   PMOVE:px:py   MMOVE to a pixel of the picture    MLEAVE  the pointer left the window
 //   WHEEL:d    the wheel turned d notches (positive: away from the user, up the list)
 //   MDRAG:x0:y0:x1:y1:n[:hold]  press at x0,y0 on the step's frame, move evenly to
 //              x1,y1 over the next n frames, stay still `hold` frames (default 0:
@@ -5480,13 +5503,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             // The interface can change under a pointer that stays still (the
             // page scrolls, another screen comes up): no mouse message tells
             // of it, so the hand is settled again after every frame drawn.
-            if (const bool hand = ui::MouseWantsHand(); hand != handShown) {
+            // So is the menu's own pointer, when the style changes under it.
+            const bool own = ui::DrawsPointer();
+            if (const bool hand = ui::MouseWantsHand() && !own; hand != handShown || own != ownPointer) {
                 handShown = hand;
+                ownPointer = own;
                 POINT pt;
                 RECT client;
                 if (GetCursorPos(&pt) && WindowFromPoint(pt) == hwnd && GetClientRect(hwnd, &client) &&
                     ScreenToClient(hwnd, &pt) && PtInRect(&client, pt)) // elsewhere the pointer is not ours to set
-                    SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
+                    SetCursor(own ? nullptr : LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
             }
             if (gameProc && GetTickCount64() - t0 > 300)
                 Log(L"slow pass: messages %llu ms, pads %llu ms, emulator window %llu ms, drawing %llu ms", t1 - t0, t2 - t1,
