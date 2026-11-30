@@ -1116,9 +1116,113 @@ std::string DefaultEmuShown() {
 
 // ---- shared pieces --------------------------------------------------------
 
+void S1BarIcon(int index, float cx, float cy, Color c, Color disc);
+
+// The second console's pictures for its bar buttons, which its page headers
+// and "who will use" prompts repeat in the text colour (walkthrough.mp4:
+// Album 222 s, System Settings 137 s, Controllers 83 s, virtual game cards
+// 192 s, the News prompt 229 s). Measured on the bar (2.025 px a unit, the
+// owner's pack) and on the headers (1.725 px a unit); both give the same
+// shapes. False for the kinds it has no picture for.
+bool S2Picture(int kind, float cx, float cy, Color c) {
+    const auto corner = [&](float x, float y, float sw) { Circle(x, y, sw / 2, c); };
+    switch (kind) {
+    case 1: { // News: a page with three lines of text, rolled up into a tab at its lower left
+        const float sw = 2.2f;
+        RRectStroke(cx - 5.3f, cy - 12, 17.5f, 23.5f, 1.5f, c, sw);
+        Line(cx - 12.2f, cy - 0.25f, cx - 5.3f, cy - 0.25f, c, sw);
+        corner(cx - 12.2f, cy - 0.25f, sw);
+        Line(cx - 12.2f, cy - 0.25f, cx - 12.2f, cy + 8.5f, c, sw);
+        Arc(cx - 9.2f, cy + 8.5f, 3, 90, 180, c, sw);
+        Line(cx - 9.2f, cy + 11.5f, cx - 5.3f, cy + 11.5f, c, sw);
+        for (float y : {-5.2f, -0.25f, 5.7f}) Rect(cx - 1.5f, cy + y - 1, 9.9f, 2, c);
+        return true;
+    }
+    case 2: { // Nintendo eShop: an outlined bag, wider at the bottom, the handle's ends through its top
+        const float sw = 2.4f;
+        Line(cx - 4.45f, cy - 2.2f, cx - 4.45f, cy - 11, c, 2.1f);
+        Arc(cx - 2.35f, cy - 11, 2.1f, 180, 270, c, 2.1f);
+        Line(cx - 2.35f, cy - 13.1f, cx + 2.35f, cy - 13.1f, c, 2.1f);
+        Arc(cx + 2.35f, cy - 11, 2.1f, 270, 360, c, 2.1f);
+        Line(cx + 4.45f, cy - 11, cx + 4.45f, cy - 2.2f, c, 2.1f);
+        const float x[4] = {cx - 11.1f, cx + 11.1f, cx + 12.1f, cx - 12.1f}, y[4] = {cy - 6.7f, cy - 6.7f, cy + 10.35f, cy + 10.35f};
+        for (int i = 0; i < 4; i++) {
+            Line(x[i], y[i], x[(i + 1) % 4], y[(i + 1) % 4], c, sw);
+            corner(x[i], y[i], sw);
+        }
+        return true;
+    }
+    case 3: { // Album: a frame, and inside it a line rising from its foot over a tall and a low hump
+        const float sw = 2.3f;
+        RRectStroke(cx - 13.2f, cy - 8.95f, 26.4f, 17.9f, 1.2f, c, sw);
+        Line(cx - 6.8f, cy + 8.95f, cx - 6.8f, cy + 0.3f, c, sw);
+        Arc(cx - 3.05f, cy + 0.3f, 3.75f, 180, 360, c, sw);
+        Line(cx + 0.7f, cy + 0.3f, cx + 0.7f, cy + 3, c, sw);
+        Arc(cx + 3.75f, cy + 3, 3.05f, 180, 360, c, sw);
+        Line(cx + 6.8f, cy + 3, cx + 6.8f, cy + 8.95f, c, sw);
+        return true;
+    }
+    case 4: { // Controllers: one controller lying at 45 degrees, flat side up, stick at the lower end
+        const float sw = 2.4f, x0 = cx - 14.6f, x1 = cx + 15.1f, y0 = cy - 4.3f, y1 = cy + 8.2f, rt = 1.5f, rb = 5.5f;
+        PushRotate(-45, cx, cy);
+        Line(x0 + rt, y0, x1 - rt, y0, c, sw);
+        Arc(x1 - rt, y0 + rt, rt, 270, 360, c, sw);
+        Line(x1, y0 + rt, x1, y1 - rb, c, sw);
+        Arc(x1 - rb, y1 - rb, rb, 0, 90, c, sw);
+        Line(x1 - rb, y1, x0 + rb, y1, c, sw);
+        Arc(x0 + rb, y1 - rb, rb, 90, 180, c, sw);
+        Line(x0, y1 - rb, x0, y0 + rt, c, sw);
+        Arc(x0 + rt, y0 + rt, rt, 180, 270, c, sw);
+        Circle(cx - 5.2f, cy + 1.7f, 2.7f, c);
+        for (int i = 0; i < 4; i++)
+            Circle(cx + 5.4f + (i == 1 ? 2.7f : i == 3 ? -2.7f : 0.0f), cy + 1.7f + (i == 0 ? -2.95f : i == 2 ? 2.95f : 0.0f), 1.25f, c);
+        PopTransform();
+        return true;
+    }
+    case 5: // System Settings: a thin ring with eight straight rays touching it
+        CircleStroke(cx, cy, 8.35f, c, 2.5f);
+        for (int i = 0; i < 8; i++) {
+            const float a = i * 0.7853982f, ca = cosf(a), sa = sinf(a);
+            Line(cx + ca * 9.0f, cy + sa * 9.0f, cx + ca * 13.85f, cy + sa * 13.85f, c, 2.5f);
+        }
+        return true;
+    case 9: // GameChat: a square with sharp corners round a thick C
+        RRectStroke(cx - 11.6f, cy - 11.6f, 23.2f, 23.2f, 0.8f, c, 2.4f);
+        Arc(cx, cy + 0.25f, 4.95f, 45, 315, c, 2.9f);
+        return true;
+    case 10: { // GameShare: an open tray, three waves falling into it
+        const float sw = 2.4f;
+        for (int s = -1; s <= 1; s += 2) {
+            Line(cx + s * 9.4f, cy - 6.7f, cx + s * 13.1f, cy - 6.7f, c, sw);
+            corner(cx + s * 13.1f, cy - 6.7f, sw);
+            Line(cx + s * 13.1f, cy - 6.7f, cx + s * 13.1f, cy + 8.9f, c, sw);
+        }
+        Arc(cx - 11.6f, cy + 8.9f, 1.5f, 90, 180, c, sw);
+        Arc(cx + 11.6f, cy + 8.9f, 1.5f, 0, 90, c, sw);
+        Line(cx - 11.6f, cy + 10.4f, cx + 11.6f, cy + 10.4f, c, sw);
+        const float r[3] = {9.9f, 14.9f, 19.8f}, half[3] = {33, 25.4f, 22};
+        for (int i = 0; i < 3; i++) Arc(cx, cy - 19.8f, r[i], 90 - half[i], 90 + half[i], c, 2.2f);
+        return true;
+    }
+    case 11: // virtual game cards: an upright card with a small arrowhead pointing down near its foot
+        RRectStroke(cx - 9.15f, cy - 11.85f, 18.3f, 23.2f, 1.5f, c, 2.5f);
+        Triangle(cx - 4, cy + 5.7f, cx + 4, cy + 5.7f, cx, cy + 9.6f, c);
+        return true;
+    }
+    return false;
+}
+
 // kind: 0 online, 1 news, 2 shop, 3 album, 4 controllers, 5 settings,
 //       6 power, 7 user, 8 all software
 void SysIcon(int kind, float cx, float cy, Color c) {
+    if (S2() && S2Picture(kind, cx, cy, c)) return;
+    if (!S2() && kind >= 1 && kind <= 6 && kind != 4) {
+        // The first console's pages repeat its bar's pictures (the bar's are a little larger).
+        PushScale(0.85f, cx, cy);
+        S1BarIcon(kind, cx, cy, c, Th().bg);
+        PopTransform();
+        return;
+    }
     switch (kind) {
     case 0:
         CircleStroke(cx, cy, 13, c, 2.4f);
@@ -1386,6 +1490,33 @@ float DrawHints(const std::vector<Hint>& hints, float a, bool clickable) {
     return DrawHints(hints, a, clickable, ScreenL() + 40);
 }
 
+// The second console's footer mark drawn (no local pack), in the box the pack's
+// picture fills (46, 654, 68 x 54); `ground` shows through the buttons.
+void S2PadMark(Color ground) {
+    const Color ink = Th().text;
+    // Player lights as on the capture: the lit one is another green in each theme,
+    // and larger than the others (8 units to 6.67, 10.67 apart).
+    for (int i = 0; i < 4; i++) {
+        const float s = i == 0 ? 8.0f : 6.67f;
+        Rect(54.7f - s / 2, 663.7f + i * 10.67f - s / 2, s, s,
+             rgb(cfg.dark ? (i == 0 ? 0x82ED0D : 0x616161) : (i == 0 ? 0x12C007 : 0xB4B1B5)));
+    }
+    // The pair of controllers, measured on the owner's pack picture: rounded
+    // outside, straight where they meet; the left one's stick above its four
+    // buttons, the right one's below.
+    RRect(67.3f, 657.6f, 16.7f, 44.7f, 8, ink);
+    Rect(75.7f, 657.6f, 8.3f, 44.7f, ink);
+    RRect(92.0f, 657.6f, 16.7f, 44.7f, 8, ink);
+    Rect(92.0f, 657.6f, 8.3f, 44.7f, ink);
+    Circle(75.7f, 669.9f, 3.6f, ground);
+    Circle(100.35f, 685.0f, 3.6f, ground);
+    for (int i = 0; i < 4; i++) {
+        const float dx = i == 1 ? 4.0f : i == 3 ? -4.0f : 0.0f, dy = i == 0 ? -4.0f : i == 2 ? 4.0f : 0.0f;
+        Circle(75.65f + dx, 683.0f + dy, 1.5f, ground);
+        Circle(100.3f + dx, 671.4f + dy, 1.5f, ground);
+    }
+}
+
 void Footer(const std::vector<Hint>& hints, bool line = true) {
     Theme T = Th();
     if (S2()) {
@@ -1408,13 +1539,7 @@ void Footer(const std::vector<Hint>& hints, bool line = true) {
             Image(*pad, 46 + ScreenL(), 654, 68, 54);
         } else {
             Shifted corner(ScreenL());
-            // Player lights as on the capture: the lit one is another green in each theme.
-            for (int i = 0; i < 4; i++)
-                Rect(51, 661 + i * 10.0f, 6, 6, rgb(cfg.dark ? (i == 0 ? 0x82ED0D : 0x616161) : (i == 0 ? 0x12C007 : 0xB4B1B5)));
-            RRect(67, 660, 19, 42, 8, T.text);
-            RRect(90, 660, 19, 42, 8, T.text);
-            Circle(76.5f, 672, 3, T.bg);
-            Circle(99.5f, 690, 3, T.bg);
+            S2PadMark(T.bg);
         }
         // (As far left as the controller pair's right edge and a gap.)
         footLeft = 1e9f; // (the leftmost of both, while they cross-fade)
@@ -4092,8 +4217,9 @@ void DrawHome(float dt) {
         Color ic = sys[i].color ? rgb(sys[i].color) : T.icon;
         if (s2 && !cfg.dark) {
             // The drawn pictures (no local pack) in the light theme: the console's
-            // are deeper there (w5: chat, shop, album and share).
-            static const uint32_t light[10] = {0, 0xE68119, 0, 0xDB3B2E, 0x3368DA, 0x1AA5B2, 0, 0, 0, 0};
+            // are deeper there (w5: chat, shop, album and share), and News a
+            // yellower green (the pack's light picture).
+            static const uint32_t light[10] = {0, 0xE68119, 0x41A400, 0xDB3B2E, 0x3368DA, 0x1AA5B2, 0, 0, 0, 0};
             if (sys[i].index < 10 && light[sys[i].index]) ic = rgb(light[sys[i].index]);
         }
         if (s2) {
@@ -6490,9 +6616,9 @@ void DrawOptionsPanel(ListPage& p, float dt) {
     if (Img* pad = PackIcon(cfg.dark ? L"pad_d" : L"pad_l")) {
         Image(*pad, 120.67f, 654, 68, 54);
     } else {
-        for (int i = 0; i < 4; i++) Rect(125.67f, 661 + i * 10.0f, 6, 6, rgb(cfg.dark ? (i == 0 ? 0x82ED0D : 0x616161) : (i == 0 ? 0x12C007 : 0xB4B1B5)));
-        RRect(141.67f, 660, 19, 42, 8, T.text);
-        RRect(164.67f, 660, 19, 42, 8, T.text);
+        PushOffset(74.67f, 0);
+        S2PadMark(cfg.dark ? rgb(0x2E2E2E) : rgb(0xE0DDE1)); // the panel's ground
+        PopTransform();
     }
     size_t firstHit = hits.size();
     // (DrawHints keeps to the screen's right edge; the panel stays centred.)
@@ -16089,16 +16215,37 @@ void ViewerButton(Btn b) {
 
 // ---- controllers, user, launch, sleep -------------------------------------
 
-// A game controller as plain shapes, centred on (cx, cy), about 78 x 52.
+// The console's picture of its Pro Controller (every pad that is not a Joy-Con
+// is one to the emulators), centred on (cx, cy), about 84 x 66: a body with a
+// grip leaning out under each end, the left stick high, the cross low on the
+// left, the four buttons high and the right stick low on the right. Measured on
+// the Controllers page (walkthrough.mp4 83.25 s, 1.5 px a unit).
 void PadPicture(float cx, float cy, Color body, Color edge, Color mark) {
-    RRect(cx - 39, cy - 26, 78, 52, 20, body);
-    RRectStroke(cx - 39, cy - 26, 78, 52, 20, edge, 1.6f);
-    Rect(cx - 27, cy - 3.5f, 16, 3, mark);
-    Rect(cx - 20.5f, cy - 10, 3, 16, mark);
-    Circle(cx + 22, cy - 8, 3.4f, mark);
-    Circle(cx + 14, cy + 2, 3.4f, mark);
-    Circle(cx + 4, cy + 10, 5.0f, mark);
-    Circle(cx - 6, cy - 12, 5.0f, mark);
+    // Each part drawn a stroke wider in the outline colour first, then filled,
+    // so that the outline runs round the parts' union. The grips are a lighter
+    // grey than the body, from a slant across the body's ends down.
+    // Each grip runs from the shoulder (its top end) down and out at 10 degrees.
+    const Color grip = mix(body, rgb(0xFFFFFF), 0.08f);
+    for (int pass = 0; pass < 2; pass++) {
+        const float o = pass ? 0.0f : 1.3f;
+        for (int s = -1; s <= 1; s += 2) {
+            PushRotate(-10.0f * s, cx + 29.85f * s, cy + 3);
+            RRect(cx + 29.85f * s - 6.75f - o, cy - 27.5f - o, 13.5f + 2 * o, 61 + 2 * o, 6.75f + o, pass ? grip : edge);
+            PopTransform();
+        }
+        RRect(cx - 31 - o, cy - 27 - o, 62 + 2 * o, 42 + 2 * o, 12 + o, pass ? body : edge);
+    }
+    for (int s = -1; s <= 1; s += 2) { // the shoulders stay the body's grey down to the slant
+        Triangle(cx + 19.5f * s, cy - 26.6f, cx + 30 * s, cy - 26.6f, cx + 35.8f * s, cy - 3, body);
+        Triangle(cx + 19.5f * s, cy - 26.6f, cx + 35.8f * s, cy - 3, cx + 22 * s, cy + 15, body);
+    }
+    Circle(cx - 22.7f, cy - 9, 4.3f, mark); // left stick
+    Circle(cx + 9.7f, cy + 4.3f, 4.3f, mark); // right stick
+    Rect(cx - 18.4f, cy + 0.9f, 11.4f, 4, mark); // the cross
+    Rect(cx - 14.7f, cy - 2.8f, 4, 11.4f, mark);
+    for (int i = 0; i < 4; i++) // the four buttons
+        Circle(cx + 20.7f + (i == 1 ? 5.65f : i == 3 ? -5.65f : 0.0f), cy - 9 + (i == 0 ? -5.3f : i == 2 ? 5.3f : 0.0f), 2.65f,
+               mark);
 }
 
 // ---- controllers: the page, the order screen, test states -------------------
@@ -16170,21 +16317,36 @@ void KeyboardPicture(float cx, float cy, Color body, Color edge) {
     Line(mx + 15, ky + 4, mx + 15, ky + 22, edge, 1.6f);
 }
 
-// Each kind of pad as plain shapes of its own outline (no console artwork).
+// Each kind of pad as drawn shapes (the pack's pictures, where there are any, are drawn instead by the caller).
 void PadShape(pads::Kind kind, float cx, float cy, Color body, Color edge) {
-    const auto half = [&](float x, bool left) { // one upright Joy-Con, 30 x 72
-        RRect(x, cy - 36, 30, 72, 13, body);
-        RRectStroke(x, cy - 36, 30, 72, 13, edge, 1.6f);
-        Circle(x + 15, cy + (left ? -14.0f : 12.0f), 5.5f, edge);
-        for (int i = 0; i < 4; i++)
-            Circle(x + 15 + (i == 0 ? -6.0f : i == 1 ? 6.0f : 0.0f), cy + (left ? 12.0f : -14.0f) + (i == 2 ? -6.0f : i == 3 ? 6.0f : 0.0f),
-                   2.3f, edge);
-    };
     switch (kind) {
-    case pads::Kind::JoyConPair:
-        half(cx - 35, true);
-        half(cx + 5, false);
+    case pads::Kind::JoyConPair: {
+        // The console's picture of the pair (Controllers page, walkthrough.mp4 83.25 s):
+        // round outside, straight inside, a coloured rail standing along each inner
+        // side; the left one's minus and stick ring above its buttons, the right
+        // one's plus and buttons above its stick ring.
+        for (int pass = 0; pass < 2; pass++) {
+            const Color c = pass ? body : edge;
+            const float o = pass ? 0.0f : 0.9f;
+            RRect(cx - 32.7f - o, cy - 36.3f - o, 24 + 2 * o, 73 + 2 * o, 13 + o, c);
+            Rect(cx - 20 - o, cy - 36.3f - o, 11.3f + 2 * o, 73 + 2 * o, c);
+            RRect(cx + 11.3f - o, cy - 36.3f - o, 26 + 2 * o, 73 + 2 * o, 13 + o, c);
+            Rect(cx + 11.3f - o, cy - 36.3f - o, 13 + 2 * o, 73 + 2 * o, c);
+        }
+        Rect(cx - 8, cy - 31.7f, 5.33f, 63.4f, rgb(0x8BC8CF));
+        Rect(cx + 6.67f, cy - 31.7f, 4.66f, 63.4f, rgb(0xEF805A));
+        Rect(cx - 20, cy - 28.7f, 8, 2, edge);                       // minus
+        Rect(cx + 14.7f, cy - 28.7f, 7.3f, 2, edge);                 // plus
+        Rect(cx + 17.35f, cy - 31.35f, 2, 7.3f, edge);
+        CircleStroke(cx - 21.3f, cy - 14.3f, 5.7f, rgb(0x8BC8CF), 2); // the sticks
+        CircleStroke(cx + 24.3f, cy + 8.5f, 6.0f, rgb(0xEF805A), 2);
+        for (int i = 0; i < 4; i++) {
+            const float dx = i == 1 ? 1.0f : i == 3 ? -1.0f : 0.0f, dy = i == 0 ? -1.0f : i == 2 ? 1.0f : 0.0f;
+            Circle(cx - 21.3f + dx * 5.6f, cy + 5.6f + dy * 5.4f, 2.0f, edge);
+            Circle(cx + 23.8f + dx * 5.7f, cy - 11 + dy * 6.0f, 2.3f, edge);
+        }
         break;
+    }
     case pads::Kind::JoyConL:
     case pads::Kind::JoyConR:
         // Held sideways.
@@ -16199,7 +16361,7 @@ void PadShape(pads::Kind kind, float cx, float cy, Color body, Color edge) {
         KeyboardPicture(cx + 10, cy, body, edge);
         PopTransform();
         break;
-    default: PadPicture(cx, cy, body, edge, edge); break;
+    default: PadPicture(cx, cy, body, edge, Th().text); break; // sticks and buttons near white (D8D5D9)
     }
 }
 
@@ -16548,7 +16710,13 @@ void DrawPadsS2() {
         if (p.kind == pads::Kind::Keyboard || shown >= 4) continue;
         float cx = 199.33f + shown * 152.0f;
         PadLights(cx, 463.33f, p.player);
-        PadShape(p.kind, cx, 523.0f, body, edge);
+        // The console's own pictures when the local pack has them (tools\make_icon_pack.py
+        // --pads, dark theme only): the Joy-Con pair, or the Pro Controller for any pad
+        // the emulators see as one. A single Joy-Con held sideways is in no capture.
+        const bool single = p.kind == pads::Kind::JoyConL || p.kind == pads::Kind::JoyConR;
+        Img* pic = cfg.dark && !single ? PackIcon(p.kind == pads::Kind::JoyConPair ? L"pads_jc_d" : L"pads_pro_d") : nullptr;
+        if (pic) Image(*pic, Snap(cx - 50), Snap(483), 100, 80);
+        else PadShape(p.kind, cx, 523.0f, body, edge);
         if (p.battery >= 0 && p.battery2 >= 0) {
             PadBattery(cx - Px(35), Px(885.5f), p.battery, p.charging); // marks 70 px apart
             PadBattery(cx + Px(35), Px(885.5f), p.battery2, p.charging);
