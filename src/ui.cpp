@@ -472,11 +472,45 @@ struct Hit {
     int scroll = -1;  // a list that a press here can drag (an index into `scrollers`, see the mouse block below)
     bool bar = false; // that list's scroll bar
     bool hand = false; // text the mouse can copy: the pointer over it is the hand
+    bool plain = false; // no tint under the pointer (see HitPlain)
+    float hx = 0, hy = 0, hw = 0, hh = 0, hr = 0; // the shape the pointer tints (see HitShape)
 };
 std::vector<Hit> hits;
 
+// What the next AddHit shows under the second console's pointer: by default
+// its own box with the corners of a list row; HitShape gives it a radius
+// (half its side: a disc) or another box, HitPlain nothing at all.
+struct NextHit {
+    bool plain = false, box = false;
+    float r = -1, x = 0, y = 0, w = 0, h = 0;
+} nextHit;
+void HitShape(float r) {
+    nextHit.r = r;
+}
+void HitShape(float x, float y, float w, float h, float r) {
+    nextHit.box = true;
+    nextHit.x = x;
+    nextHit.y = y;
+    nextHit.w = w;
+    nextHit.h = h;
+    nextHit.r = r;
+}
+void HitPlain() {
+    nextHit.plain = true;
+}
+void HoverTint(const Hit& h); // (the pointer section)
+
 void AddHit(float x, float y, float w, float h, std::function<void()> click) {
     hits.push_back({x, y, w, h, std::move(click)});
+    Hit& it = hits.back();
+    it.plain = nextHit.plain;
+    it.hx = nextHit.box ? nextHit.x : x;
+    it.hy = nextHit.box ? nextHit.y : y;
+    it.hw = nextHit.box ? nextHit.w : w;
+    it.hh = nextHit.box ? nextHit.h : h;
+    it.hr = nextHit.r >= 0 ? nextHit.r : 16.0f / 3; // (8 px: rec_1129b 25:05, a row of the controllers page)
+    nextHit = NextHit();
+    HoverTint(it);
 }
 
 void Touch() {
@@ -742,6 +776,7 @@ void CodeText(const std::wstring& line, const std::wstring& code, float x, float
     const float tx = align == Center ? x + (w - tw) / 2 : align == Right ? x + w - tw : x;
     const float y0 = (std::max)(top, y + (h - th) / 2), y1 = (std::min)(bottom, y + (h + th) / 2);
     if (y1 <= y0) return;
+    HitPlain();
     AddHit(tx - 3, y0, tw + 6, y1 - y0, [code] {
         if (!CopyToClipboard(code)) return;
         copiedCode = code;
@@ -1324,6 +1359,7 @@ float DrawHints(const std::vector<Hint>& hints, float a, bool clickable, float l
         }
         if (clickable) {
             Btn b = it->btn;
+            HitPlain(); // (no tint under the pointer: rec_1129b 25:04)
             AddHit(left - 6, 658, tw + 46, 46, [b] { OnButtonImpl(b); });
         }
         x = left + 11.5f - Px(61.5f);
@@ -1334,6 +1370,10 @@ float DrawHints(const std::vector<Hint>& hints, float a, bool clickable) {
     footLeft = 1e9f;
     return DrawHints(hints, a, clickable, ScreenL() + 40);
 }
+
+// Below 1: the second console's hints drawn that faint and not to be clicked
+// (HOME in pointer mode).
+float hintDim = 1;
 
 void Footer(const std::vector<Hint>& hints, bool line = true) {
     Theme T = Th();
@@ -1368,7 +1408,9 @@ void Footer(const std::vector<Hint>& hints, bool line = true) {
         // (As far left as the controller pair's right edge and a gap.)
         footLeft = 1e9f; // (the leftmost of both, while they cross-fade)
         if (crossfade) DrawHints(fadingHints, 1 - p, false, ScreenL() + 130);
-        DrawHints(hints, crossfade ? p : 1.0f, true, ScreenL() + 130);
+        if (hintDim < 1) PushLayer(hintDim); // (as one: the disc's letter stays the ground's colour)
+        DrawHints(hints, crossfade ? p : 1.0f, hintDim >= 1, ScreenL() + 130);
+        if (hintDim < 1) PopLayer();
         shownHints = hints;
         shownLine = line;
         return;
@@ -1739,6 +1781,174 @@ void OnScreenSwitched() {
     fadingHints = shownHints;
     fadingLine = shownLine;
     hintFadeAt = now;
+}
+
+// ---- the pointer --------------------------------------------------------------
+// The second console with a mouse (rec_1129b_fixed.mkv: 32:31-32:47 on HOME,
+// 25:04-25:09 on the controllers page, 32:00 on the eShop's user sheet, light
+// theme) is in pointer mode: no focus anywhere (no ring, no focus fill, no
+// title over the game row nor name under the users), and HOME's footer is a
+// dimmed "Confirmar" alone; elsewhere the footer stays. What the pointer is
+// over takes a pale blue tint, at once (no fade), deeper while the button is
+// held. A button or a direction brings the focus back where it was (that
+// first press does nothing else) and puts the pointer away.
+// Measured, per frame (frame 0 = the first that differs):
+//  - into pointer mode: the label and footer change on frame 0, the ring
+//    fades as when a dialog takes it (100 %, about half, gone);
+//  - out: ring, label and footer are back in full on frame 0.
+// A small slide of the mouse shows the pointer without taking the focus away
+// (32:53.6: it moved some 6 px, the ring stayed): the mode starts past
+// kPointerSlop units of travel, or on a click.
+struct Pointer {
+    bool shown = false; // drawn: the mouse is over the window and has moved since the last button
+    bool mode = false;  // pointer mode
+    bool fresh = false; // the mode began since the last frame
+    float travel = 0;   // units moved since it showed
+    float floorPx = 0;  // its height in pixels never less than this (the platform's pointer size)
+    bool over = false;  // what it was over on the last frame drawn (a box in hits)
+    float ox = 0, oy = 0, ow = 0, oh = 0;
+} ptr;
+constexpr float kPointerSlop = 8;
+
+bool PointerOn() {
+    return S2() && !OnAndroid();
+}
+
+bool PointerMode() {
+    return PointerOn() && ptr.mode;
+}
+
+// The mouse moved to x, y (layout units), or was pressed there.
+void PointerMoved(float x, float y, bool click) {
+    if (!PointerOn()) return;
+    if (!ptr.shown) {
+        ptr.shown = true;
+        ptr.travel = 0;
+    } else {
+        ptr.travel += hypotf(x - mouseX, y - mouseY);
+    }
+    if (!ptr.mode && (click || ptr.travel > kPointerSlop)) {
+        ptr.mode = true;
+        ptr.fresh = true;
+    }
+}
+
+// A button: the focus comes back. True when the press is used up by that.
+bool PointerAway(Btn b) {
+    const bool was = PointerMode();
+    if (ptr.shown || ptr.mode) Touch();
+    ptr.shown = ptr.mode = ptr.fresh = false;
+    ptr.over = false;
+    return was && (b == Btn::Up || b == Btn::Down || b == Btn::Left || b == Btn::Right || b == Btn::A);
+}
+
+// Under the pointer: the pale blue the console lays over what can be pressed.
+// The console mixes it in linear light (25:05 and 32:42: 23.6 % of 7BA2EE,
+// 37.5 % held, a fit of 4 levels rms on a picture); mixed the usual way the
+// nearest is 35.5 % of A6B7F7 (48.9 % of 9EB3F5 held), fitted on the light
+// theme's grounds, and 38.6 % of 84A7FF (51.6 % of 84A9FF) on the dark one's.
+void HoverTint(const Hit& h) {
+    if (!PointerMode() || !ptr.shown || !ptr.over || h.plain || h.scroll >= 0) return;
+    if (fabsf(h.x - ptr.ox) > 0.01f || fabsf(h.y - ptr.oy) > 0.01f || fabsf(h.w - ptr.ow) > 0.01f ||
+        fabsf(h.h - ptr.oh) > 0.01f)
+        return;
+    if (!(mouseX >= h.x && mouseX < h.x + h.w && mouseY >= h.y && mouseY < h.y + h.h)) return;
+    const bool held = mdrag.down && mdrag.mode == MDrag::Press;
+    Color c = cfg.dark ? (held ? rgb(0x84A9FF, 0.516f) : rgb(0x84A7FF, 0.386f))
+                       : (held ? rgb(0x9EB3F5, 0.489f) : rgb(0xA6B7F7, 0.355f));
+    RRect(h.hx, h.hy, h.hw, h.hh, (std::min)(h.hr, (std::min)(h.hw, h.hh) / 2), c);
+}
+
+// Once a frame, when everything is drawn: what the pointer is over, for the
+// tint on the next frame. The topmost box under it, as a click would find it
+// (a list under its rows does not count).
+void PointerFrame() {
+    ptr.over = false;
+    if (!PointerOn() || !ptr.shown) return;
+    Touch(); // the outline's colours keep turning
+    if (!ptr.mode) return;
+    for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
+        if (it->scroll >= 0) continue;
+        if (!(mouseX >= it->x && mouseX < it->x + it->w && mouseY >= it->y && mouseY < it->y + it->h)) continue;
+        const bool whole = it->w >= W * 0.9f && it->h >= H * 0.9f; // a click beside a panel, not a thing
+        if (it->plain || it->hand || whole || !it->click) return;
+        ptr.over = true;
+        ptr.ox = it->x;
+        ptr.oy = it->y;
+        ptr.ow = it->w;
+        ptr.oh = it->h;
+        return;
+    }
+}
+
+// The outline's colours (12 degrees apart, 0 = right, clockwise), read off
+// the static pointer at 32:32.2-32:37.7 (the more coloured quarter of each
+// 12 degrees, the median over 330 frames turned back by the measured spin).
+const uint32_t kPointerHue[30] = {0x85AAEE, 0x87B6EF, 0x92C5F0, 0x9DD0F0, 0xA3D8F0, 0xA5DAF1, 0xA6DAF1, 0xA2D1F1,
+                                  0x9AC2F1, 0x90B3F0, 0x8FA7F0, 0x9A9DEE, 0xAC9AED, 0xC199EC, 0xCE9CEC, 0xDFA4E4,
+                                  0xECAEDB, 0xF0B7D2, 0xF0BDD0, 0xF0C1C9, 0xF0C2C8, 0xF0C0CA, 0xF0BECD, 0xF0BBD0,
+                                  0xF0B7D4, 0xECB1DA, 0xD6A9E2, 0xBC9DE6, 0xA19BEB, 0x8FA0ED};
+
+// The pointer itself, its tip on x, y. Measured at 1:1 (32:32-32:37, the
+// pointer still on the plain ground), in pixels from the tip, which is the
+// top left of the whole outline and the point that picks (a tile takes the
+// tint once that point is over it): a black arrow, sharp tip at 6.56 6.56,
+// its left side straight down to 6.56 35.62, its upper side out to the point
+// at 27.40 27.28, and from there a hollow curve back to the foot (a cubic,
+// controls 15.18 24.18 and 8.58 30.56); all of it grown by 0.59 (the corners
+// so rounded), then a white band 2.93 wide and a coloured one 3.04 wide
+// round that, the colours turning clockwise at 55.8 degrees a second about
+// 13.18 21.75. No shadow, no change while pressed or over something.
+// 44 x 34 px in all: drawn in layout units it keeps that size on a full-HD
+// screen and the menu's proportions on any other.
+void DrawPointer(float x, float y) {
+    float k = 1.0f / 1.5f;
+    const float tall = 42.2f * k * PixelsPerUnit(); // the outline's height in pixels
+    if (ptr.floorPx > 0 && tall < ptr.floorPx) k *= ptr.floorPx / tall;
+    auto P = [&](float px, float py) { return std::make_pair(x + px * k, y + py * k); };
+    // The arrow's own outline (before it is grown), about one unit a piece.
+    std::vector<std::pair<float, float>> edge;
+    const float tx = 6.56f, ty = 6.56f, rx = 27.40f, ry = 27.28f, bx = 6.56f, by = 35.62f;
+    for (int i = 0; i < 20; i++) edge.push_back(P(tx + (rx - tx) * i / 20, ty + (ry - ty) * i / 20));
+    for (int i = 0; i < 24; i++) {
+        const float t = i / 24.0f, u = 1 - t;
+        edge.push_back(P(u * u * u * rx + 3 * t * u * u * 15.18f + 3 * t * t * u * 8.58f + t * t * t * bx,
+                         u * u * u * ry + 3 * t * u * u * 24.18f + 3 * t * t * u * 30.56f + t * t * t * by));
+    }
+    for (int i = 0; i < 20; i++) edge.push_back(P(bx, by + (ty - by) * i / 20));
+    const int n = static_cast<int>(edge.size());
+    const auto [cx, cy] = P(13.18f, 21.75f);
+    const float phase = static_cast<float>(fmod(now * 55.8, 360.0));
+    auto hue = [&](float px, float py) {
+        float a = fmodf(atan2f(py - cy, px - cx) * 180.0f / 3.14159265f - phase, 360.0f);
+        if (a < 0) a += 360.0f;
+        const int i0 = static_cast<int>(a / 12.0f) % 30;
+        return mix(rgb(kPointerHue[i0]), rgb(kPointerHue[(i0 + 1) % 30]), a / 12.0f - floorf(a / 12.0f));
+    };
+    // Each band is the outline grown by its radius: a round-ended stroke
+    // along every piece (the pieces overlap, so no seam shows).
+    auto grown = [&](float r, bool coloured, Color c) {
+        for (int i = 0; i < n; i++) {
+            const auto [x0, y0] = edge[i];
+            const auto [x1, y1] = edge[(i + 1) % n];
+            const Color ci = coloured ? hue((x0 + x1) / 2, (y0 + y1) / 2) : c;
+            Line(x0, y0, x1, y1, ci, r * 2);
+            Circle(x0, y0, r, ci);
+        }
+    };
+    const float r1 = 0.59f * k;
+    grown(r1 + (2.93f + 3.04f) * k, true, Color());
+    grown(r1 + 2.93f * k, false, rgb(0xFFFFFF));
+    // The inside: a fan from the tip, each piece over its neighbour's half.
+    const Color ink = rgb(0x141414); // (20 20 20 inside the arrow)
+    for (int i = 1; i + 2 < n; i++)
+        Triangle(edge[0].first, edge[0].second, edge[i].first, edge[i].second, edge[i + 2].first, edge[i + 2].second, ink);
+    grown(r1, false, ink);
+}
+
+void PointerDraw() {
+    if (!PointerOn() || !ptr.shown || mouseX < -5e3f) return;
+    DrawPointer(mouseX, mouseY);
 }
 
 // ---- press feedback -------------------------------------------------------
@@ -2609,11 +2819,13 @@ void DrawWebSheet() {
                 CircleCursor(cx, cy, 63);
                 Text(cfg.users[i].name, cx - 200, 408, 400, 40, 24, T.title, Center);
             }
-            if (!leaving)
+            if (!leaving) {
+                HitShape(60);
                 AddHit(cx - 60, cy - 60, 120, 120, [i] {
                     webp.sel = i;
                     OnButtonImpl(Btn::A);
                 });
+            }
         }
         if (a < 1) PopLayer();
         Footer({{L"B", L"Atrás", Btn::B}, {L"A", L"Aceptar", Btn::A}});
@@ -2648,22 +2860,26 @@ void DrawWebSheet() {
             if (leaving && webp.picked && i == webp.sel) Circle(cx, cy, Px(90), rgb(0x8BAFFF, 0.36f));
             if (i == webp.sel && !leaving) CircleCursor(cx, cy, Px(98.5f));
             Text(cfg.users[i].name, cx - 70, top + 257, 140, 42, 23.4f, T.text, Center);
-            if (!leaving)
+            if (!leaving) {
+                HitShape(64);
                 AddHit(cx - 64, cy - 64, 128, 128, [i] {
                     webp.sel = i;
                     OnButtonImpl(Btn::A);
                 });
+            }
         }
         const float px = Px(268) + shown * Px(212) - Px(20), py = top + Px(274);
         CircleStroke(px, py, Px(41), T.sub, Px(2));
         Rect(px - Px(20), py - Px(3.5f), Px(40), Px(7), T.sub);
         Rect(px - Px(3.5f), py - Px(20), Px(7), Px(40), T.sub);
         if (webp.sel >= shown && !leaving) CircleCursor(px, py, 31);
-        if (!leaving)
+        if (!leaving) {
+            HitShape(30);
             AddHit(px - 30, py - 30, 60, 60, [shown] {
                 webp.sel = shown;
                 OnButtonImpl(Btn::A);
             });
+        }
         if (a < 1) PopLayer();
     }
     FullRect(646, H - 646, T.dialog);
@@ -3651,6 +3867,7 @@ void DrawHome(float dt) {
         DrawAvatar(i, ax, ay, s2 ? Px(40) : 30.0f);
         FriendsMarkUser(i, ax, ay, s2 ? Px(40) : 30.0f);
         if (homeRow == 0 && i == homeUser) CircleCursor(ax, ay, s2 ? 35.5f : 36.0f);
+        HitShape(ax - Px(46), ay - Px(46), Px(92), Px(92), Px(46)); // (the picture and its ring)
         AddHit(ax - 34, ay - 34, 68, 68, [i] {
             homeRow = 0;
             homeUser = i;
@@ -3664,13 +3881,14 @@ void DrawHome(float dt) {
         Line(px - 6.5f, py, px + 6.5f, py, T.sub, 2);
         Line(px, py - 6.5f, px, py + 6.5f, T.sub, 2);
         if (homeRow == 0 && homeUser == userCount) CircleCursor(px, py, 22.5f);
+        HitShape(22);
         AddHit(px - 22, py - 22, 44, 44, [userCount] {
             homeRow = 0;
             homeUser = userCount;
             OnButtonImpl(Btn::A);
         });
     }
-    if (homeRow == 0)
+    if (homeRow == 0 && !PointerMode())
         Text(homeUser < userCount ? PageOf(homeUser) : std::wstring(L"Añadir usuario"),
              (s2 ? 52.0f : 66.0f) + ScreenL(), s2 ? 116.0f : 100.0f, 500, 34, 20, T.title);
     {
@@ -3734,10 +3952,12 @@ void DrawHome(float dt) {
     // has no title and no ring (w5 16.35 s, 17.2-19.6 s, 33.4 s, 35.2-35.6 s).
     // The title goes at once; the ring takes two more frames (0.85, 0.45).
     const float xFrames = s2 && flow.xAt >= 0 ? FramesSince(flow.xAt) : -1;
+    // So in pointer mode (rec_1129b 32:30.7: the ring 100 %, about half, gone).
+    const bool pointing = PointerMode();
     const bool bare = s2 && (stack.back() == Scr::Who || pressAt >= 0 || flow.closing || dlg.open || xFrames >= 7.5f ||
-                             (flow.endAt >= 0 && FramesSince(flow.endAt) < 0.5f));
+                             (flow.endAt >= 0 && FramesSince(flow.endAt) < 0.5f) || pointing);
     if (!bare) flow.bareAt = -1;
-    else if (xFrames >= 7.5f && flow.bareAt < 0) flow.bareAt = now;
+    else if ((xFrames >= 7.5f || pointing) && flow.bareAt < 0) flow.bareAt = now;
     float ringOut = 0;
     if (bare && flow.bareAt >= 0) {
         float n = FramesSince(flow.bareAt);
@@ -3775,7 +3995,7 @@ void DrawHome(float dt) {
         Touch();
     }
     const float kick = s2 ? RowKick() : 0.0f;
-    if (count > 1 && !bare) {
+    if (count > 1 && (!bare || pointing)) {
         // The row drags sideways. The focus stays on a tile that is where the
         // row's own scrolling would leave it, between x0 and the right edge.
         auto rightOf = [=](int i) { return s2 ? ScreenR() - (i < shown ? 104.2f : 84) - kTile : ScreenR() - (x0 - ScreenL()) - kTile; };
@@ -3880,9 +4100,16 @@ void DrawHome(float dt) {
             if (sel) Cursor(x - 7.5f, tileY - 7.5f, kTile + 15, kTile + 15, 3);
         }
         PopTransform();
+        if (i < shown) HitShape(TileRadius(kTile));
+        else if (s2) HitShape(x + 113 - 78.5f, tileY + kTile / 2 - 78.5f, 157, 157, 78.5f); // the round button
         AddHit(x, tileY, kTile, kTile, [i] {
             if (homeRow == 1 && gi == i) OnButtonImpl(Btn::A);
-            else {
+            else if (PointerMode()) { // no focus to move first: the click is the press
+                homeRow = 1;
+                gi = i;
+                rowFx.run = false;
+                OnButtonImpl(Btn::A);
+            } else {
                 homeRow = 1;
                 gi = i;
                 rowFx.run = false;
@@ -4032,6 +4259,7 @@ void DrawHome(float dt) {
         } else {
             DrawS1SysButton(sys[i], cx, cy, sel);
         }
+        if (s2) HitShape(cx - ringR, cy - ringR, ringR * 2, ringR * 2, ringR); // (where its focus ground lies)
         AddHit(cx - 36, cy - 36, 72, 72, [i] {
             homeRow = 2;
             si = i;
@@ -4044,7 +4272,12 @@ void DrawHome(float dt) {
     PopTransform();
     std::vector<Hint> hints;
     const wchar_t* ok = s2 ? L"Confirmar" : L"Iniciar";
-    if (homeRow == 1 && gi < shown) {
+    if (pointing) {
+        // Pointer mode: "Confirmar" alone, dimmed (rec_1129b 32:31-32:47:
+        // 21.8 % of the wording's colour over the ground, the disc too).
+        hints.push_back({L"A", ok, Btn::A});
+        hintDim = 0.218f;
+    } else if (homeRow == 1 && gi < shown) {
         bool isRunning = !runningId.empty() && games[gi].id == runningId;
         if (s2) {
             hints.push_back({L"+", L"Opciones", Btn::Plus});
@@ -4059,6 +4292,7 @@ void DrawHome(float dt) {
         hints.push_back({L"A", L"Aceptar", Btn::A});
     }
     Footer(hints, !s2); // the second console's home has no footer rule
+    hintDim = 1;
 
     if (!s2) {
         if (pressAt >= 0 && now - pressAt > 0.52) FinishLaunch();
@@ -5419,7 +5653,7 @@ void DrawPicker() {
         float y = by + titleH + 8 + v * rowH;
         bool focused = i == picker.sel;
         if (v > 0) Line(bx + 24, y + 0.5f, bx + bw - 24, y + 0.5f, T.sep, 1);
-        if (focused && S2()) RRect(bx + 10, y + 2, bw - 20, rowH - 3, 6, T.focusBg);
+        if (focused && S2() && !PointerMode()) RRect(bx + 10, y + 2, bw - 20, rowH - 3, 6, T.focusBg);
         const bool ticked = i == picker.cur || (i < static_cast<int>(picker.marks.size()) && picker.marks[i]);
         Text(picker.items[i], bx + 36, y, bw - 120, rowH, 21.5f, ticked ? T.accent : T.text);
         if (ticked) {
@@ -5875,7 +6109,7 @@ void DrawRow(const Row& r, const RowBox& b, float ry, const ListLay& L, Color li
         SliderIcon(r.icon, x + 24, cy, label);
         RRect(x0, cy - 3.33f, x1 - x0, 6.67f, 3.33f, K.off);
         if (!r.disabled) RRect(x0, cy - 3.33f, kx - x0, 6.67f, 3.33f, K.on);
-        if (focused && s2) Circle(kx, cy, 19.5f, T.focusBg);
+        if (focused && s2 && !PointerMode()) Circle(kx, cy, 19.5f, T.focusBg);
         Circle(kx, cy, 15.33f, r.disabled ? K.dim : K.knob);
         if (focused) CircleCursor(kx, cy, s2 ? 19.5f : 18.0f);
         if (!r.note.empty()) DrawNote(r, x + 16, ry + 112.7f, L);
@@ -5888,7 +6122,7 @@ void DrawRow(const Row& r, const RowBox& b, float ry, const ListLay& L, Color li
     if (s2) {
         HRule(x, right, ry, lines);
         HRule(x, right, ry + rh, lines);
-        if (focused) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
+        if (focused && !PointerMode()) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
     } else {
         Line(x, ry + 0.5f, right, ry + 0.5f, T.sep, 1);
         Line(x, ry + rh + 0.5f, right, ry + rh + 0.5f, T.sep, 1);
@@ -6130,7 +6364,7 @@ void DrawListBody(ListPage& p, float dt, const ListLay& L, bool cursor, Color li
         // accent bar is 6 x 86 px and starts 43 px above the centre.
         const float mid = y + L.catH / 2;
         const CursorRect frame = {L.catX, Snap(mid - Px(62)) + Px(3), L.catW, Px(118), L.radius};
-        if (focused && s2 && cursor) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
+        if (focused && s2 && cursor && !PointerMode()) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
         if (sel && s2) Rect(L.catX + L.catBar, Snap(mid - Px(43)), Px(6), Px(86), T.accent);
         else if (sel) Rect(L.catX + L.catBar, y + 12, 4.0f, L.catH - 24, T.accent);
         // Rules between groups of sections: 400 px long from x 168 px.
@@ -7089,6 +7323,7 @@ ScBox ScFrame(const std::wstring& title, float w, float h, const std::wstring& h
     const float titleH = 62, hintH = hint.empty() ? 16.0f : 52.0f;
     const float bh = titleH + h + hintH, bx = (W - w) / 2, by = (H - bh) / 2;
     AddHit(ScreenL(), 0, ScreenR() - ScreenL(), H, [] { OnButtonImpl(Btn::B); });
+    HitPlain();
     AddHit(bx, by, w, bh, [] {});
     PushLayer(a);
     RRect(bx, by, w, bh, S2() ? 8.0f : 5.0f, T.dialog);
@@ -7235,7 +7470,7 @@ void ScDrawPin() {
     for (int i = 0; i < 4; i++) {
         const float cw = 70, ch = 92, cx = b.x + b.w / 2 + (i - 2) * 92.0f + 11, cy = b.y + 66;
         const bool focused = i == sc.pos;
-        RRect(cx, cy, cw, ch, 8, focused ? T.focusBg : T.tile);
+        RRect(cx, cy, cw, ch, 8, focused && !PointerMode() ? T.focusBg : T.tile);
         // The cell in hand shows its figure; the others only that they hold one.
         const std::wstring text = focused ? std::to_wstring(sc.digit[i]) : i < sc.pos ? L"●" : L"";
         Text(text, cx, cy, cw, ch, focused ? 38.0f : 22.0f, T.text, Center);
@@ -7266,7 +7501,7 @@ void ScDrawOrder() {
         const float y = b.y + 8 + i * rowH;
         const bool focused = i == sc.sel, held = focused && sc.held;
         if (i > 0) Line(b.x + 24, y + 0.5f, b.x + b.w - 24, y + 0.5f, T.sep, 1);
-        if (focused && S2()) RRect(b.x + 10, y + 2, b.w - 20, rowH - 3, 6, T.focusBg);
+        if (focused && S2() && !PointerMode()) RRect(b.x + 10, y + 2, b.w - 20, rowH - 3, 6, T.focusBg);
         Text(std::to_wstring(i + 1), b.x + 26, y, 30, rowH, 19, T.sub, Center);
         DrawAvatar(i, b.x + 86, y + rowH / 2, 21);
         Text(ScUserName(cfg.users[i]), b.x + 124, y, b.w - 220, rowH, 21.5f, held ? T.accent : T.text);
@@ -10877,7 +11112,7 @@ void DrawPadCal() {
         const double zone = i == 1 ? c.zones.left : c.zones.right;
         const bool off = i == 0 ? !cur : (zone < 0 || (i == 2 && c.single));
         if (i == c.sel && !c.phase) {
-            if (S2()) RRect(rx, y, rw, rh, 6, T.focusBg);
+            if (S2() && !PointerMode()) RRect(rx, y, rw, rh, 6, T.focusBg);
             CursorFill(T.focusBg);
             Cursor(rx, y, rw, rh, 6);
         } else if (i + 1 != c.sel || c.phase) {
@@ -11019,7 +11254,7 @@ void DrawRemap() {
     const auto row = [&](int i, float x, float y, float w, const wchar_t* label) {
         const bool focused = i == u.sel && u.capture < 0;
         if (focused) {
-            if (S2()) RRect(x, y, w, rh, 6, T.focusBg);
+            if (S2() && !PointerMode()) RRect(x, y, w, rh, 6, T.focusBg);
             CursorFill(T.focusBg);
             Cursor(x, y, w, rh, 6);
         } else {
@@ -11478,7 +11713,7 @@ void DrawPadMapList() {
         const pads::RawPad& r = all[i];
         const float y = y0 + i * rh;
         if (i == u.sel) {
-            if (S2()) RRect(64, y, 1152, rh, 6, T.focusBg);
+            if (S2() && !PointerMode()) RRect(64, y, 1152, rh, 6, T.focusBg);
             CursorFill(T.focusBg);
             Cursor(64, y, 1152, rh, 6);
         } else {
@@ -11525,7 +11760,7 @@ void DrawPadMapPad() {
         const float x = i < kPmButtons ? 64.0f : 660.0f, y = y0 + (i < kPmButtons ? i : i - kPmButtons) * rh;
         const bool focused = i == u.sel && u.capture < 0;
         if (focused) {
-            if (S2()) RRect(x, y, cw, rh, 6, T.focusBg);
+            if (S2() && !PointerMode()) RRect(x, y, cw, rh, 6, T.focusBg);
             CursorFill(T.focusBg);
             Cursor(x, y, cw, rh, 6);
         } else {
@@ -15513,7 +15748,7 @@ void DrawAlbumRail() {
         const float ry = Px(406) + i * Px(94), rcy = ry + Px(49);
         const bool on = (i == 1) == albOldest;
         if (i == albMenuSel) {
-            RRect(Px(249), ry, Px(564), Px(98), Px(8), T.focusBg);
+            if (!PointerMode()) RRect(Px(249), ry, Px(564), Px(98), Px(8), T.focusBg);
             CursorFill(T.focusBg);
             Cursor(Px(249), ry, Px(564), Px(98), Px(8));
         }
@@ -15892,6 +16127,7 @@ void DrawViewer() {
             Text(hints[i].letter, left - 2, 678, 24, 24, 14, rgb(0x000000, a), Center, 700);
         }
         const Btn b = hints[i].btn;
+        HitPlain();
         AddHit(left - 4, 664, tw + 40, 52, [b] { OnButtonImpl(b); });
         x = left - 26;
     }
@@ -16215,6 +16451,7 @@ void DrawPadsOrder() {
             if (note) Text(note, noteX, 661 + (18.6f - noteSize) * 0.5f, TextWidth(note, noteSize) + 4, 40, noteSize, T.text);
             Text(label, labelX, 660 + (22.9f - labelSize) * 0.5f, TextWidth(label, labelSize) + 4, 40, labelSize, T.text);
             FootPut(Px(px) - 12.5f, labelX + TextWidth(label, labelSize), std::wstring(L"-/+ ") + (note ? LangText(note) : L"") + L" " + LangText(label));
+            HitPlain();
             AddHit(Px(px) - 14, 658, labelX - Px(px) + TextWidth(label, labelSize) + 18, 46, [] { ConsoleOnly(); });
         };
         const wchar_t *label1 = L"El mando no responde", *note2 = L"(mantener)", *label2 = L"Buscar mandos";
@@ -16432,11 +16669,12 @@ void DrawPadsS2() {
     for (int i = 0; i < count; i++) {
         const PadsRow& r = PadsRowAt(i);
         const float top = Px(225.0f + i * pitch), h = Px(pitch);
-        if (i == padsUi.sel) {
+        // (In pointer mode no row is focused: every rule shows, rec_1129b 25:05.)
+        if (i == padsUi.sel && !PointerMode()) {
             RRect(Px(1309), top - Px(2), Px(509), h + Px(4), 6, T.focusBg);
             CursorFill(T.focusBg);
             Cursor(Px(1309), top - Px(2), Px(509), h + Px(4), 6);
-        } else if (i + 1 != padsUi.sel) {
+        } else if (i + 1 != padsUi.sel || PointerMode()) {
             HRule(Px(1320), Px(1808), top + h, rule);
         }
         if (!lang::Spanish()) {
@@ -16452,6 +16690,7 @@ void DrawPadsS2() {
             const float size = 23.4f * Px(r.width) / TextWidth(r.line1, 23.4f);
             Text(r.line1, Px(1344), top + h / 2 - 20, 340, 40, size, T.text);
         }
+        HitShape(Px(1312), top + Px(1), Px(504), h - Px(1), Px(8)); // (between the rules: 25:05)
         AddHit(Px(1311), top, Px(506), h, [i] {
             padsUi.sel = i;
             OnButtonImpl(Btn::A);
@@ -17189,7 +17428,7 @@ void DrawUserRows(std::vector<URow>& rows, int u, bool live) {
             HRule(L.rowX, L.rowX + L.rowW, ry, T.sep);
             HRule(L.rowX, L.rowX + L.rowW, ry + kURowH, T.sep);
             if (!r.notes.empty()) HRule(L.rowX, L.rowX + L.rowW, ry + r.h, T.sep);
-            if (focused) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
+            if (focused && !PointerMode()) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
             float vw = r.picture ? 60.0f : (std::min)(TextWidth(r.value, kUValue), 400.0f);
             Text(r.label, L.rowX + 16.33f, ry, L.rowW - vw - 50, kURowH, kULabel, T.text);
             // The picture is a 80 px disc centred 64 px from the row's right end.
@@ -17232,7 +17471,7 @@ void DrawUserRows(std::vector<URow>& rows, int u, bool live) {
             const CursorRect frame = {bx, Snap(ry) - Px(2), bw, kUPlayedH + Px(5), L.radius};
             HRule(L.rowX, L.rowX + L.rowW, ry, T.sep);
             HRule(L.rowX, L.rowX + L.rowW, ry + kUPlayedH, T.sep);
-            if (focused) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
+            if (focused && !PointerMode()) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
             if (r.who) DrawFriendGameArt(*r.who, r.gameId, L.rowX + 16, Snap(ry) + Px(14), Px(112));
             Text(r.label, L.rowX + 112.67f, ry + 12, 550, 36, 24.5f, T.text);
             Text(L"Tiempo de juego: " + r.value, L.rowX + 112.67f, ry + 50, 550, 28, 17.8f, r.most ? T.accent : T.sub);
@@ -17344,7 +17583,7 @@ void DrawUserProfile(int u, bool live) {
     const CursorRect cardFrame = {bx, Snap(cy) - Px(2), bw, kUserCardH + Px(5), L.radius};
     HRule(L.rowX, L.rowX + L.rowW, cy, T.sep);
     HRule(L.rowX, L.rowX + L.rowW, cy + kUserCardH, T.sep);
-    if (cardFocus) RRect(cardFrame.x, cardFrame.y, cardFrame.w, cardFrame.h, cardFrame.r, T.focusBg);
+    if (cardFocus && !PointerMode()) RRect(cardFrame.x, cardFrame.y, cardFrame.w, cardFrame.h, cardFrame.r, T.focusBg);
     DrawAvatar(u, 541, cy + 71.5f, 56);
     uint64_t total = 0;
     for (auto& e : list) total += e.first.seconds;
@@ -17401,7 +17640,7 @@ void DrawUserProfile(int u, bool live) {
         bool focused = live && userInRows && userRow == i + 1;
         const CursorRect frame = {bx, Snap(ry) - Px(2), bw, kUserRowH + Px(5), L.radius};
         HRule(L.rowX, L.rowX + L.rowW, ry + kUserRowH, T.sep);
-        if (focused) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
+        if (focused && !PointerMode()) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
         // The picture: 112 px square from 14 px under the rule, 24 px inside the row.
         // Its corners are square there, unlike a tile's.
         if (!g.icon.empty() && !g.icon.failed) Image(g.icon, L.rowX + 16, Snap(ry) + Px(14), Px(112), Px(112));
@@ -17494,6 +17733,7 @@ void DrawUserIcons() {
         float cx = L.rowX + 86 + (i % kIconCols) * 170.0f, cy = 252 + (i / kIconCols) * 132.0f;
         DrawDisc(cx, cy, 50, rgb(AvatarColour(i)), InitialOf(name));
         if (i == iconSel) CircleCursor(cx, cy, 58);
+        HitShape(58);
         AddHit(cx - 58, cy - 58, 116, 116, [i] {
             bool was = iconSel == i;
             iconSel = i;
@@ -17505,7 +17745,7 @@ void DrawUserIcons() {
     bool focused = iconSel == n;
     Line(L.rowX, ry + 0.5f, L.rowX + L.rowW, ry + 0.5f, T.sep, 1);
     Line(L.rowX, ry + kURowH + 0.5f, L.rowX + L.rowW, ry + kURowH + 0.5f, T.sep, 1);
-    if (focused && S2()) RRect(L.rowX - 7, ry - 2, L.rowW + 13.67f, kURowH + 5, L.radius, T.focusBg);
+    if (focused && S2() && !PointerMode()) RRect(L.rowX - 7, ry - 2, L.rowW + 13.67f, kURowH + 5, L.radius, T.focusBg);
     Text(L"Usar una imagen del PC", L.rowX + 16.33f, ry, L.rowW - 40, kURowH, kULabel, T.text);
     if (focused) {
         CursorFill(T.focusBg);
@@ -17522,7 +17762,7 @@ void DrawUserIcons() {
         ry += kURowH;
         focused = iconSel == n + 1;
         Line(L.rowX, ry + kURowH + 0.5f, L.rowX + L.rowW, ry + kURowH + 0.5f, T.sep, 1);
-        if (focused && S2()) RRect(L.rowX - 7, ry - 2, L.rowW + 13.67f, kURowH + 5, L.radius, T.focusBg);
+        if (focused && S2() && !PointerMode()) RRect(L.rowX - 7, ry - 2, L.rowW + 13.67f, kURowH + 5, L.radius, T.focusBg);
         Text(L"Ajustar imagen", L.rowX + 16.33f, ry, L.rowW - 40, kURowH, kULabel, T.text);
         if (focused) {
             CursorFill(T.focusBg);
@@ -17592,7 +17832,7 @@ void DrawNewUserFrom() {
         const float ry = 208 + (i - newFromFirst) * kURowH;
         Line(x, ry + 0.5f, x + w, ry + 0.5f, T.sep, 1);
         Line(x, ry + kURowH + 0.5f, x + w, ry + kURowH + 0.5f, T.sep, 1);
-        if (i == newFromSel && S2()) RRect(x - 7, ry - 2, w + 13.67f, kURowH + 5, 8, T.focusBg);
+        if (i == newFromSel && S2() && !PointerMode()) RRect(x - 7, ry - 2, w + 13.67f, kURowH + 5, 8, T.focusBg);
         Text(i == 0 ? std::wstring(L"Crear un usuario nuevo") : newFrom[i - 1].name, x + 16.33f, ry, 380, kURowH, kULabel, T.text);
         if (i > 0) Text(L"Perfil de " + newFrom[i - 1].emus, x + w - 321, ry, 300, kURowH, kUNote, T.sub, Right);
         if (i == newFromSel) {
@@ -18055,7 +18295,7 @@ void DrawUserS2() {
         bool sel = i == userSec, focused = sel && !userInRows;
         const float mid = y + L.catH / 2;
         const CursorRect frame = {L.catX, Snap(mid - Px(62)) + Px(3), L.catW, Px(118), L.radius};
-        if (focused) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
+        if (focused && !PointerMode()) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
         if (sel) Rect(L.catX + L.catBar, Snap(mid - Px(43)), Px(6), Px(86), T.accent);
         if (secs[i].sub.empty()) {
             Text(secs[i].name, L.catX + L.catText, y, L.catW - L.catText - 14, L.catH, 21.5f, sel ? T.accent : T.text);
@@ -18469,7 +18709,7 @@ void DrawWho() {
         }
         suppressCursor = true;
         DrawHome(0);
-        suppressCursor = false;
+        suppressCursor = PointerMode(); // (no focus at all in pointer mode)
         hits.clear();
         if (m < -0.5f) {
             Touch();
@@ -18504,11 +18744,13 @@ void DrawWho() {
                 if (leaving && flow.picked && i == whoSel) Circle(cx, cy, Px(90), rgb(0x8BAFFF, 0.36f));
                 if (i == whoSel) CircleCursor(cx, cy, Px(98.5f));
                 Text(cfg.users[i].name, cx - 70, top + 257, 140, 42, 23.4f, T.text, Center);
-                if (!leaving)
+                if (!leaving) {
+                    HitShape(64);
                     AddHit(cx - 64, cy - 64, 128, 128, [i] {
                         whoSel = i;
                         OnButtonImpl(Btn::A);
                     });
+                }
             }
             // "Add a user", after the last picture.
             // (Same frame: a ring 84 px across and 2 px wide, 20 px left of
@@ -18518,11 +18760,13 @@ void DrawWho() {
             Rect(px - Px(20), py - Px(3.5f), Px(40), Px(7), T.sub);
             Rect(px - Px(3.5f), py - Px(20), Px(7), Px(40), T.sub);
             if (whoSel == shown) CircleCursor(px, py, 31);
-            if (!leaving)
+            if (!leaving) {
+                HitShape(30);
                 AddHit(px - 30, py - 30, 60, 60, [shown] {
                     whoSel = shown;
                     OnButtonImpl(Btn::A);
                 });
+            }
             if (a < 1) PopLayer();
         }
         // The sheet reaches the foot of the screen and carries its own footer.
@@ -18540,6 +18784,7 @@ void DrawWho() {
             CircleCursor(cx, cy, 63);
             Text(cfg.users[i].name, cx - 200, 408, 400, 40, 24, T.title, Center);
         }
+        HitShape(60);
         AddHit(cx - 60, cy - 60, 120, 120, [i] {
             whoSel = i;
             OnButtonImpl(Btn::A);
@@ -19701,7 +19946,7 @@ void DrawEntry() {
             if (kf < 10.5f) suppressCursor = true;
             DrawOsk(f.x, y + kbTop, f.w, 48, 5, 6,
                     {key, Ink(L.focus, onBox), Ink(L.text, onBox), Ink(L.sub, onBox), Ink(L.label, onBox), Ink(L.sub, onBox), key});
-            suppressCursor = false;
+            suppressCursor = PointerMode(); // (no focus at all in pointer mode)
         }
         Line(x, rowTop + kDlgRule / 2, x + kDlgW, rowTop + kDlgRule / 2, Ink(L.sep, onBox), kDlgRule);
         CapText(EntryHint(), x, rowTop + kDlgRule + kDlgRow / 2, kDlgW, kDlgSubSize, Ink(L.sub, onBox), Center);
@@ -20539,7 +20784,7 @@ void DrawSetup(float dt) {
         const bool focused = i == su.sel && !leaving && !picker.open; // (a list of choices over the page has the cursor)
         Line(L.x, ry + 0.5f, L.x + L.w, ry + 0.5f, T.sep, 1);
         Line(L.x, ry + L.rowH + 0.5f, L.x + L.w, ry + L.rowH + 0.5f, T.sep, 1);
-        if (focused && s2) RRect(L.x - 7, ry - 2, L.w + 13.67f, L.rowH + 5, L.radius, T.focusBg);
+        if (focused && s2 && !PointerMode()) RRect(L.x - 7, ry - 2, L.w + 13.67f, L.rowH + 5, L.radius, T.focusBg);
 
         float right = L.x + L.w - 22;
         if (r.mark) {
@@ -21546,11 +21791,13 @@ void FirstStart() {
 
 void OnButton(Btn b) {
     MouseStop();
+    if (PointerAway(b)) return; // the focus comes back where it was, and that is all
     OnButtonImpl(b);
 }
 
 void OnMouse(float x, float y, bool click) {
     if (PcInput()) return;
+    PointerMoved(x, y, click);
     lastMouseMove = now;
     mouseX = x;
     mouseY = y;
@@ -21573,6 +21820,20 @@ void OnMouseUp(float x, float y) {
     Touch();
     AvatarFrameMouse(x, y, 2); // the end of a drag of the picture being framed
     MouseRelease(x, y);
+}
+
+void OnMouseLeave() {
+    if (ptr.shown) Touch();
+    ptr.shown = false;
+    ptr.over = false;
+}
+
+bool DrawsPointer() {
+    return PointerOn();
+}
+
+void SetPointerFloor(float px) {
+    ptr.floorPx = px;
 }
 
 void OnWheel(float delta) {
@@ -21600,12 +21861,29 @@ void Draw(double t, float dt) {
     PadsFrame();
     // Only the top layer shows a cursor.
     float cover = coverNow = TransitionCover(); // may switch screens, so before drawing
-    suppressCursor = dlg.open || entry.open;
+    // Into pointer mode: the outline that was showing fades (HOME's game row
+    // and bar fade their own, see DrawHome).
+    const bool pointing = PointerMode();
+    if (ptr.fresh) {
+        ptr.fresh = false;
+        const bool own = stack.back() == Scr::Home && !dlg.open && !entry.open && (homeRow == 1 || homeRow == 2);
+        if (pointing && hadLast && !own) {
+            Ghost g;
+            g.c = curLast;
+            g.a = 1;
+            g.t0 = now;
+            g.fill = curLastFill;
+            g.hasFill = curLastHasFill;
+            g.key = curLastKey;
+            ghosts.push_back(g);
+        }
+    }
+    suppressCursor = dlg.open || entry.open || pointing;
     // The viewer's large picture goes as soon as the viewer is off the stack,
     // however it was left (HOME, sleep, a jump elsewhere).
     if (!viewFullFor.empty() && std::find(stack.begin(), stack.end(), Scr::Viewer) == stack.end()) ViewerRelease();
     DrawScreen(stack.back(), dt);
-    suppressCursor = false;
+    suppressCursor = pointing;
     WebFrame();
     if (trans.on) {
         Touch();
@@ -21633,6 +21911,9 @@ void Draw(double t, float dt) {
     }
     MouseCheck();
     EndCursors(dt);
+    suppressCursor = false;
+    PointerFrame();
+    PointerDraw();
     PcFrame(dt);
     PcArtPoll();
     A11yEndFrame();
@@ -21766,6 +22047,7 @@ void SwitchFrame() {
 }
 
 void OnHomePressed() {
+    PointerAway(Btn::Home);
     if (A11yHome()) return; // the first of two presses, or the second: the zoom's
     // Nothing to go back from yet; once the emulator's window is up, Home
     // takes the launch screen away (main.cpp, DropLaunchScreen).

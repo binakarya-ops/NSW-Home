@@ -1479,7 +1479,7 @@ void DrawRequestList(bool received) {
             if (y > kRBottom || y + kRCardH < kRTop - 6) continue;
             const bool focused = i == fReqSel;
             const float fx = x + 6, fy = y, fw = kRCardW - 12, fh = kRCardH - 10;
-            if (focused) RRect(fx, fy, fw, fh, 10, T.focusBg);
+            if (focused && !PointerMode()) RRect(fx, fy, fw, fh, 10, T.focusBg);
             DrawPersonDisc(r.who.code, r.who.nick, r.who.colour, x + kRCardW / 2, y + 56, 40);
             Text(NickText(r.who.nick), x + 10, y + 104, kRCardW - 20, 30, 19.5f, T.text, Center);
             Text(FriendAgo((std::max)(int64_t{0}, t - r.at)), x + 10, y + 134, kRCardW - 20, 24, 15.6f, T.sub, Center);
@@ -1678,7 +1678,7 @@ void DrawFriendList(int u, bool live) {
         const CursorRect frame = {x + 5, y, cw - 10, kFCardH - 10, L.radius};
         const FLine line = FriendLine(f, sharing);
         const float cx = x + cw / 2;
-        if (focused) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
+        if (focused && !PointerMode()) RRect(frame.x, frame.y, frame.w, frame.h, frame.r, T.focusBg);
         DrawFriendDisc(f, cx, y + 56, 40);
         // Present: a ring in the accent colour round the disc.
         if (line.online) CircleStroke(cx, y + 56, 45, T.accent, 2.4f);

@@ -584,6 +584,14 @@ extern bool heldRepeat;
 void OnMouse(float x, float y, bool click);
 void OnMouseUp(float x, float y);
 void OnWheel(float delta);
+// The mouse has left the window: the menu's own pointer goes.
+void OnMouseLeave();
+// True when the menu draws its own pointer (the second console's style): the
+// platform's is then hidden over the window.
+bool DrawsPointer();
+// The smallest height, in pixels, the menu's pointer may have (the platform's
+// pointer size at the window's DPI).
+void SetPointerFloor(float px);
 void Draw(double t, float dt);
 // True while something is moving, so the main loop keeps rendering.
 bool Animating();

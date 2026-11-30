@@ -931,6 +931,9 @@ void HandleEvent(const SDL_Event& e) {
             if (gamePid && menuHiddenForGame && !windowVisible) HomeFromGame();
             redrawOnce = true;
             break;
+        case SDL_WINDOWEVENT_LEAVE:
+            ui::OnMouseLeave(); // the menu's own pointer goes
+            break;
         case SDL_WINDOWEVENT_CLOSE:
             quit = true;
             break;
@@ -951,6 +954,13 @@ void HandleEvent(const SDL_Event& e) {
     case SDL_MOUSEMOTION: {
         float x, y;
         MouseToDesign(e.motion.x, e.motion.y, x, y);
+        {
+            // The menu's own pointer is never smaller than a usual one (32 window
+            // units, in the picture's pixels on a scaled screen).
+            int ww = 1, wh = 1;
+            SDL_GetWindowSize(window, &ww, &wh);
+            ui::SetPointerFloor(32.0f * (wh > 0 ? static_cast<float>(texH) / static_cast<float>(wh) : 1.0f));
+        }
         if (windowVisible) ui::OnMouse(x, y, false);
         break;
     }
@@ -1457,6 +1467,11 @@ static void RunStep(std::wstring what) {
         ui::OnMouse(x, y, true);
     } else if (swscanf_s(what.c_str(), L"MMOVE:%f:%f", &x, &y) == 2) {
         ui::OnMouse(x, y, false);
+    } else if (swscanf_s(what.c_str(), L"PMOVE:%f:%f", &x, &y) == 2) {
+        gfx::ToDesign(static_cast<int>(x), static_cast<int>(y), x, y); // (as PCLICK)
+        ui::OnMouse(x, y, false);
+    } else if (what == L"MLEAVE") {
+        ui::OnMouseLeave();
     } else if (swscanf_s(what.c_str(), L"MUP:%f:%f", &x, &y) == 2) {
         ui::OnMouseUp(x, y);
     } else if (swscanf_s(what.c_str(), L"MCLICK:%f:%f", &x, &y) == 2) {
@@ -1501,7 +1516,8 @@ static void RunStep(std::wstring what) {
 // and ESC while a text box is open (see RunStep).
 // A direction followed by '+' (LEFT+@24) arrives as a repeat of a held key.
 // Mouse steps (layout units): MDOWN:x:y MMOVE:x:y MUP:x:y MCLICK:x:y WHEEL:d and
-// MDRAG:x0:y0:x1:y1:n[:hold], and PCLICK:px:py (a pixel of the picture), as
+// MDRAG:x0:y0:x1:y1:n[:hold], PCLICK:px:py and PMOVE:px:py (a pixel of the picture)
+// and MLEAVE, as
 // documented at RunShotSeq in main.cpp.
 static int RunShotSeq(const std::wstring& screen, const std::wstring& dir, int frames, const std::wstring& script) {
     std::vector<ScriptStep> steps = ParseScript(script);
@@ -1823,7 +1839,11 @@ int main(int argc, char** argv) {
         PollPads();
         TrackGame();
 
-        if (fullscreen) {
+        if (ui::DrawsPointer()) {
+            // The menu draws its own (the second console's) over its window.
+            if (cursorShown) SDL_ShowCursor(SDL_DISABLE);
+            cursorShown = false;
+        } else if (fullscreen) {
             // Keep the pointer out of the way until the mouse is actually used.
             bool want = ui::MouseActive();
             if (want != cursorShown) SDL_ShowCursor(want ? SDL_ENABLE : SDL_DISABLE);
@@ -1833,7 +1853,7 @@ int main(int argc, char** argv) {
             cursorShown = true;
         }
         // The hand over text a click copies (a friend code); the arrow elsewhere.
-        if (const bool hand = ui::MouseWantsHand(); hand != handShown) {
+        if (const bool hand = ui::MouseWantsHand() && !ui::DrawsPointer(); hand != handShown) {
             if (hand && !handCursor) handCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_HAND);
             if (!hand) SDL_SetCursor(SDL_GetDefaultCursor());
             else if (handCursor) SDL_SetCursor(handCursor);
