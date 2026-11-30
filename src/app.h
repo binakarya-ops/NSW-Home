@@ -493,6 +493,8 @@ std::string LaunchGame(const std::string& id);
 void ResumeGame();
 // The emulator is starting behind the launch screen and is not shown yet.
 bool LaunchCovering();
+// The running emulator's picture is drawn in our window (the game viewer).
+bool ViewerOn();
 // Show the game's picture now, without waiting for it to settle. (The
 // emulator's own window is never shown.)
 void RevealGame();
@@ -597,6 +599,13 @@ void OnHomePressed();
 // The running game has started to draw: the loading mark fades out (12 frames)
 // before the game's window is shown.
 void OnGameReady();
+// The game was resumed from the menu (the game viewer): the menu goes from
+// over its picture in a few frames, still drawn while MenuLeaving.
+void OnResumed();
+bool MenuLeaving();
+// The game's picture's opacity in the game viewer while the menu comes or
+// goes over it (back to HOME, resumed), or -1 when the viewer times it.
+float ViewerShare();
 // The notice shown over the game after a capture, drawn with its top left
 // corner at (0, 0); `ok` false for the one that says it could not be saved.
 // NoticeSize is its size in layout units.

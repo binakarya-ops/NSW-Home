@@ -2035,6 +2035,7 @@ struct LaunchFlow {
     double endAt = -1;    // the running game ended with the menu showing: its mark fades
     std::string endedId;
     double homeAt = -1;   // the menu came back over a game
+    double resumeAt = -1; // the game was resumed: the menu goes from over it
     double xAt = -1;      // X on the running game: the tile reacts, then the dialog opens
 } flow;
 
@@ -2058,6 +2059,25 @@ float Lerp(const float* table, int count, float n) {
     int i = static_cast<int>(n);
     return table[i] + (table[i + 1] - table[i]) * (n - i);
 }
+
+// Resuming the game from HOME (rec_1129b 2:29.63 and 2:38.08): the menu is
+// not cut away but goes from over the game in five frames, growing 4 % as
+// it goes (DrawHome). Its share of the picture, frame by frame from the first
+// that changes, fitted on both: 0.90 0.66 0.25 0.10 0.04, then the game.
+// Only an emulator's game is in our window (the game viewer) to go over; a
+// PC game's window is shown at once.
+static const float kResumeShare[] = {0.90f, 0.66f, 0.25f, 0.10f, 0.04f, 0.0f};
+
+// (Drawn up to its frame 5, where it has gone: no frame of it is left under
+// the picture once that shows in full.)
+bool MenuGoing() {
+    return flow.resumeAt >= 0 && FramesSince(flow.resumeAt) < 4.5f;
+}
+
+// The menu's share of the picture over the game coming back to HOME
+// (rec_1129b 2:18.28 and 2:36.78, from the first frame it shows; averaged).
+static const float kBackShare[] = {0.184f, 0.374f, 0.521f, 0.638f, 0.732f, 0.812f,
+                                   0.870f, 0.921f, 0.944f, 0.978f, 0.989f, 1.0f};
 
 // How far the home menu is dimmed behind the user sheet, 0..1.
 // Measured: A on a game darkens the menu to 66 % (black at 0.336) along a
@@ -3643,7 +3663,9 @@ void DrawHome(float dt) {
     // Coming back from a game the whole menu is 4 % too large and settles in
     // nine frames (the fade that goes with it is at the end of this function).
     float back = flow.homeAt >= 0 ? (std::max)(0.0f, 1 - FramesSince(flow.homeAt) / 9) : 0.0f;
-    PushScale(HomeZoom() * (1 + 0.04f * back * back), W / 2, H / 2);
+    // Going back to the game it grows the same 4 % as it goes (MenuLeaving).
+    float away = flow.resumeAt >= 0 && FramesSince(flow.resumeAt) < 6 ? (std::max)(0.0f, 1 - (FramesSince(flow.resumeAt) + 1) / 5) : 1.0f;
+    PushScale(HomeZoom() * (1 + 0.04f * back * back + 0.04f * (1 - away * away)), W / 2, H / 2);
 
     // Users
     int userCount = static_cast<int>(cfg.users.size());
@@ -4166,18 +4188,23 @@ void DrawHome(float dt) {
     }
 
     // Back from a game (w5 31.62 s): the menu is there on the next frame,
-    // 4 % too large and see-through, and settles in nine frames. Opacity read
-    // off the page colour: 0.56 0.70 0.78 0.83 0.89 0.92 0.95 0.97 0.99; size
-    // 1 + 0.04 (1 - n/9)^2 about the centre of the screen. The game is another
-    // window here, so the menu fades in from black instead of over the game.
-    // (The size is applied at the top of this function.)
+    // 4 % too large and see-through; size 1 + 0.04 (1 - n/9)^2 about the
+    // centre of the screen, applied at the top of this function. Its opacity
+    // takes 12 frames (rec_1129b 2:18.28 and 2:36.78, the same within 0.01
+    // on both; MenuBackShare). With an emulator the game's picture is in our
+    // window and fades out over the menu (main.cpp, ViewerUpdate); a PC game
+    // is another window, so the menu fades in from black, as strong over the
+    // black as the console's over its dark game.
     if (flow.homeAt >= 0) {
         float fr = FramesSince(flow.homeAt);
-        if (fr > 9.5f) {
+        if (fr > 11.5f) {
             flow.homeAt = -1;
+        } else if (!ViewerOn()) {
+            static const float cover[] = {0.724f, 0.530f, 0.385f, 0.278f, 0.195f, 0.128f,
+                                          0.081f, 0.044f, 0.037f, 0.015f, 0.007f, 0.0f};
+            FullRect(0, H, rgb(0x000000, Lerp(cover, 12, fr)));
+            Touch();
         } else {
-            static const float cover[] = {0.44f, 0.30f, 0.22f, 0.17f, 0.11f, 0.08f, 0.05f, 0.03f, 0.01f, 0.0f};
-            FullRect(0, H, rgb(0x000000, Lerp(cover, 10, fr)));
             Touch();
         }
     }
@@ -18641,6 +18668,15 @@ float LaunchFade(float n) {
     return Lerp(k, 13, n);
 }
 
+// How much of the launch screen's logos shows `n` frames after the first
+// frame they show on, measured the same way (rec_1129b 2:07.05, 5:17.75 and
+// 6:39.80, within 0.01 of each other): linear in light over five frames,
+// softening on the last.
+float LaunchFadeIn(float n) {
+    static const float k[] = {0, 0.470f, 0.660f, 0.803f, 0.908f, 0.975f, 1};
+    return Lerp(k, 7, n + 1);
+}
+
 // The logo in the top-left corner is the publisher's ("Nintendo", "Licenciado
 // por Nintendo" on Cuphead), so it differs per game: it is drawn only for a
 // game the owner cut it for (pack_game.py --corner GAME_ID writes
@@ -18657,12 +18693,17 @@ void LaunchCornerLogo(float opacity) {
 
 // A Switch 1 program starts with the Switch 1 wordmark instead of the
 // Switch 2 mark (rec_1129b 5:16 and 6:38, Cuphead), when the owner's pack has
-// it (pack_game.py --switch1). Every game an emulator starts is Switch 1
-// software; programs of this PC keep the Switch 2 mark.
+// it (pack_game.py --switch1). The title id tells the consoles apart: Switch 2
+// software is 04..., Switch 1 software 01.... A game without one keeps the
+// old rule: an emulator's game is Switch 1, a program of this PC the Switch 2
+// mark.
 bool LaunchSwitch1() {
     if (!PackIcon(L"launch1_00")) return false;
     const Game* g = FindGame(launchId);
-    return g && !g->pc;
+    if (!g) return false;
+    if (g->titleId.compare(0, 2, "04") == 0) return false;
+    if (g->titleId.compare(0, 2, "01") == 0) return true;
+    return !g->pc;
 }
 
 void DrawLaunch() {
@@ -18687,8 +18728,7 @@ void DrawLaunch() {
         }
         float k = f - 89;
         if (k >= -1 && k < 97) {
-            float lit = (std::min)(1.0f, (k + 1) / 5.0f);
-            float op = powf((std::max)(0.0f, lit), 1 / 2.2f) * (k >= 85 ? LaunchFade(k - 85) : 1.0f);
+            float op = LaunchFadeIn(k) * (k >= 85 ? LaunchFade(k - 85) : 1.0f);
             if (launchOutAt >= 0) op *= LaunchFade(FramesSince(launchOutAt));
             int frame = k < 45 ? 0 : k < 86 ? static_cast<int>(k) - 44 : 41;
             wchar_t name[16];
@@ -18700,7 +18740,7 @@ void DrawLaunch() {
         // The owner's own loading mark, cut by tools\pack_game.py. Timed on w5
         // from the first black frame (19.567 s), in frames:
         //   0-41    black
-        //   42-47   the still mark fades in (linear in light, 5 frames)
+        //   43-48   the still mark fades in (LaunchFadeIn)
         //   then a loop of 320 frames (5.33 s) that began on frame 39:
         //     0-18 still, 19-73 the mark draws itself, 74-302 held,
         //     303-319 it folds back into the still mark.
@@ -18718,8 +18758,7 @@ void DrawLaunch() {
         if (f >= 41.5f) {
             int c = static_cast<int>(f - 39 + 0.5f) % 320;
             int frame = c < 19 ? 0 : c < 74 ? c - 18 : c < 303 ? 55 : c - 247;
-            float lit = (std::min)(1.0f, (f - 42) / 5.0f);
-            float op = powf((std::max)(0.0f, lit), 1 / 2.2f);
+            float op = LaunchFadeIn(f - 43);
             if (launchOutAt >= 0) op *= LaunchFade(FramesSince(launchOutAt));
             wchar_t name[16];
             swprintf_s(name, L"launch_%02d", frame);
@@ -21974,7 +22013,7 @@ void OnHomePressed() {
     dlg.open = false;
     entry.open = false;
     pressAt = -1;
-    flow.sheetAt = flow.leaveAt = flow.bareAt = flow.xAt = -1;
+    flow.sheetAt = flow.leaveAt = flow.bareAt = flow.xAt = flow.resumeAt = -1;
     if (cfg.menuStyle == 2 && stack.back() == Scr::Launch) flow.homeAt = now + 1.0 / 60.0; // back from the game
     else if (stack.size() > 1 || stack.back() != Scr::Home) fade = 1;
     stack = {Scr::Home};
@@ -21983,6 +22022,23 @@ void OnHomePressed() {
     for (int i = 0; i < static_cast<int>(games.size()) && i < 12; i++)
         if (games[i].id == runningId) gi = i;
     Touch();
+}
+
+bool MenuLeaving() {
+    return MenuGoing();
+}
+
+void OnResumed() {
+    if (cfg.menuStyle != 2) return;
+    flow.resumeAt = NextFrame();
+    flow.homeAt = -1;
+    Touch();
+}
+
+float ViewerShare() {
+    if (MenuGoing()) return 1 - Lerp(kResumeShare, 6, FramesSince(flow.resumeAt));
+    if (flow.homeAt >= 0) return 1 - Lerp(kBackShare, 12, FramesSince(flow.homeAt));
+    return -1;
 }
 
 // The game's first picture is about to be shown: the loading mark fades out
