@@ -1148,6 +1148,12 @@ void ResumeGame() {
     if (canUnminimise && !forceForeground) SDL_MinimizeWindow(window);
 }
 
+// The game is never shown inside NSW-Home here (no window thumbnail on this
+// platform), so a game in front is never the viewer.
+bool ViewerOn() {
+    return false;
+}
+
 bool LaunchCovering() {
     return gamePid && !menuHiddenForGame;
 }

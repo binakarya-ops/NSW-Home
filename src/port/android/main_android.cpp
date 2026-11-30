@@ -900,6 +900,12 @@ void ResumeGame() {
     // Never reached: no game is shown as running while the menu is in front.
 }
 
+// The game is never shown inside NSW-Home here (no window thumbnail on this
+// platform), so a game in front is never the viewer.
+bool ViewerOn() {
+    return false;
+}
+
 bool LaunchCovering() {
     return session.stage == Stage::Covering || session.stage == Stage::FadingOut;
 }
