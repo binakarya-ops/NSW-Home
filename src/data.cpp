@@ -13,7 +13,9 @@
 #include <shlobj.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -21,6 +23,12 @@
 #include <list>
 #include <mutex>
 #include <set>
+#include <thread>
+#ifndef _WIN32
+#include <cerrno>
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 Config cfg;
 
@@ -2895,6 +2903,9 @@ void LoadConfig() {
     if (const Json* o = j.get("played"))
         for (const auto& kv : o->obj)
             cfg.played[kv.first] = {kv.second.s("last"), static_cast<uint64_t>(kv.second.number("seconds", 0))};
+    if (const Json* a = j.get("playFolded"))
+        for (const Json& id : a->arr)
+            if (!id.str.empty()) cfg.playFolded.push_back(id.str);
 
     // Earlier versions knew one "ryujinx" and one "yuzu"; each program gets
     // its own identity, once.
@@ -3060,8 +3071,250 @@ void SaveConfig() {
              ", \"seconds\": " + std::to_string(kv.second.seconds) + "}";
         first = false;
     }
-    o += "}\n}\n";
+    o += "},\n  \"playFolded\": [";
+    for (size_t k = 0; k < cfg.playFolded.size(); k++) o += (k ? ", " : "") + Quote(cfg.playFolded[k]);
+    o += "]\n}\n";
     WriteAll(DataDir() + L"\\config.json", o.data(), o.size());
+}
+
+// ---- a running game's time, kept while it runs ------------------------------
+// A session's time goes into cfg.played when the game ends. NSW-Home can end
+// first without being asked (swiped away in a handheld's task switcher, ended
+// from the Task Manager, the power gone): so while a game runs its time so far
+// is written once a minute (NSWHOME_PLAYCHECK: seconds, for the tests) to a
+// record of its own, play-<pid>.json in the data folder, a whole new file each
+// time as config.json is, and the next start adds what a record says once the
+// program that wrote it is gone (FoldLeftPlay). A record is taken to be added
+// by renaming it, which only one program can do; and a session's id goes into
+// config.json ("playFolded") in the same write that adds its time, so that a
+// record still there after that write (an end in between) is not counted again.
+namespace {
+
+constexpr size_t kFoldedKept = 32;
+
+struct PlayState {
+    std::mutex m;
+    std::condition_variable wake;
+    std::thread clock; // writes the record while the game runs (none with a test's clock)
+    bool stop = false;
+    bool on = false; // a session is running
+    std::string user, game, id, start, born;
+    std::wstring path;
+    uint64_t base = 0;            // the clock at the session's start, ms
+    uint64_t written = 0;         // the clock when the record was last written
+    uint64_t (*now)() = nullptr;  // a test's clock (PlayTestClock)
+    unsigned seq = 0;
+    ~PlayState() { StopClock(); }
+    void StopClock() {
+        {
+            std::lock_guard<std::mutex> hold(m);
+            stop = true;
+        }
+        wake.notify_all();
+        if (clock.joinable()) clock.join();
+    }
+} play;
+
+uint64_t PlayNow() { return play.now ? play.now() : GetTickCount64(); }
+
+uint64_t PlayEvery() {
+    const long s = wcstol(Env(L"NSWHOME_PLAYCHECK").c_str(), nullptr, 10);
+    return (s > 0 ? static_cast<uint64_t>(s) : 60) * 1000;
+}
+
+uint32_t OwnPid() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<uint32_t>(getpid());
+#endif
+}
+
+// When the program `pid` was started, as the system counts it: 0 when no such
+// program runs, 1 when one runs whose start cannot be read.
+uint64_t ProcessBirth(uint32_t pid) {
+#ifdef _WIN32
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED ? 1 : 0;
+    FILETIME made, ended, kernel, user;
+    DWORD code = 0;
+    uint64_t born = 1;
+    if (GetProcessTimes(h, &made, &ended, &kernel, &user))
+        born = (static_cast<uint64_t>(made.dwHighDateTime) << 32) | made.dwLowDateTime;
+    if (GetExitCodeProcess(h, &code) && code != STILL_ACTIVE) born = 0; // ended, still held open somewhere
+    CloseHandle(h);
+    return born;
+#else
+    char path[40];
+    snprintf(path, sizeof path, "/proc/%u/stat", pid);
+    if (FILE* f = fopen(path, "rb")) {
+        char b[1024];
+        const size_t n = fread(b, 1, sizeof b - 1, f);
+        fclose(f);
+        b[n] = 0;
+        // "pid (name) state ppid ...": the 22nd field is its start, in clock ticks after boot.
+        const char* p = strrchr(b, ')');
+        if (!p) return 1;
+        if (p[1] == ' ' && (p[2] == 'Z' || p[2] == 'X')) return 0; // ended, not yet waited for
+        for (int field = 2; field < 22 && *p; p++)
+            if (*p == ' ') field++;
+        const unsigned long long t = strtoull(p, nullptr, 10);
+        return t > 1 ? t : 1;
+    }
+    return kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM ? 1 : 0;
+#endif
+}
+
+// (play.m held)
+void WritePlayRecord() {
+    const uint64_t at = PlayNow();
+    const std::string o = "{\"id\": " + Quote(play.id) + ", \"pid\": " + std::to_string(OwnPid()) +
+                          ", \"born\": " + Quote(play.born) + ", \"user\": " + Quote(play.user) +
+                          ", \"game\": " + Quote(play.game) + ", \"start\": " + Quote(play.start) +
+                          ", \"at\": " + Quote(NowIso()) + ", \"seconds\": " + std::to_string((at - play.base) / 1000) +
+                          "}\n";
+    WriteAll(play.path, o.data(), o.size());
+    play.written = at;
+}
+
+void PlayClockRuns() {
+    const uint64_t every = PlayEvery();
+    std::unique_lock<std::mutex> hold(play.m);
+    while (!play.stop) {
+        const uint64_t since = PlayNow() - play.written;
+        if (play.on && since >= every) {
+            WritePlayRecord();
+            continue;
+        }
+        play.wake.wait_for(hold, std::chrono::milliseconds(play.on ? every - since : every));
+    }
+}
+
+// The id of the session stopped; empty when none ran.
+std::string PlayStop() {
+    play.StopClock();
+    std::lock_guard<std::mutex> hold(play.m);
+    if (!play.on) return {};
+    play.on = false;
+    return play.id;
+}
+
+void NoteFolded(const std::string& id) {
+    cfg.playFolded.push_back(id);
+    if (cfg.playFolded.size() > kFoldedKept) cfg.playFolded.erase(cfg.playFolded.begin());
+}
+
+// "play-<pid>.json" and what goes after it ("", ".tmp", ".<taker>.fold").
+bool PlayName(const std::wstring& name, uint32_t& owner, std::wstring& rest) {
+    if (name.compare(0, 5, L"play-") != 0) return false;
+    wchar_t* end = nullptr;
+    owner = static_cast<uint32_t>(wcstoul(name.c_str() + 5, &end, 10));
+    if (end == name.c_str() + 5 || wcsncmp(end, L".json", 5) != 0) return false;
+    rest = end + 5;
+    return true;
+}
+
+} // namespace
+
+void PlayTestClock(uint64_t (*now)()) { play.now = now; }
+
+void PlayBegin(const std::string& user, const std::string& game) {
+    play.StopClock(); // (started again: the earlier start's record is replaced)
+    std::lock_guard<std::mutex> hold(play.m);
+    const uint32_t pid = OwnPid();
+    play.stop = false;
+    play.on = true;
+    play.user = user;
+    play.game = game;
+    play.born = std::to_string(ProcessBirth(pid));
+    play.start = NowIso();
+    play.id = std::to_string(pid) + "-" + play.born + "-" + std::to_string(++play.seq) + "-" + play.start;
+    play.path = DataDir() + L"\\play-" + std::to_wstring(pid) + L".json";
+    play.base = PlayNow();
+    WritePlayRecord();
+    if (!play.now) play.clock = std::thread(PlayClockRuns);
+}
+
+void PlayCheckpoint() {
+    std::lock_guard<std::mutex> hold(play.m);
+    if (play.on) WritePlayRecord();
+}
+
+void PlayTick() {
+    std::lock_guard<std::mutex> hold(play.m);
+    if (play.on && PlayNow() - play.written >= PlayEvery()) WritePlayRecord();
+}
+
+uint64_t PlayElapsedMs() {
+    std::lock_guard<std::mutex> hold(play.m);
+    return play.on ? PlayNow() - play.base : 0;
+}
+
+void PlayEnd(const std::string& user, const std::string& game, uint64_t seconds) {
+    const std::string id = PlayStop();
+    Played& p = cfg.played[user + "/" + game];
+    p.last = NowIso();
+    p.seconds += seconds;
+    if (!id.empty()) NoteFolded(id);
+    SaveConfig();
+    if (!id.empty()) DeleteFileW(play.path.c_str());
+}
+
+void PlayDrop() {
+    if (!PlayStop().empty()) DeleteFileW(play.path.c_str());
+}
+
+int FoldLeftPlay(uint64_t* seconds) {
+    const std::wstring dir = DataDir();
+    const uint32_t me = OwnPid();
+    std::vector<std::wstring> taken;
+    for (const DirEntry& e : ListDir(dir)) {
+        uint32_t owner = 0;
+        std::wstring rest;
+        if (e.dir || !PlayName(e.name, owner, rest)) continue;
+        const std::wstring path = dir + L"\\" + e.name;
+        const std::wstring take = dir + L"\\play-" + std::to_wstring(owner) + L".json." + std::to_wstring(me) + L".fold";
+        if (rest == L".tmp") { // a write cut short; the record it was to replace is whole
+            if (!ProcessBirth(owner)) DeleteFileW(path.c_str());
+            continue;
+        }
+        if (rest.empty()) {
+            // Left alone while the program that writes it runs (the same program:
+            // its number can have been given to another one since).
+            Json r;
+            const std::string born = LoadJson(path, r) ? r.s("born") : std::string();
+            const uint64_t b = ProcessBirth(owner);
+            if (b && (born.empty() || b == 1 || std::to_string(b) == born)) continue;
+        } else {
+            // Taken by a start that ended before it was done with it.
+            wchar_t* end = nullptr;
+            const uint32_t taker = rest[0] == L'.' ? static_cast<uint32_t>(wcstoul(rest.c_str() + 1, &end, 10)) : 0;
+            if (!end || wcscmp(end, L".fold") != 0 || taker == me || ProcessBirth(taker)) continue;
+        }
+        if (MoveFileExW(path.c_str(), take.c_str(), 0)) taken.push_back(take); // else another start took it first
+    }
+    int n = 0;
+    uint64_t sum = 0;
+    for (const std::wstring& take : taken) {
+        Json r;
+        if (!LoadJson(take, r)) continue;
+        const std::string id = r.s("id"), user = r.s("user"), game = r.s("game");
+        if (id.empty() || user.empty() || game.empty() ||
+            std::find(cfg.playFolded.begin(), cfg.playFolded.end(), id) != cfg.playFolded.end())
+            continue;
+        const uint64_t s = static_cast<uint64_t>(r.number("seconds", 0));
+        Played& p = cfg.played[user + "/" + game];
+        p.seconds += s;
+        const std::string at = r.s("at", r.s("start"));
+        if (at > p.last) p.last = at; // (as an end would have left it, unless played since)
+        NoteFolded(id);
+        n++;
+        sum += s;
+    }
+    if (n) SaveConfig();
+    for (const std::wstring& take : taken) DeleteFileW(take.c_str());
+    if (seconds) *seconds = sum;
+    return n;
 }
 
 // The language a config with none has: Spanish when it was written before

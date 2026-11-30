@@ -345,11 +345,10 @@ void EndSession(bool failed) {
     session = Session();
     runningId.clear();
     if (played) {
-        Played& p = cfg.played[CurUser().id + "/" + id];
-        p.last = NowIso();
-        p.seconds += elapsed / 1000;
-        SaveConfig();
+        PlayEnd(CurUser().id, id, elapsed / 1000);
         Log("back in front after %llu ms", static_cast<unsigned long long>(elapsed));
+    } else {
+        PlayDrop();
     }
     // An emulator that hands the screen back within seconds did not start the
     // game: the menu says so, as it does on a PC.
@@ -370,6 +369,10 @@ void Fire() {
     session.stage = Stage::InFront;
     session.at = GetTickCount64();
     session.leftFront = false;
+    // Its time is kept on disk from now, by a thread of its own: this loop is
+    // parked while the emulator has the screen, and the system may end this
+    // app then (swiped away from the recent apps) without a word.
+    PlayBegin(CurUser().id, session.id);
 }
 
 void TrackGame() {
@@ -762,11 +765,13 @@ void HandleEvent(const SDL_Event& e) {
     switch (e.type) {
     case SDL_QUIT:
     case SDL_APP_TERMINATING:
+        PlayCheckpoint(); // what follows may not be waited for
         quit = true;
         break;
-    case SDL_APP_WILLENTERBACKGROUND:
-    case SDL_APP_DIDENTERBACKGROUND:
+    case SDL_APP_WILLENTERBACKGROUND: // (onPause)
+    case SDL_APP_DIDENTERBACKGROUND:  // (onStop)
         OnBackground();
+        PlayCheckpoint();
         break;
     case SDL_APP_DIDENTERFOREGROUND:
         OnForeground();
@@ -904,6 +909,11 @@ bool LaunchCovering() {
     return session.stage == Stage::Covering || session.stage == Stage::FadingOut;
 }
 
+// No game viewer here: the emulator's own window is what is shown.
+bool ViewerOn() {
+    return false;
+}
+
 void RevealGame() {
     if (LaunchCovering()) Fire();
 }
@@ -1029,6 +1039,11 @@ int main(int, char**) {
 
     if (!gfx::Init()) return 1;
     LoadConfig();
+    {
+        uint64_t kept = 0; // a game's time from before the system last ended this app, as far as it was kept
+        if (const int n = FoldLeftPlay(&kept))
+            Log("play time kept from %d earlier session(s): %llu s", n, static_cast<unsigned long long>(kept));
+    }
     droid::RefreshGrants();
     RefreshEmulators();
 

@@ -156,6 +156,9 @@ struct Config {
     // -> words, used instead of the install's). Never empty strings.
     std::map<std::string, std::wstring> emuArgs, gameArgs;
     std::map<std::string, Played> played; // key: "<user id>/<game id>"
+    // The latest sessions whose time is in `played` (see PlayBegin), so that
+    // none is added twice. Oldest first.
+    std::vector<std::string> playFolded;
     std::vector<User> users; // never empty after LoadConfig
     int currentUser = 0;
     std::vector<PcGame> pcGames;
@@ -271,6 +274,24 @@ void PrepareEmulator(const std::string& emuId, int screenX, int screenY, const s
 void PlaceEmulatorWindow(const std::string& emuId, int x, int y, int screenWidth, int screenNumber);
 void LoadConfig();
 void SaveConfig();
+// A running game's time, kept on disk while it runs so that it survives
+// NSW-Home being ended without warning (see data.cpp). PlayBegin when the game
+// starts (its clock starts too); PlayCheckpoint writes the time so far at once,
+// from any thread (the system is ending NSW-Home); PlayEnd adds `seconds` to
+// cfg.played and saves the config, PlayDrop ends a session that is not counted.
+// FoldLeftPlay, at start after LoadConfig: adds what the sessions of programs
+// that ended without that left behind; returns how many, `seconds` their sum.
+void PlayBegin(const std::string& user, const std::string& game);
+void PlayCheckpoint();
+void PlayEnd(const std::string& user, const std::string& game, uint64_t seconds);
+void PlayDrop();
+int FoldLeftPlay(uint64_t* seconds = nullptr);
+// Tests: a clock of their own (ms) instead of the system's, with no thread
+// writing the record; PlayTick writes it when it is due. PlayElapsedMs: the
+// running session's time so far by that clock.
+void PlayTestClock(uint64_t (*now)());
+void PlayTick();
+uint64_t PlayElapsedMs();
 // The menu's language as the firmware's code ("USen", "EUes"...): the chosen one, or what a
 // config without one stands for.
 std::string MenuLanguage();

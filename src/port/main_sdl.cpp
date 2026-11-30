@@ -585,10 +585,7 @@ void OnGameExited() {
 
     std::string id = runningId;
     runningId.clear();
-    Played& p = cfg.played[CurUser().id + "/" + id];
-    p.last = NowIso();
-    p.seconds += elapsed / 1000;
-    SaveConfig();
+    PlayEnd(CurUser().id, id, elapsed / 1000);
     Log("emulator exited after %llu ms", static_cast<unsigned long long>(elapsed));
 
     ShowMenu();
@@ -901,7 +898,8 @@ void HandleEvent(const SDL_Event& e) {
         return;
     }
     switch (e.type) {
-    case SDL_QUIT:
+    case SDL_QUIT: // (also SIGTERM and SIGINT, the session ending)
+        PlayCheckpoint(); // what follows may not be waited for
         quit = true;
         break;
     case SDL_RENDER_TARGETS_RESET: // what the textures held is gone
@@ -1131,6 +1129,7 @@ std::string LaunchGame(const std::string& id) {
 
     gamePid = pid;
     gameStart = GetTickCount64();
+    PlayBegin(CurUser().id, id); // its time is kept on disk from now (see PlayBegin)
     gameReadyAt = 0;
     closeAskedAt = 0;
     closeForced = false;
@@ -1150,6 +1149,11 @@ void ResumeGame() {
 
 bool LaunchCovering() {
     return gamePid && !menuHiddenForGame;
+}
+
+// No game viewer here: the emulator's own window is what is shown.
+bool ViewerOn() {
+    return false;
 }
 
 void RevealGame() {
@@ -1722,6 +1726,13 @@ int main(int argc, char** argv) {
         gfx::Shutdown();
         return 0;
     }
+    // The time of a game that was running when NSW-Home was last killed (or
+    // lost its power), as far as it was kept.
+    {
+        uint64_t kept = 0;
+        if (const int n = FoldLeftPlay(&kept))
+            Log("play time kept from %d earlier session(s): %llu s", n, static_cast<unsigned long long>(kept));
+    }
     if (!simulate) DetectNativeEmulators();
 
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1"); // the Guide button must reach us behind a game
@@ -1900,6 +1911,9 @@ int main(int argc, char** argv) {
             while (waitpid(gamePid, &status, 0) < 0 && errno == EINTR) {
             }
         }
+        // Its time counts up to here. (NSW-Home killed from outside leaves the
+        // game's group running; the next start counts the time kept until then.)
+        if (!runningId.empty()) PlayEnd(CurUser().id, runningId, (GetTickCount64() - gameStart) / 1000);
     }
     SDL_HideWindow(window);
     if (scanThread.joinable()) scanThread.join(); // a scan in flight still reads the config
