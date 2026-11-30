@@ -1159,10 +1159,7 @@ void OnGameExited() {
     SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     std::string id = runningId;
     runningId.clear();
-    Played& p = cfg.played[CurUser().id + "/" + id];
-    p.last = NowIso();
-    p.seconds += elapsed / 1000;
-    SaveConfig();
+    PlayEnd(CurUser().id, id, elapsed / 1000);
     if (AltF4Seen()) {
         Log(L"the game ended with Alt+F4: ending NSW-Home");
         quit = true;
@@ -3688,6 +3685,14 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
         quit = true;
         return 0;
+    case WM_QUERYENDSESSION:
+        // Windows is shutting down or signing out, and may end NSW-Home without
+        // another word: the running game's time so far is on disk first.
+        PlayCheckpoint();
+        return TRUE;
+    case WM_ENDSESSION:
+        if (wp) PlayCheckpoint();
+        return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
@@ -3792,6 +3797,7 @@ static void FollowGame(HANDLE proc, DWORD pid, const Game* game, const EmuDef* d
     showHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, OnEmulatorShow, gamePid, 0,
                                WINEVENT_OUTOFCONTEXT);
     gameStart = GetTickCount64();
+    PlayBegin(CurUser().id, id); // its time is kept on disk from now (a start made again begins again)
     gameWindowSeen = 0;
     gameReadyAt = 0;
     renderSince = 0;
@@ -4740,6 +4746,11 @@ struct ScriptStep {
     int frame;
     std::wstring what;
 };
+// The script's frame, and the clock a game started by RUN keeps its time by
+// (60 frames a second, as the frames are drawn).
+static int seqFrame = 0;
+static bool seqPlaying = false;
+static uint64_t SeqClock() { return static_cast<uint64_t>(seqFrame) * 1000 / 60; }
 
 static void RunStep(std::wstring what) {
     // "LEFT+" is LEFT arriving as a repeat of a held key.
@@ -4808,10 +4819,19 @@ static void RunStep(std::wstring what) {
         ui::OnResumed(); // the running game resumed from the menu (the menu's part of ViewerResume)
     } else if (what == L"RUN" && !games.empty()) {
         runningId = games[0].id; // a game is running (suspended) without the launch sequence
+        PlayBegin(CurUser().id, runningId); // with its time kept as a real one's (by the script's clock)
+        seqPlaying = true;
     } else if (what == L"EXIT" && !runningId.empty()) {
         std::string id = runningId; // the running game ended
         runningId.clear();
+        if (seqPlaying) PlayEnd(CurUser().id, id, PlayElapsedMs() / 1000);
+        seqPlaying = false;
         ui::OnGameExit(id, false);
+    } else if (what == L"KILL") {
+        // NSW-Home ended from outside right here (the Task Manager, a handheld's
+        // task switcher): nothing of its own runs on the way out.
+        Log(L"killed");
+        TerminateProcess(GetCurrentProcess(), 9);
     } else if (what == L"NOCLOSE") {
         simNoClose = true;
     } else if (what == L"STATE") {
@@ -4836,6 +4856,7 @@ static void RunStep(std::wstring what) {
 // `script` is a comma-separated list of <step>@<frame>, e.g. "A@0,RIGHT@40,A@90,B@200".
 // Steps: A B X Y UP DOWN LEFT RIGHT PLUS MINUS L R, plus HOME, RESUME, RUN and EXIT (see RunStep),
 // STATE (--log: the menu's state, ui::DebugState) and NOCLOSE (the game ignores a close).
+// KILL ends the program at once, as the Task Manager does (the play time tests).
 // PAD:<pad>:<button> holds a made-up pad's own button (pads::DebugFake; -1 lets go).
 // A direction followed by '+' (LEFT+@24) arrives as a repeat of a held key.
 // While something takes text: TYPE (the letter x), ENTER, ESC, CHAR:<c> (that
@@ -4881,6 +4902,9 @@ static int RunShotSeq(const std::wstring& screen, const std::wstring& dir, int f
     }
     if (steps.empty()) steps.push_back({0, L"A"});
 
+    PlayTestClock(SeqClock);
+    uint64_t kept = 0;
+    if (const int n = FoldLeftPlay(&kept)) Log(L"play time kept from %d earlier session(s): %llu s", n, kept);
     games = ScanLibrary();
     UINT shotW, shotH;
     ShotSize(shotW, shotH);
@@ -4893,11 +4917,13 @@ static int RunShotSeq(const std::wstring& screen, const std::wstring& dir, int f
         gfx::End();
     }
     for (int f = 0; f < frames; f++, i++) {
+        seqFrame = f;
         for (const auto& st : steps)
             if (st.frame == f) {
                 RunStep(st.what);
                 if (st.what[0] == L'M') Log(L"%s: pointer %s", st.what.c_str(), ui::MouseWantsHand() ? L"hand" : L"arrow");
             }
+        PlayTick();
         ui::Draw(i / 60.0, 1.0f / 60.0f);
         gfx::End();
         if (dir.empty()) continue; // no folder: just run the frames (soak and timing runs)
@@ -4905,6 +4931,7 @@ static int RunShotSeq(const std::wstring& screen, const std::wstring& dir, int f
         swprintf_s(name, L"\\f_%03d.png", f);
         if (!gfx::SaveOffscreenPng(dir + name)) return 3;
     }
+    if (seqPlaying) PlayDrop(); // a game still "running" when the script is done leaves no time behind
     return 0;
 }
 
@@ -5415,6 +5442,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         if (HWND other = FindWindowW(L"NSWHomeWindow", nullptr)) SetForegroundWindow(other);
         return 0;
     }
+    // The time of a game that was running when NSW-Home was last ended from
+    // outside (or lost its power), as far as it was kept.
+    {
+        uint64_t kept = 0;
+        if (const int n = FoldLeftPlay(&kept)) Log(L"play time kept from %d earlier session(s): %llu s", n, kept);
+    }
+    // A console window being closed (or signing out) from one NSW-Home was started in.
+    SetConsoleCtrlHandler(
+        [](DWORD) -> BOOL {
+            PlayCheckpoint();
+            return FALSE;
+        },
+        TRUE);
 
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.lpfnWndProc = WndProc;
@@ -5526,13 +5566,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
 
     // Turning the console off ends the game too; its window may be hidden and
-    // would otherwise be left running with no way to reach it.
+    // would otherwise be left running with no way to reach it. Its time
+    // counts up to here. (NSW-Home ended from outside, by the Task Manager or a
+    // handheld's task switcher, leaves the game running: the job has no
+    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, and the next start counts the time
+    // kept on disk until then, see PlayBegin.)
     if (gameProc) {
         // (A PC game is asked first and given a moment: it may be saving.)
         HWND w = gamePc ? PcWindow(true) : nullptr;
         if (w && PostMessageW(w, WM_CLOSE, 0, 0)) WaitForSingleObject(gameProc, kPcCloseMs);
         if (gameJob) TerminateJobObject(gameJob, 0);
         else EndGameProcesses();
+        if (!runningId.empty()) PlayEnd(CurUser().id, runningId, (GetTickCount64() - gameStart) / 1000);
     }
     pads::Stop();
     MixStop();
