@@ -4349,7 +4349,13 @@ void DrawHome(float dt) {
         if (i < shown) HitShape(TileRadius(kTile));
         else if (s2) HitShape(x + 113 - 78.5f, tileY + kTile / 2 - 78.5f, 157, 157, 78.5f); // the round button
         AddHit(x, tileY, kTile, kTile, [i] {
-            if (homeRow == 1 && gi == i) OnButtonImpl(Btn::A);
+            // Pointer mode: one click opens it, as a tap does on the console.
+            if (PointerMode()) {
+                homeRow = 1;
+                gi = i;
+                rowFx.run = false;
+                OnButtonImpl(Btn::A);
+            } else if (homeRow == 1 && gi == i) OnButtonImpl(Btn::A);
             else {
                 homeRow = 1;
                 gi = i;
@@ -5309,7 +5315,7 @@ void DrawAll(float dt, Scr scr) {
             else Cursor(x - 7, y - 7, AL().tile + 14, AL().tile + 14, 3.0f);
         }
         AddHit(x, y, AL().tile, AL().tile, [i, selp, picking] {
-            if (*selp == i || picking) {
+            if (*selp == i || picking || PointerMode()) {
                 *selp = i;
                 OnButtonImpl(Btn::A);
             } else {
@@ -5536,8 +5542,10 @@ void DrawGroups(float dt) {
             }
         }
         AddHit(x, y, AL().tile, AL().tile, [i] {
-            if (groupsSel == i) OnButtonImpl(Btn::A);
-            else {
+            if (groupsSel == i || PointerMode()) {
+                groupsSel = i;
+                OnButtonImpl(Btn::A);
+            } else {
                 groupsSel = i;
                 PlaySfx(Sfx::Move);
             }
