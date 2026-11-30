@@ -4350,12 +4350,7 @@ void DrawHome(float dt) {
         else if (s2) HitShape(x + 113 - 78.5f, tileY + kTile / 2 - 78.5f, 157, 157, 78.5f); // the round button
         AddHit(x, tileY, kTile, kTile, [i] {
             if (homeRow == 1 && gi == i) OnButtonImpl(Btn::A);
-            else if (PointerMode()) { // no focus to move first: the click is the press
-                homeRow = 1;
-                gi = i;
-                rowFx.run = false;
-                OnButtonImpl(Btn::A);
-            } else {
+            else {
                 homeRow = 1;
                 gi = i;
                 rowFx.run = false;

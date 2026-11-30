@@ -86,15 +86,18 @@ for pair in 2560x1080:1920x1080 3440x1440:2560x1440 5120x1440:2560x1440 5120x216
   reg capture-notice-2 0 0 330 72 -1 "the capture notice is not in the top left corner"
   # Clicks: an extra column of the software grid (both styles); on HOME, with the third game
   # focused, the part of the first tile that lies beyond the 16:9 space's left edge.
+  # (Style 2: a click puts the menu in pointer mode, which shows no focus; the
+  # UP after it only brings the focus back, on the clicked tile.)
   for st in 1 2; do
+    back=$([ $st = 2 ] && echo ",UP@26" || true)
     p=$($CHECK point $size $st all 7 0.5)
     out="$T/shots/$size/click_all$st"; mkdir -p "$out"
-    run "$EXE" $size --shotseq all-$st "$(W "$out")" 40 "PCLICK:$p@20" || true
+    run "$EXE" $size --shotseq all-$st "$(W "$out")" 40 "PCLICK:$p@20$back" || true
     last=$(ls "$out" | tail -1)
     $CHECK click "$(W "$out/$last")" $size $st all 7 0 || fail "$size style $st: the click on the eighth tile of the grid"
     p=$($CHECK point $size $st home 0 0.1)
     out="$T/shots/$size/click_home$st"; mkdir -p "$out"
-    run "$EXE" $size --shotseq home-$st "$(W "$out")" 40 "RIGHT@2,RIGHT@6,PCLICK:$p@20" || true
+    run "$EXE" $size --shotseq home-$st "$(W "$out")" 40 "RIGHT@2,RIGHT@6,PCLICK:$p@20$back" || true
     last=$(ls "$out" | tail -1)
     $CHECK click "$(W "$out/$last")" $size $st home 0 2 || fail "$size style $st: the click on the first tile's outer part"
   done
