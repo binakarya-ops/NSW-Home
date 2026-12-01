@@ -144,6 +144,8 @@ struct Config {
     // front: "PrintScreen", "F9", "Ctrl+F9", "Pause", "Insert", "ScrollLock",
     // a letter or a digit, with any of Ctrl+ Alt+ Shift+ before it. Empty: none.
     std::string captureKey = "PrintScreen";
+    std::string steamGridDbApiKey; // optional local key; never sent to any host but SteamGridDB
+    int steamGridDbResolution = 1024;
     std::vector<int> homeKeyboardKeys;
     uint32_t homePadButtons = 0;
     // Console options that have no equivalent on a PC but are remembered as the
@@ -244,6 +246,7 @@ std::string AddPcGame(const std::wstring& exe, const std::wstring& name);
 void BeginHomeShortcutCapture(bool keyboard);
 #endif
 std::wstring PcIconFile(const std::string& id);
+std::wstring PcSteamGridFile(const std::string& id, const std::string& token);
 void RenamePcGame(const std::string& id, const std::wstring& name);
 // The words put after the program's quoted path when it starts, as typed.
 void SetPcGameArgs(const std::string& id, const std::wstring& args);

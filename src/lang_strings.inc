@@ -16,6 +16,31 @@
 // To add a string: copy a line of the right kind, keep it in its group. `tools/lang_missing.py`
 // lists the texts drawn on screen that have no line here.
 
+O("Cambiar ubicación del programa", "Change program location", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Ubah lokasi program")
+O("Clave API de SteamGridDB", "SteamGridDB API key", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Kunci API SteamGridDB")
+O("Resolución de cover SteamGridDB", "SteamGridDB cover resolution", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Resolusi cover SteamGridDB")
+O("No se encontraron carátulas cuadradas de SteamGridDB con la resolución seleccionada (%1).", "No square SteamGridDB covers were found at the selected resolution (%1).", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Tidak ditemukan cover persegi SteamGridDB pada resolusi yang dipilih (%1).")
+O("No configurada", "Not set", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Belum diatur")
+O("Configurada", "Set", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Diatur")
+O("Buscar carátula en SteamGridDB", "Find cover on SteamGridDB", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Cari cover di SteamGridDB")
+O("Buscando carátulas en SteamGridDB…", "Searching SteamGridDB for covers…", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Mencari cover di SteamGridDB…")
+O("Buscando el juego en SteamGridDB…", "Searching for the game on SteamGridDB…", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Mencari game di SteamGridDB…")
+O("Configura primero la clave API en Ajustes > NSW-Home.", "Set the API key first in Settings > NSW-Home.", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Atur kunci API terlebih dahulu di Pengaturan > NSW-Home.")
+O("SteamGridDB rechazó la clave API. Comprueba que sea válida.", "SteamGridDB rejected the API key. Check that it is valid.", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "SteamGridDB menolak kunci API. Pastikan kunci valid.")
+O("No se pudo buscar el juego en SteamGridDB.", "Could not search SteamGridDB for the game.", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Tidak dapat mencari game di SteamGridDB.")
+O("No se encontraron juegos con ese nombre en SteamGridDB.", "No games with that name were found on SteamGridDB.", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Game dengan nama tersebut tidak ditemukan di SteamGridDB.")
+O("Elige el juego de SteamGridDB", "Choose the SteamGridDB game", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Pilih game SteamGridDB")
+O("Elige una carátula", "Choose a cover", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Pilih cover")
+O("Carátula de SteamGridDB %1 (%2×%3)", "SteamGridDB cover %1 (%2×%3)", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Cover SteamGridDB %1 (%2×%3)")
+O("No se encontró ninguna carátula cuadrada de 512 × 512 o 1024 × 1024 para este juego.", "No square 512 × 512 or 1024 × 1024 cover was found for this game.", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Tidak ditemukan cover persegi 512 × 512 atau 1024 × 1024 untuk game ini.")
+O("No se pudieron obtener las carátulas de SteamGridDB.", "Could not retrieve SteamGridDB covers.", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Tidak dapat mengambil cover SteamGridDB.")
+O("Descargando la carátula…", "Downloading the cover…", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Mengunduh cover…")
+O("No se pudo descargar o procesar la carátula de SteamGridDB.", "Could not download or process the SteamGridDB cover.", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Tidak dapat mengunduh atau memproses cover SteamGridDB.")
+O("No se pudo guardar la carátula.", "Could not save the cover.", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Tidak dapat menyimpan cover.")
+O("Windows error: %1", "Windows error: %1", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Kode kesalahan Windows: %1")
+O("El acceso directo no contiene un programa ejecutable válido.", "The shortcut does not point to a valid executable.", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Shortcut tidak mengarah ke file executable yang valid.")
+O("Elige un juego o programa, no un emulador.", "Choose a game or program, not an emulator.", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Pilih game atau program, bukan emulator.")
+
 // ---- names, the same in every language
 K("NSW-Home")
 K("Ryujinx")
