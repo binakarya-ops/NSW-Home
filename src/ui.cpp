@@ -14356,6 +14356,20 @@ void PcOptions() {
                                             : L"Se pasan tal cual a la aplicación al iniciarla. No todas las aplicaciones las usan.";
             rows.push_back(args);
         }
+#ifdef _WIN32
+        if (game->aumid.empty()) {
+            Row native = TogRow(LangText(L"Usar la ventana nativa del juego"), game->nativeWindow, [id] {
+                for (PcGame& saved : cfg.pcGames)
+                    if (saved.id == id) {
+                        saved.nativeWindow = !saved.nativeWindow;
+                        if (Game* current = FindGame(id)) current->nativeWindow = saved.nativeWindow;
+                        break;
+                    }
+                SaveConfig();
+            }, LangText(L"Se aplicará en el próximo inicio. NSW-Home se oculta mientras juegas; usa el atajo de teclado para volver."));
+            rows.push_back(std::move(native));
+        }
+#endif
         GameImageRows(rows, id);
         if (*epic) {
             // An Epic Games Launcher game: through the launcher (by default when
@@ -14598,6 +14612,72 @@ std::vector<Row> NSWHomeRows() {
         cfg.sounds = !cfg.sounds;
         SaveConfig();
     }));
+#ifdef _WIN32
+    {
+        auto keyboardValue = [] {
+            if (cfg.homeKeyboardKeys.empty()) return LangText(L"Off");
+            std::wstring out;
+            for (int vk : cfg.homeKeyboardKeys) {
+                std::wstring key;
+                if (vk >= 'A' && vk <= 'Z') key = static_cast<wchar_t>(vk);
+                else if (vk >= '0' && vk <= '9') key = static_cast<wchar_t>(vk);
+                else if (vk >= VK_F1 && vk <= VK_F24) key = L"F" + std::to_wstring(vk - VK_F1 + 1);
+                else if (vk == VK_LSHIFT) key = L"Left Shift";
+                else if (vk == VK_RSHIFT) key = L"Right Shift";
+                else if (vk == VK_LCONTROL) key = L"Left Ctrl";
+                else if (vk == VK_RCONTROL) key = L"Right Ctrl";
+                else if (vk == VK_LMENU) key = L"Left Alt";
+                else if (vk == VK_RMENU) key = L"Right Alt";
+                else if (vk == VK_SHIFT) key = L"Shift";
+                else if (vk == VK_CONTROL) key = L"Ctrl";
+                else if (vk == VK_MENU) key = L"Alt";
+                else if (vk == VK_LWIN || vk == VK_RWIN) key = L"Win";
+                else {
+                    wchar_t name[64] = {};
+                    const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
+                    if (GetKeyNameTextW(static_cast<LONG>(scan << 16), name, ARRAYSIZE(name))) key = name;
+                    else key = L"VK " + std::to_wstring(vk);
+                }
+                if (!out.empty()) out += L" + ";
+                out += key;
+            }
+            lang::Ignore(out);
+            return out;
+        };
+        auto gamepadValue = [] {
+            if (!cfg.homePadButtons) return LangText(L"Off");
+            static const struct { uint16_t bit; const wchar_t* name; } buttons[] = {
+                {0x0001, L"↑"}, {0x0002, L"↓"}, {0x0004, L"←"}, {0x0008, L"→"},
+                {0x0010, L"Start"}, {0x0020, L"Select"}, {0x0040, L"L3"}, {0x0080, L"R3"},
+                {0x0100, L"LB"}, {0x0200, L"RB"}, {0x0400, L"Guide"}, {0x1000, L"A"},
+                {0x2000, L"B"}, {0x4000, L"X"}, {0x8000, L"Y"}};
+            std::wstring out;
+            for (const auto& button : buttons)
+                if (cfg.homePadButtons & button.bit) {
+                    if (!out.empty()) out += L" + ";
+                    out += button.name;
+                }
+            lang::Ignore(out);
+            return out;
+        };
+        auto edit = [](bool keyboard) {
+            const std::wstring title = LangText(keyboard ? L"Keyboard shortcut" : L"Controller shortcut");
+            Pick(title, {LangText(L"Capture combination"), LangText(L"Off")}, 0, [keyboard](int choice) {
+                if (choice == 0) {
+                    BeginHomeShortcutCapture(keyboard);
+                    Info(LangText(keyboard ? L"Hold the desired keyboard keys together, then release them to save."
+                                           : L"Hold the desired controller buttons together, then release them to save."));
+                } else if (choice == 1) {
+                    if (keyboard) cfg.homeKeyboardKeys.clear();
+                    else cfg.homePadButtons = 0;
+                    SaveConfig();
+                }
+            });
+        };
+        rows.push_back(ValRow(LangText(L"Keyboard shortcut"), keyboardValue(), [edit] { edit(true); }));
+        rows.push_back(ValRow(LangText(L"Controller shortcut"), gamepadValue(), [edit] { edit(false); }));
+    }
+#endif
     if (!OnAndroid()) { // [android] always full screen, on the one display: neither row
     rows.push_back(TogRow(L"Pantalla completa", cfg.fullscreen, [] {
         cfg.fullscreen = !cfg.fullscreen;
@@ -22610,6 +22690,10 @@ void OnHomePressed() {
     for (int i = 0; i < static_cast<int>(games.size()) && i < 12; i++)
         if (games[i].id == runningId) gi = i;
     Touch();
+}
+
+void OnHomeShortcutCaptureFinished(bool saved) {
+    Info(LangText(saved ? L"Shortcut saved." : L"Shortcut capture timed out; no change was made."));
 }
 
 bool MenuLeaving() {

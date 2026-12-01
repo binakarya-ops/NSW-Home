@@ -2826,6 +2826,15 @@ void LoadConfig() {
     cfg.setupDone = j.boolean("setupDone", false);
     cfg.friendsAsked = j.boolean("friendsAsked", false);
     if (const Json* k = j.get("captureKey")) cfg.captureKey = k->str;
+    cfg.homeKeyboardKeys.clear();
+    if (const Json* a = j.get("homeKeyboardKeys"))
+        for (const Json& key : a->arr)
+            if (key.type == Json::Num && key.num >= 8 && key.num <= 255)
+                cfg.homeKeyboardKeys.push_back(static_cast<int>(key.num));
+    std::sort(cfg.homeKeyboardKeys.begin(), cfg.homeKeyboardKeys.end());
+    cfg.homeKeyboardKeys.erase(std::unique(cfg.homeKeyboardKeys.begin(), cfg.homeKeyboardKeys.end()), cfg.homeKeyboardKeys.end());
+    const double homePadButtons = j.number("homePadButtons", 0);
+    cfg.homePadButtons = homePadButtons >= 0 && homePadButtons <= 0xFFFF ? static_cast<uint32_t>(homePadButtons) : 0;
     cfg.defaultEmu = j.s("defaultEmu");
     cfg.currentUser = static_cast<int>(j.number("currentUser", 0));
     if (const Json* a = j.get("users"))
@@ -2840,7 +2849,7 @@ void LoadConfig() {
         for (const auto& g : a->arr)
             if (!g.s("id").empty() && !g.s("exe").empty())
                 cfg.pcGames.push_back({g.s("id"), Widen(g.s("exe")), Widen(g.s("name")), Widen(g.s("args")), Widen(g.s("aumid")),
-                                       g.s("art"), g.s("launcher")});
+                                       g.s("art"), g.s("launcher"), g.boolean("nativeWindow", false)});
     cfg.ownFirmware = Widen(j.s("ownFirmware"));
     cfg.ownKeys = Widen(j.s("ownKeys"));
     cfg.title = Widen(j.s("title"));
@@ -2992,6 +3001,10 @@ void SaveConfig() {
     flag("friendsAsked", cfg.friendsAsked);
     o += "  \"monitor\": " + std::to_string(cfg.monitor) + ",\n";
     o += "  \"captureKey\": " + Quote(cfg.captureKey) + ",\n";
+    o += "  \"homeKeyboardKeys\": [";
+    for (size_t i = 0; i < cfg.homeKeyboardKeys.size(); i++)
+        o += std::string(i ? ", " : "") + std::to_string(cfg.homeKeyboardKeys[i]);
+    o += "],\n  \"homePadButtons\": " + std::to_string(cfg.homePadButtons) + ",\n";
     o += "  \"emuIdent\": 1,\n";
     o += "  \"menuStyle\": " + std::to_string(cfg.menuStyle) + ",\n";
     o += "  \"defaultEmu\": " + Quote(cfg.defaultEmu) + ",\n";
@@ -3024,7 +3037,8 @@ void SaveConfig() {
              ", \"name\": " + Quote(cfg.pcGames[i].name) + ", \"args\": " + Quote(cfg.pcGames[i].args) +
              (cfg.pcGames[i].aumid.empty() ? std::string() : ", \"aumid\": " + Quote(cfg.pcGames[i].aumid)) +
              (cfg.pcGames[i].art.empty() ? std::string() : ", \"art\": " + Quote(cfg.pcGames[i].art)) +
-             (cfg.pcGames[i].launcher.empty() ? std::string() : ", \"launcher\": " + Quote(cfg.pcGames[i].launcher)) + "}";
+             (cfg.pcGames[i].launcher.empty() ? std::string() : ", \"launcher\": " + Quote(cfg.pcGames[i].launcher)) +
+             (cfg.pcGames[i].nativeWindow ? ", \"nativeWindow\": true" : "") + "}";
     o += "],\n";
     o += "  \"gameDirs\": [";
     for (size_t i = 0; i < cfg.gameDirs.size(); i++) o += (i ? ", " : "") + Quote(cfg.gameDirs[i]);
@@ -3939,6 +3953,7 @@ std::vector<Game> ScanLibrary() {
         Game g;
         g.id = p.id;
         g.pc = true;
+        g.nativeWindow = p.nativeWindow;
         g.name = p.name;
         g.file = p.exe;
         g.args = p.args;
