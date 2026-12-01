@@ -109,6 +109,7 @@ struct PcGame {
     // launcher, "direct" its program itself; empty: as its manifest says it needs.
     std::string launcher;
     bool nativeWindow = false; // leave this program's window visible to Windows and Game Bar
+    std::wstring workingDir; // optional working directory from a Windows shortcut
 };
 
 // A group of software (issue #23), as the console has them since 14.0: a name
@@ -192,6 +193,7 @@ struct Game {
     std::string id; // title ID, "file:<path>" when it could not be read, or a PcGame's id
     bool pc = false; // a program of this system: started directly, no emulator (`file` is the program)
     bool nativeWindow = false; // keep the PC game's window native for Windows and Game Bar
+    std::wstring workingDir;
     std::wstring args; // pc: see PcGame
     std::wstring aumid; // pc: a Store app's (see PcGame); `file` is then "shell:AppsFolder\<aumid>"
     std::string titleId;
@@ -239,8 +241,15 @@ bool UsingOwnFirmware();
 // PcIconFile: where its picture is kept (a PNG; missing when it has none).
 // Removing one forgets it and its picture; the program is never touched.
 std::string PcGameId(const std::wstring& exe);
-std::string AddPcGame(const std::wstring& exe, const std::wstring& name);
+std::string AddPcGame(const std::wstring& exe, const std::wstring& name, const std::wstring& args = {},
+                      const std::wstring& workingDir = {});
+std::string RelinkPcGame(const std::string& id, const std::wstring& exe);
 #ifdef _WIN32
+struct PickedProgram {
+    bool selected = false;
+    std::wstring exe, args, workingDir;
+};
+PickedProgram PickProgram();
 void BeginHomeShortcutCapture(bool keyboard);
 #endif
 std::wstring PcIconFile(const std::string& id);

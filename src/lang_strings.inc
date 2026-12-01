@@ -16,6 +16,8 @@
 // To add a string: copy a line of the right kind, keep it in its group. `tools/lang_missing.py`
 // lists the texts drawn on screen that have no line here.
 
+O("Cambiar ubicación del programa", "Change program location", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "Ubah lokasi program")
+
 // ---- names, the same in every language
 K("NSW-Home")
 K("Ryujinx")

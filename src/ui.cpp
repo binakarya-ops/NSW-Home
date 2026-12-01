@@ -14146,7 +14146,7 @@ void GameImageRows(std::vector<Row>& rows, const std::string& id) {
 // Makes the program a picker returned a PC game: its name is taken from the
 // program itself, its picture is looked for once it is listed (PcArtStart).
 // False when nothing was added.
-bool PcAdd(const std::wstring& exe) {
+bool PcAdd(const std::wstring& exe, const std::wstring& args = {}, const std::wstring& workingDir = {}) {
     if (exe.empty()) return false;
     const std::string id = PcGameId(exe);
     for (const PcGame& g : cfg.pcGames)
@@ -14160,11 +14160,40 @@ bool PcAdd(const std::wstring& exe) {
     }
     std::wstring name;
     ProgramInfo(exe, name, L"");
-    if (!AddPcGame(exe, name).empty()) {
+    if (!AddPcGame(exe, name, args, workingDir).empty()) {
         Info(L"No se encuentra ese programa.");
         return false;
     }
     return true;
+}
+#ifdef _WIN32
+bool PcAdd(const PickedProgram& program) {
+    if (!program.selected) return false;
+    if (program.exe.empty()) {
+        Info(L"El acceso directo no contiene un programa ejecutable válido.");
+        return false;
+    }
+    return PcAdd(program.exe, program.args, program.workingDir);
+}
+#endif
+
+void PcRelink(const std::string& id) {
+    const std::wstring exe = PickExe();
+    if (exe.empty()) return;
+    if (!IdentifyEmulator(exe).empty() || !EmulatorWithExe(exe).empty()) {
+        Info(L"Elige un juego o programa, no un emulador.");
+        return;
+    }
+    const std::string err = RelinkPcGame(id, exe);
+    if (err == "PC_EXISTS") {
+        Info(L"Ese programa ya está añadido a NSW-Home.");
+        return;
+    }
+    if (!err.empty()) {
+        Info(L"No se encuentra ese programa.");
+        return;
+    }
+    RescanAsync();
 }
 
 // A Microsoft Store app or game as a PC game (Windows; StoreAppsSupported): picked
@@ -14319,7 +14348,8 @@ void PcOptions() {
             rows.push_back({L"Identificador", SetupFit(game->aumid, 21, 330), nullptr});
         } else {
             rows.push_back({L"Tipo", L"Programa de PC", nullptr});
-            rows.push_back({L"Ubicación", SetupFit(game->file, 21, 330), nullptr});
+            const std::string id = game->id;
+            rows.push_back({L"Cambiar ubicación del programa", SetupFit(game->file, 21, 330), [id] { PcRelink(id); }});
         }
         rows.push_back({L"Tiempo de juego", PlayTime(game->seconds), nullptr});
         rows.push_back({L"Última partida", DateOf(game->last), nullptr});
@@ -14791,7 +14821,11 @@ std::vector<Row> NSWHomeRows() {
             rows.push_back(ValRow(g.name, L"Quitar", [id] { PcAskRemove(id, [] { RescanAsync(); }); }));
         }
         rows.push_back(ActRow(L"Añadir programa de PC…", [] {
+#ifdef _WIN32
+            if (PcAdd(PickProgram())) RescanAsync();
+#else
             if (PcAdd(PickExe())) RescanAsync();
+#endif
         }));
         if (StoreAppsSupported())
             rows.push_back(ActRow(L"Añadir juego de Microsoft Store…", [] { StoreAdd(false, [] { RescanAsync(); }); }));
@@ -21246,7 +21280,11 @@ std::vector<SetupRow> SetupRows() {
                 rows.push_back({g.name, L"Quitar", [id] { PcAskRemove(id, [] { SetupRescan(); }); }});
             }
             rows.push_back({L"Añadir programa de PC…", L"", [] {
+#ifdef _WIN32
+                if (!PcAdd(PickProgram())) return;
+#else
                 if (!PcAdd(SetupPick(1))) return;
+#endif
                 su.sel++; // stays on this row, which has moved down by the one added
                 SetupRescan();
             }});

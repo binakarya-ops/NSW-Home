@@ -3181,7 +3181,7 @@ std::string GameCommand(const Game& game, bool dry, const EmuDef*& def, std::wst
         }
         cmd = L"\"" + exe + L"\" " + EmuLaunchArgs(emuId, game.file, game.id);
     }
-    cwd = exe.substr(0, exe.find_last_of(L"\\/"));
+    cwd = game.pc && !game.workingDir.empty() ? game.workingDir : exe.substr(0, exe.find_last_of(L"\\/"));
     return {};
 }
 
@@ -3811,7 +3811,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-std::wstring PickWithDialog(bool folder, bool image = false, bool keys = false) {
+std::wstring PickWithDialog(bool folder, bool image = false, bool keys = false, bool program = false) {
     std::wstring out;
     if (simulate) return out; // offscreen test run: nothing may open on the desktop
     IFileOpenDialog* dlg = nullptr;
@@ -3821,7 +3821,7 @@ std::wstring PickWithDialog(bool folder, bool image = false, bool keys = false) 
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | (folder ? FOS_PICKFOLDERS : 0));
     if (!folder) {
-        COMDLG_FILTERSPEC spec = {L"Programas", L"*.exe"};
+        COMDLG_FILTERSPEC spec = {L"Programas", program ? L"*.exe;*.lnk" : L"*.exe"};
         if (image) spec = {L"Imágenes", L"*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp"};
         if (keys) spec = {L"Claves de la consola", L"*.keys"};
         dlg->SetFileTypes(1, &spec);
@@ -4241,6 +4241,45 @@ std::wstring PickFolder() {
 }
 std::wstring PickExe() {
     return PickWithDialog(false);
+}
+PickedProgram PickProgram() {
+    PickedProgram out;
+    const std::wstring picked = PickWithDialog(false, false, false, true);
+    if (picked.empty()) return out;
+    out.selected = true;
+    if (picked.size() < 4 || _wcsicmp(picked.c_str() + picked.size() - 4, L".lnk")) {
+        out.exe = picked;
+        return out;
+    }
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) return out;
+    const bool uninit = SUCCEEDED(init);
+    IShellLinkW* link = nullptr;
+    IPersistFile* file = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) &&
+        SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&file))) && SUCCEEDED(file->Load(picked.c_str(), STGM_READ))) {
+        wchar_t target[MAX_PATH * 4] = {};
+        wchar_t args[2048] = {};
+        wchar_t dir[MAX_PATH * 4] = {};
+        WIN32_FIND_DATAW data = {};
+        if (SUCCEEDED(link->GetPath(target, ARRAYSIZE(target), &data, SLGP_UNCPRIORITY)) && target[0]) {
+            const size_t length = wcslen(target);
+            if (length >= 4 && !_wcsicmp(target + length - 4, L".exe")) {
+                link->GetArguments(args, ARRAYSIZE(args));
+                link->GetWorkingDirectory(dir, ARRAYSIZE(dir));
+                const DWORD attrs = GetFileAttributesW(target);
+                if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                    out.exe = target;
+                    out.args = args;
+                    out.workingDir = dir;
+                }
+            }
+        }
+    }
+    if (file) file->Release();
+    if (link) link->Release();
+    if (uninit) CoUninitialize();
+    return out;
 }
 std::wstring PickImage() {
     return PickWithDialog(false, true);

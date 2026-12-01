@@ -1831,7 +1831,8 @@ std::wstring PcIconFile(const std::string& id) {
     return DataDir() + L"\\icons\\pc_" + Widen(id.substr(id.find(':') + 1)) + L".png";
 }
 
-std::string AddPcGame(const std::wstring& exe, const std::wstring& name) {
+std::string AddPcGame(const std::wstring& exe, const std::wstring& name, const std::wstring& args,
+                      const std::wstring& workingDir) {
     const DWORD attrs = GetFileAttributesW(exe.c_str());
     bool missing = attrs == INVALID_FILE_ATTRIBUTES;
     if (!missing && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -1845,7 +1846,8 @@ std::string AddPcGame(const std::wstring& exe, const std::wstring& name) {
 #endif
     }
     if (missing) return "PC_MISSING";
-    PcGame g{PcGameId(exe), exe, name, {}, {}, {}, {}};
+    PcGame g{PcGameId(exe), exe, name, TrimArgs(args), {}, {}, {}};
+    g.workingDir = workingDir;
     for (const PcGame& o : cfg.pcGames)
         if (o.id == g.id) return "PC_EXISTS";
     if (g.name.empty()) {
@@ -1856,6 +1858,32 @@ std::string AddPcGame(const std::wstring& exe, const std::wstring& name) {
     cfg.pcGames.push_back(g);
     SaveConfig();
     return {};
+}
+
+std::string RelinkPcGame(const std::string& id, const std::wstring& exe) {
+    const DWORD attrs = exe.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(exe.c_str());
+    bool missing = attrs == INVALID_FILE_ATTRIBUTES;
+    if (!missing && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+#ifdef __APPLE__
+        const bool isApp = EndsWithI(exe, L".app") &&
+                           (Exists(exe + L"\\Contents\\Info.plist") || Exists(exe + L"\\Contents\\MacOS"));
+        missing = !isApp;
+#else
+        missing = true;
+#endif
+    }
+    if (missing) return "PC_MISSING";
+    const std::string newId = PcGameId(exe);
+    for (PcGame& game : cfg.pcGames) {
+        if (game.id != id) continue;
+        if (newId != id)
+            for (const PcGame& other : cfg.pcGames)
+                if (other.id == newId) return "PC_EXISTS";
+        game.exe = exe;
+        SaveConfig();
+        return {};
+    }
+    return "PC_MISSING";
 }
 
 std::string AddStoreGame(const std::wstring& aumid, const std::wstring& name) {
@@ -2847,9 +2875,11 @@ void LoadConfig() {
             }
     if (const Json* a = j.get("pcGames"))
         for (const auto& g : a->arr)
-            if (!g.s("id").empty() && !g.s("exe").empty())
+            if (!g.s("id").empty() && !g.s("exe").empty()) {
                 cfg.pcGames.push_back({g.s("id"), Widen(g.s("exe")), Widen(g.s("name")), Widen(g.s("args")), Widen(g.s("aumid")),
-                                       g.s("art"), g.s("launcher"), g.boolean("nativeWindow", false)});
+                                       g.s("art"), g.s("launcher"), g.boolean("nativeWindow", false),
+                                       Widen(g.s("workingDir"))});
+            }
     cfg.ownFirmware = Widen(j.s("ownFirmware"));
     cfg.ownKeys = Widen(j.s("ownKeys"));
     cfg.title = Widen(j.s("title"));
@@ -3038,7 +3068,8 @@ void SaveConfig() {
              (cfg.pcGames[i].aumid.empty() ? std::string() : ", \"aumid\": " + Quote(cfg.pcGames[i].aumid)) +
              (cfg.pcGames[i].art.empty() ? std::string() : ", \"art\": " + Quote(cfg.pcGames[i].art)) +
              (cfg.pcGames[i].launcher.empty() ? std::string() : ", \"launcher\": " + Quote(cfg.pcGames[i].launcher)) +
-             (cfg.pcGames[i].nativeWindow ? ", \"nativeWindow\": true" : "") + "}";
+             (cfg.pcGames[i].nativeWindow ? ", \"nativeWindow\": true" : "") +
+             (cfg.pcGames[i].workingDir.empty() ? std::string() : ", \"workingDir\": " + Quote(cfg.pcGames[i].workingDir)) + "}";
     o += "],\n";
     o += "  \"gameDirs\": [";
     for (size_t i = 0; i < cfg.gameDirs.size(); i++) o += (i ? ", " : "") + Quote(cfg.gameDirs[i]);
@@ -3954,6 +3985,7 @@ std::vector<Game> ScanLibrary() {
         g.id = p.id;
         g.pc = true;
         g.nativeWindow = p.nativeWindow;
+        g.workingDir = p.workingDir;
         g.name = p.name;
         g.file = p.exe;
         g.args = p.args;
