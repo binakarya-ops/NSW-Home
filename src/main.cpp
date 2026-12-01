@@ -1348,6 +1348,18 @@ RECT PictureRect() {
     return {x, y, x + w, y + h};
 }
 
+// The area the game's picture may take: all of our window (issue #30). The
+// emulator's full-screen window is kept this size (ViewerFit), so its render
+// surface has the screen's shape and the emulator itself decides the picture's
+// (its "aspect ratio" setting: a 16:9 game on a 21:9 screen is pillarboxed by
+// the emulator, and "stretch" or "force 21:9" fill the screen as they do when
+// the emulator is run alone). Only the menu keeps to 16:9 (PictureRect).
+RECT GameRect() {
+    RECT c;
+    GetClientRect(hwnd, &c);
+    return c;
+}
+
 void ViewShow(bool on) {
     viewOn = on;
     if (!on) viewBlank = false; // the menu draws again
@@ -1419,7 +1431,7 @@ void ViewerUpdate() {
         p.fVisible = TRUE;
         p.opacity = static_cast<BYTE>(std::lround(viewOpacity * 255));
         p.rcSource = {s.left - top.left, s.top - top.top, s.right - top.left, s.bottom - top.top};
-        const RECT pic = PictureRect();
+        const RECT pic = GameRect();
         const LONG pw = pic.right - pic.left, ph = pic.bottom - pic.top, sw = s.right - s.left, sh = s.bottom - s.top;
         LONG w = pw, h = MulDiv(pw, sh, sw);
         if (h > ph) h = ph, w = MulDiv(ph, sw, sh);
@@ -1461,7 +1473,7 @@ void ViewerFit(HWND game) {
         return;
     }
     if (IsIconic(hwnd)) return;
-    RECT pic = PictureRect();
+    RECT pic = GameRect();
     MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&pic), 2);
     const bool framed = (GetWindowLongW(game, GWL_STYLE) & WS_CAPTION) != 0;
     // A window with a frame is the emulator still starting, or one that left
