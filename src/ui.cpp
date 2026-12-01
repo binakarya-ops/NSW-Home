@@ -14391,7 +14391,7 @@ void PcGridSearch(const std::string& id) {
 // Makes the program a picker returned a PC game: its name is taken from the
 // program itself, its picture is looked for once it is listed (PcArtStart).
 // False when nothing was added.
-bool PcAdd(const std::wstring& exe, const std::wstring& args = {}, const std::wstring& workingDir = {}) {
+bool PcAdd(const std::wstring& exe) {
     if (exe.empty()) return false;
     const std::string id = PcGameId(exe);
     for (const PcGame& g : cfg.pcGames)
