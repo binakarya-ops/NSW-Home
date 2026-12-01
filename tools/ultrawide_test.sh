@@ -29,12 +29,21 @@ python tools/allgrid_check.py setup "$(W "$T")" 20 || exit 1
 # whatever a first start writes are the same in every picture).
 run() { # <program> <size> <args...>
   local exe=$1 size=$2; shift 2
-  rm -rf "$T/run"; cp -r "$T/data" "$T/run"
+  rm -rf "$T/run"; cp -r "${DATA:-$T/data}" "$T/run"
   NSWHOME_SHOTSIZE=$size NSWHOME_DATA="$(W "$T/run")" NSWHOME_EMUDATA="$(W "$T/appdata")" \
     USERPROFILE="$(W "$T/empty")" LOCALAPPDATA="$(W "$T/empty")" ProgramFiles="$(W "$T/empty")" "$exe" "$@" >/dev/null 2>&1
 }
 shot() { run "$1" "$2" --shot "$3" "$(W "$4")"; }
 shot "$EXE" 1920x1080 home "$T/prime.png"; rm -rf "$T/data"; mv "$T/run" "$T/data"
+# The same with an emulator set (a file that is never started: a click on a game then
+# reaches the launch, which --log writes down, instead of the "no emulator" notice).
+cp -r "$T/data" "$T/data_emu"
+python - "$T/data_emu/config.json" "$(W "$T/empty/eden.exe")" <<'EOF2' || exit 1
+import json, sys
+c = json.load(open(sys.argv[1], encoding="utf-8"))
+c["emulators"] = {"eden": sys.argv[2]}
+json.dump(c, open(sys.argv[1], "w", encoding="utf-8"))
+EOF2
 fails=0
 fail() { echo "  FAIL $*"; fails=$((fails+1)); }
 
@@ -86,15 +95,26 @@ for pair in 2560x1080:1920x1080 3440x1440:2560x1440 5120x1440:2560x1440 5120x216
   reg capture-notice-2 0 0 330 72 -1 "the capture notice is not in the top left corner"
   # Clicks: an extra column of the software grid (both styles); on HOME, with the third game
   # focused, the part of the first tile that lies beyond the 16:9 space's left edge.
-  # (Style 2: a click puts the menu in pointer mode, which shows no focus; the
-  # UP after it only brings the focus back, on the clicked tile.)
+  # (Style 2: a click puts the menu in pointer mode and opens the clicked game, as a
+  # tap does on the console; with no emulator here that is the notice, which B closes;
+  # the UP after it only brings the focus back, on the clicked tile.)
   for st in 1 2; do
-    back=$([ $st = 2 ] && echo ",UP@26" || true)
+    back=$([ $st = 2 ] && echo ",B@26,UP@32" || true)
     p=$($CHECK point $size $st all 7 0.5)
     out="$T/shots/$size/click_all$st"; mkdir -p "$out"
-    run "$EXE" $size --shotseq all-$st "$(W "$out")" 40 "PCLICK:$p@20$back" || true
-    last=$(ls "$out" | tail -1)
-    $CHECK click "$(W "$out/$last")" $size $st all 7 0 || fail "$size style $st: the click on the eighth tile of the grid"
+    if [ $st = 1 ]; then
+      run "$EXE" $size --shotseq all-$st "$(W "$out")" 40 "PCLICK:$p@20$back" || true
+      last=$(ls "$out" | tail -1)
+      $CHECK click "$(W "$out/$last")" $size $st all 7 0 || fail "$size style $st: the click on the eighth tile of the grid"
+      # The game that tile opens (A after the same click), for style 2 below.
+      DATA="$T/data_emu" run "$EXE" $size --log --shotseq all-1 "$(W "$out")" 120 "PCLICK:$p@20,A@26" || true
+      want=$(grep -aE "[0-9]+  launch: " "$T/run/debug.log" 2>/dev/null | tail -1 | sed "s/.*launch: //" | tr -d '\r')
+    else
+      # Style 2 opens the clicked game at once: the same game as style 1's eighth tile.
+      DATA="$T/data_emu" run "$EXE" $size --log --shotseq all-$st "$(W "$out")" 120 "PCLICK:$p@20" || true
+      got=$(grep -aE "[0-9]+  launch: " "$T/run/debug.log" 2>/dev/null | tail -1 | sed "s/.*launch: //" | tr -d '\r')
+      [ -n "$want" ] && [ "$got" = "$want" ] || fail "$size style $st: the click on the eighth tile of the grid (opened '$got', want '$want')"
+    fi
     p=$($CHECK point $size $st home 0 0.1)
     out="$T/shots/$size/click_home$st"; mkdir -p "$out"
     run "$EXE" $size --shotseq home-$st "$(W "$out")" 40 "RIGHT@2,RIGHT@6,PCLICK:$p@20$back" || true

@@ -3888,6 +3888,7 @@ void AdoptLauncherGame() {
 }
 
 std::string LaunchGame(const std::string& id) {
+    Log(L"launch: %hs", id.c_str());
     const Game* game = nullptr;
     for (const auto& g : games)
         if (g.id == id) game = &g;
