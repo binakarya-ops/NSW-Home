@@ -6793,6 +6793,19 @@ void DrawScreen(Scr s, float dt);
 //   darkening in 9; its own cursor cuts in at frame 23.
 //   closing (frame 0 = B): the cursor goes, from frame 3 everything fades out
 //   (panel 9 frames, darkening 7), and the menu's cursor is back at frame 15.
+// The version a game runs as: its newest update file's when there is one
+// (issue #30), else its dump's own. The line under the game's name in its
+// options panel: what a PC game is; for any other, that version and the publisher.
+std::wstring RunVersion(const Game& g) {
+    return g.updateVersion.empty() ? g.version : g.updateVersion;
+}
+
+std::wstring OptionsSubtitle(const Game& g) {
+    std::wstring sub = g.pc ? std::wstring(L"Programa de PC") : L"Versión: " + RunVersion(g);
+    if (!g.publisher.empty()) sub += L"  |  " + g.publisher;
+    return sub;
+}
+
 void DrawOptionsPanel(ListPage& p, float dt) {
     Theme T = Th();
     if (optCloseAt >= 0 && now - optCloseAt >= 0.25 - 0.004) {
@@ -6840,8 +6853,7 @@ void DrawOptionsPanel(ListPage& p, float dt) {
         RRect(144, 24, 69.33f, 69.33f, 0, T.tile);
         if (!g->icon.empty()) Image(g->icon, 144, 24, 69.33f, 69.33f);
         Text(p.title, 229.33f, 26, 900, 42, 24.2f, T.text); // 630 px wide for the capture's title
-        std::wstring sub = g->pc ? std::wstring(L"Programa de PC") : L"Versión: " + g->version; // (a PC game: what it is)
-        if (!g->publisher.empty()) sub += L"  |  " + g->publisher;
+        const std::wstring sub = OptionsSubtitle(*g);
         Text(sub, 229.33f, 61, 900, 26, 17.4f, T.sub);
     }
     HRule(122.67f, 1157.33f, Px(159), lines); // pixel rows 159 and 968, columns 184 to 1735
@@ -15655,6 +15667,7 @@ bool DebugContent(const std::wstring& full) {
             }
         };
         out += "# " + Narrow(FindGame(id)->name) + " (" + FindGame(id)->titleId + ") with " + ct.emu + "\n";
+        out += "# subtitle\t" + flat(OptionsSubtitle(*FindGame(id))) + "\n";
         for (const Cat& c : options.cats) dump(c.name, c.rows());
         dump(L"Datos de actualización", CtUpdateRows());
         dump(L"Gestionar contenido descargable", CtDlcRows());
@@ -15710,7 +15723,7 @@ void OpenOptions(const std::string& id) {
         Game* game = FindGame(optionsGame);
         if (!game) return rows;
         rows.push_back({L"Editor", game->publisher, nullptr});
-        rows.push_back({L"Versión", game->version, nullptr});
+        rows.push_back({L"Versión", RunVersion(*game), nullptr});
         rows.push_back({L"Tiempo de juego", PlayTime(game->seconds), nullptr});
         rows.push_back({L"Última partida", DateOf(game->last), nullptr});
         rows.push_back({L"Tamaño", SizeOf(game->size), nullptr});

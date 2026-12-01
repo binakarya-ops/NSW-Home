@@ -205,6 +205,14 @@ expect "an NX of an update alone and a standalone-update NX are listed" "$(liste
 expect "patch-only.nup holds no game: read, and not listed" "$(lib patch-only.nup name) | $(listed 0400f00000120000 ryujinx)" "Patch Only | (not listed)"
 expect "exefs-patch.nup (an ExeFS, no standalone mark) is no game" "$(listed 0400f00000130000 ryujinx)" "(not listed)"
 expect "a base beats a standalone update of its id that sorts first (NUP, NX)" "$(listed 0400f00000140000 ryujinx) | $(listed 0400f100000f0000 ryujinx)" "Twin Base (0400f00000140000) | Twin NX Base (0400f100000f0000)"
+# Issue #30: a game's options say the version it runs as: its newest update file's, not the base's.
+rows 0400f00000170000 ryujinx
+expect "a base 1.0.0 with update files 1.0.2 and 1.0.15: listed, and its options say 1.0.15" \
+  "$(grep -a '^# ' "$T/rows.txt" 2>/dev/null | head -1 | sed 's/^# //; s/ with .*$//' | tr -d '\r') | $(grep -a '^# subtitle' "$T/rows.txt" 2>/dev/null | cut -f2 | tr -d '\r')" \
+  "Upgraded (0400f00000170000) | Versión: 1.0.15"
+expect "... and so does its information page" "$(grep -av '^Datos de actualización' "$T/rows.txt" 2>/dev/null | grep -a $'^[^\t]*\t[a-z]*\tVersión\t' | head -1 | cut -f4 | tr -d '\r')" "1.0.15"
+nsw "$EXE" --no-setup --shot "content+0400f00000170000+ryujinx" "$(W "$T/shots/version_from_update.png")" || bad "content: exit $?"
+expect "a base with no update file keeps its own version" "$(rows 0400f00000140000 ryujinx; grep -a '^# subtitle' "$T/rows.txt" 2>/dev/null | cut -f2 | tr -d '\r')" "Versión: 1.0.0"
 SL="$T/data/scan.log"
 has "scan.log: one line per file" "$(cat "$SL" 2>/dev/null)" "patch-only.nup | nup | skipped: updates/DLC only"
 has "scan.log: an added container" "$(cat "$SL" 2>/dev/null)" "| nx | added: title id 0400f100000d0000, version 1.8.0, \"Mario Kart World\""

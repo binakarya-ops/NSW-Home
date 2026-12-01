@@ -31,8 +31,9 @@ PROGRAM, META, CONTROL, DATA = 0, 1, 2, 4      # an NCA header's content type
 C_PROGRAM, C_DATA, C_CONTROL = 1, 2, 3          # a metadata record's content type
 
 
-def nca(content_type, tid, fs_type, hash_type, body, superblock=b''):
-    """An NCA3 with one unencrypted section; its header encrypted with the made-up header key."""
+def nca(content_type, tid, fs_type, hash_type, body, superblock=b'', gen=0):
+    """An NCA3 with one unencrypted section; its header encrypted with the made-up header key.
+    gen: a key generation the keys file has no key for, the section marked encrypted with it."""
     body += bytes(-len(body) % 0x200)
     h = bytearray(0xc00)
     h[0x200:0x204] = b'NCA3'
@@ -40,7 +41,9 @@ def nca(content_type, tid, fs_type, hash_type, body, superblock=b''):
     struct.pack_into('<Q', h, 0x210, tid)
     struct.pack_into('<II', h, 0x240, 6, 6 + len(body) // 0x200)
     fh = 0x400
-    h[fh + 2], h[fh + 3], h[fh + 4] = fs_type, hash_type, 1
+    h[fh + 2], h[fh + 3], h[fh + 4] = fs_type, hash_type, 3 if gen else 1
+    if gen:
+        h[0x220] = gen
     h[fh + 8:fh + 8 + len(superblock)] = superblock
     return xts(bytes(h[:0x400]), 0) + xts(bytes(h[0x400:]), 2) + body
 
@@ -73,7 +76,7 @@ def card(entries):
     return bytes(head) + hfs0([('update', hfs0([])), ('normal', hfs0([])), ('secure', hfs0(entries))])
 
 
-def meta_nca(kind, tid, version, records, app=0):
+def meta_nca(kind, tid, version, records, app=0, gen=0):
     """The metadata NCA: a PFS0 section holding <...>.cnmt. `records`: (NCA id hex, type)."""
     ext = struct.pack('<QQ', app if kind != APP else tid + 0x800, 0)
     c = struct.pack('<QIBBHHHI', tid, version, kind, 0, len(ext), len(records), 0, 0) + bytes(8) + ext
@@ -83,12 +86,12 @@ def meta_nca(kind, tid, version, records, app=0):
     image = pfs0([('Application_%016x.cnmt' % tid, c)])
     sb = bytearray(0x50)                      # HierarchicalSha256: where the PFS0 is in the section
     struct.pack_into('<QQ', sb, 0x38, 0, len(image))
-    return nca(META, tid, 1, 2, image, bytes(sb))
+    return nca(META, tid, 1, 2, image, bytes(sb), gen)
 
 
-def program_nca(tid, size=0x9000):
+def program_nca(tid, size=0x9000, gen=0):
     filler = bytes((i * 7 + 3) & 0xff for i in range(size))
-    return nca(PROGRAM, tid, 0, 3, filler)
+    return nca(PROGRAM, tid, 0, 3, filler, gen=gen)
 
 
 def zstd_stored(data):
@@ -191,6 +194,15 @@ def main():
     # the DLC as one stream
     add('kinds', 'other [UPD].nsz', pfs0(update(A, 0x20000, t('Plain'), 'block')), ok(A, 'Plain', packed=1), 1)
     add('kinds', 'other [DLC].nsz', pfs0(dlc(A, 2, 'solid')), 'ok %016x "" - packed 2' % (A + 0x1002), 2)
+
+    # ---- issue #30: an update of game A whose keys are of a newer generation than the keys
+    # file has (as Mario Kart 8 Deluxe 3.0.5 with older keys): only its ticket's name and its NCA
+    # headers can be read. It is still an update, no game of its own. (Not in expect.txt.)
+    tid = A + 0x800
+    put(os.path.join(out, 'locked', 'Plain v3.0.5.nsp'),
+        pfs0([(MID + '.cnmt.nca', meta_nca(PATCH, tid, 0x30000, [(PID, C_PROGRAM), (CID, C_CONTROL)], A, gen=0x20)),
+              (PID + '.nca', program_nca(A, gen=0x20)),
+              ('%016x%016x.tik' % (tid, 0x20), bytes(0x2c0))]))
 
     # ---- one game twice
     H = 0x0100f000000a0000

@@ -841,6 +841,37 @@ void readTitleFrom(Context& ctx, const std::vector<int>& languages, Title& out) 
         if (endsWith(n, ".cnmt.nca")) metaNcas.push_back(&e);
     }
 
+    // 0) Which title the dump is of, from what takes no more than the header key, or no key at
+    //    all: the name of a ticket (<rights id>.tik, the rights id starting with the title id),
+    //    else the header of a meta NCA. Kept when the rest cannot be read (a key of a newer
+    //    generation missing), so that an update or DLC is still known as one (issue #30).
+    for (const Entry& e : ctx.entries) {
+        const std::string n = lowerAscii(e.name);
+        if (!endsWith(n, ".tik") || n.size() < 16 + 4) continue;
+        uint64_t id = 0;
+        bool hex = true;
+        for (size_t i = 0; i < 16 && hex; ++i) {
+            const char c = n[i];
+            hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            id = (id << 4) | static_cast<uint64_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+        }
+        if (hex && id) {
+            out.titleId = hex64(id);
+            break;
+        }
+    }
+    if (out.titleId.empty())
+        for (const Entry* e : metaNcas) {
+            try {
+                const uint64_t id = openNca(ctx, *e).programId;
+                if (id) {
+                    out.titleId = hex64(id);
+                    break;
+                }
+            } catch (const Fail&) {
+            }
+        }
+
     // 1) Meta NCAs -> content records -> control NCA. A dump can hold several titles
     //    (base + update + DLC); the application wins, then the update.
     std::vector<Cnmt> metas;
@@ -1034,13 +1065,14 @@ bool ReadTitleFiles(const std::vector<std::wstring>& files, const std::wstring& 
 
 bool ReadTitle(const std::wstring& file, const std::wstring& keysDir, const std::vector<int>& languages, Title& out,
                std::string& err) {
+    Title t;
     try {
         err.clear();
-        Title t;
         readTitleImpl(file, keysDir, languages, t);
         out = std::move(t);
         return true;
     } catch (const Fail& f) {
+        out.titleId = t.titleId; // what was found of it before it failed (readTitleFrom, step 0)
         try {
             err = f.code;
         } catch (...) {

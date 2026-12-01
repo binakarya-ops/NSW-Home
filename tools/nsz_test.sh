@@ -276,6 +276,17 @@ expect "Ryujinx: the compressed update is not on offer" "$(note "Datos de actual
 has "... and the page says why" "$(grep "^Datos de actualización" "$T/rows.txt")" "Ryujinx $NO"
 has "... the DLC page too" "$(grep "^Gestionar contenido descargable" "$T/rows.txt")" "Ryujinx $NO"
 
+echo "9b. an update that cannot be read for want of newer keys (issue #30, Mario Kart 8 Deluxe 3.0.5)"
+mkdir -p "$T/one/locked"; cp "$T/set/good/plain.nsp" "$T/set/locked/Plain v3.0.5.nsp" "$T/one/locked/"
+rm -f "$LIB" "$T/data/scan.log"
+conf one/locked ryujinx
+NSWHOME_LOG=1 nsw "$EXE" --no-setup --shot home "$(W "$T/shots/scan_locked.png")" || bad "scan: exit $?"
+expect "the unreadable update is no game of its own: the folder's only game" "$(start)" "$(PRE="RIGHT@4," start)"
+has "... is the plain one" "$(start)" "plain.nsp"
+has "scan.log: known as an update by its ticket" "$(cat "$T/data/scan.log" 2>/dev/null)" "Plain v3.0.5.nsp | nsp | skipped: title id 0100f00000010800 is an update or DLC"
+rm -f "$T/data/scan.log"
+NSWHOME_LOG=1 nsw "$EXE" --no-setup --shot home "$(W "$T/shots/scan_locked_again.png")" || bad "scan: exit $?"
+has "... and again from the cache" "$(cat "$T/data/scan.log" 2>/dev/null)" "Plain v3.0.5.nsp | nsp | skipped: title id 0100f00000010800 is an update or DLC"
 # Each file by its own kind. Eden opens those compressed by blocks (the table: not known, so it
 # is let try) and skips a single stream without a word: plain [UPD].nsz is one stream, plain [DLC].nsz
 # is by blocks; in one/kinds it is the other way round.

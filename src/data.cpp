@@ -3710,6 +3710,15 @@ std::vector<Game> ScanLibrary() {
 
     std::vector<Game> out;
     std::set<std::string> seen;
+    // The newest update file of each game (base title id, upper case): its meta's version number
+    // (0 when only the name of its version is known) and that name (issue #30).
+    std::map<std::string, std::pair<uint32_t, std::wstring>> newestUpdate;
+    auto noteUpdate = [&](std::string baseId, uint32_t number, const std::wstring& text) {
+        if (baseId.empty() || text.empty()) return;
+        for (auto& c : baseId) c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+        auto it = newestUpdate.find(baseId);
+        if (it == newestUpdate.end() || number > it->second.first) newestUpdate[baseId] = {number, text};
+    };
     std::string newCache = "{\n";
     // What every game gets once it is known to be one: its icon file, its play time.
     auto finish = [&](Game& g) {
@@ -3789,8 +3798,13 @@ std::vector<Game> ScanLibrary() {
             nsw::Title t;
             std::string err;
             nupnx::Info info;
-            if (!(box ? nupnx::Read(f.file, order, t, info, err) : nsw::ReadTitle(f.file, keys, order, t, err)))
+            if (!(box ? nupnx::Read(f.file, order, t, info, err) : nsw::ReadTitle(f.file, keys, order, t, err))) {
+                // A dump read only as far as its title id (keys of a newer generation missing):
+                // an update's or DLC's id is enough to keep it off the library (issue #30); a
+                // game's stays unknown, as before, so it keeps the id it had.
+                if (!box && t.titleId.size() == 16 && t.titleId.compare(13, 3, "000") != 0) g.titleId = t.titleId;
                 return err.empty() ? "READ_FAILED" : err;
+            }
             g.titleId = t.titleId;
             g.name = t.name.empty() ? fileName : t.name;
             g.publisher = t.publisher;
@@ -3861,6 +3875,12 @@ std::vector<Game> ScanLibrary() {
         } else {
             g.error = read();
         }
+        // Cached unreadable with no id (by a version that did not keep the id it could read):
+        // read again, as far as it goes, so an update or DLC among them is known (issue #30).
+        if (cached && !box && !g.error.empty() && g.error != "NO_KEYS" && g.titleId.empty() && !keys.empty()) {
+            const std::string again = read();
+            g.error = again;
+        }
         // Which kind of compression a dump has takes no keys to find out: also
         // looked at for one that could not be read.
         if (!cached && !g.error.empty() && nsw::IsPackedName(f.file)) g.packed = nsw::PackedKind(f.file);
@@ -3894,6 +3914,12 @@ std::vector<Game> ScanLibrary() {
             if (content::Probe(f.file, keys, d) && content::AddOnOnly(d)) {
                 int upd = 0, dlc = 0;
                 for (const content::Meta& m : d.metas) (m.type == content::kDlc ? dlc : upd)++;
+                for (const content::Meta& m : d.metas) {
+                    if (m.type != content::kUpdate) continue;
+                    char base[17];
+                    snprintf(base, sizeof base, "%016llX", static_cast<unsigned long long>(m.app ? m.app : m.id & ~0xFFFull));
+                    noteUpdate(base, m.version, content::VersionText(m));
+                }
                 note(f.file, kindOf(f.file, box),
                      "skipped: updates/DLC only, no game that starts on its own (" + std::to_string(upd) + " update(s), " +
                          std::to_string(dlc) + " DLC; id " + g.titleId + ")");
@@ -3905,6 +3931,8 @@ std::vector<Game> ScanLibrary() {
         // would show up as bogus tiles; base games end in 000. (A container
         // says itself what it holds: asked just above.)
         if (!box && !g.titleId.empty() && g.titleId.compare(g.titleId.size() - 3, 3, "000") != 0) {
+            // (An update read without its meta: its id is the game's with 800 at the end.)
+            if (g.titleId.size() == 16 && g.titleId.compare(13, 3, "800") == 0) noteUpdate(g.titleId.substr(0, 13) + "000", 0, g.version);
             note(f.file, kindOf(f.file, box), "skipped: title id " + g.titleId + " is an update or DLC, not a game");
             skipped++;
             continue;
@@ -3932,6 +3960,13 @@ std::vector<Game> ScanLibrary() {
         slog += "summary | " + std::to_string(files.size()) + " found, " + std::to_string(added) + " added, " +
                 std::to_string(unreadable) + " added but unreadable, " + std::to_string(skipped) + " skipped\n";
         WriteAll(DataDir() + L"\\scan.log", slog.data(), slog.size());
+    }
+    // Each game's newest update file, unless the game's own dump is that new already.
+    for (Game& g : out) {
+        std::string id = g.titleId;
+        for (auto& c : id) c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+        auto it = newestUpdate.find(id);
+        if (it != newestUpdate.end() && it->second.second != g.version) g.updateVersion = it->second.second;
     }
     // The PC games: nothing to read from them here (name and picture were
     // taken when each was added), and their play time is all NSW-Home's own.

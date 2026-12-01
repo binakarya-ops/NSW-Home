@@ -555,7 +555,15 @@ def main():
     # "Twin + Update 1.0.1.nup" comes first in the folder.
     add('good', 'Twin + Update 1.0.1.nup', Nup([dict(kind=UPDATE, tid=N[20], version=0x10000, flags=1, meta=[(VERSION_T, text('1.0.1')), (NAME_T, text('Twin Update'))])]).data,
         3, expect_ok(N[20], 'Twin Update', '', '1.0.1', holds='-U-'))
-    add('good', 'Twin.nup', Nup([base(N[20], [(VERSION_T, text('1.0.0')), (NAME_T, text('Twin Base'))])]).data, 3, expect_ok(N[20], 'Twin Base', '', '1.0.0'))
+    # Issue #30: a base at 1.0.0 with two ordinary updates of it as files of their own (the
+    # newer sorts first by name): the game shows the version it runs as, the newest.
+    add('good', 'Upgraded.nup', Nup([base(N[23], [(VERSION_T, text('1.0.0')), (NAME_T, text('Upgraded'))])]).data, 3,
+        expect_ok(N[23], 'Upgraded', '', '1.0.0'))
+    add('good', 'Upgraded [UPD 1.0.15].nup', Nup([dict(kind=UPDATE, tid=N[23], version=0xF0000, meta=[(VERSION_T, text('1.0.15')), (NAME_T, text('Upgraded'))])]).data,
+        3, expect_ok(N[23], 'Upgraded', '', '1.0.15', holds='-u-'))
+    add('good', 'Upgraded [UPD 1.0.2].nup', Nup([dict(kind=UPDATE, tid=N[23], version=0x20000, meta=[(VERSION_T, text('1.0.2')), (NAME_T, text('Upgraded'))])]).data,
+        3, expect_ok(N[23], 'Upgraded', '', '1.0.2', holds='-u-'))
+    add('good', 'Twin.nup',Nup([base(N[20], [(VERSION_T, text('1.0.0')), (NAME_T, text('Twin Base'))])]).data, 3, expect_ok(N[20], 'Twin Base', '', '1.0.0'))
     add('good', 'source-name.nup', Nup([base(N[10], [(SOURCE_T, text('Dumped Name [v0].nsp'))])]).data, 3, expect_ok(N[10], 'Dumped Name [v0]'))
     add('good', 'loc-only.nup',
         Nup([base(N[11], [(TITLES_T, localized([('en-us', 'Loc EN'), ('ja', 'ロック')])),

@@ -192,6 +192,9 @@ struct Game {
     std::wstring aumid; // pc: a Store app's (see PcGame); `file` is then "shell:AppsFolder\<aumid>"
     std::string titleId;
     std::wstring name, publisher, version, file;
+    // The newest update of the game found as a file of its own in the game folders (issue #30):
+    // the version the game runs as. Empty when there is none; `version` is the dump's own.
+    std::wstring updateVersion;
     // The title and publisher in every language the dump has them in (`lang`: the dump's own
     // number for the language); `name` and `publisher` are the menu language's pick of these.
     // Empty for a game that was not read and for a PC game.
