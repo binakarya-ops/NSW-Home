@@ -1157,6 +1157,11 @@ void ResumeGame() {
     if (canUnminimise && !forceForeground) SDL_MinimizeWindow(window);
 }
 
+// No game viewer here: closing the quick settings over a game is a plain resume.
+void ResumeGameQuiet() {
+    ResumeGame();
+}
+
 bool LaunchCovering() {
     return gamePid && !menuHiddenForGame;
 }

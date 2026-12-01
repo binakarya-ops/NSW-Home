@@ -905,6 +905,11 @@ void ResumeGame() {
     // Never reached: no game is shown as running while the menu is in front.
 }
 
+// No game viewer here: closing the quick settings over a game is a plain resume.
+void ResumeGameQuiet() {
+    ResumeGame();
+}
+
 bool LaunchCovering() {
     return session.stage == Stage::Covering || session.stage == Stage::FadingOut;
 }
