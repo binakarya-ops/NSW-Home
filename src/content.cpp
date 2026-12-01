@@ -1902,6 +1902,42 @@ bool SetExtDir(const std::wstring& iniPath, const std::wstring& folder, bool pre
     return StoreIni(iniPath, ini, oldText) && made.save();
 }
 
+bool EnsureExtDir(const std::wstring& iniPath, const std::wstring& folder) {
+    // (Compared with / for \, case aside and without a trailing slash.)
+    auto norm = [](std::wstring p) {
+        std::replace(p.begin(), p.end(), L'\\', L'/');
+        while (p.size() > 1 && p.back() == L'/') p.pop_back();
+        return LowerW(p);
+    };
+    if (folder.empty()) return false;
+    const State st = Read(iniPath, 0);
+    if (!st.read) return false;
+    const std::wstring want = norm(folder);
+    for (const std::wstring& h : st.extDirs) {
+        const std::wstring have = norm(h);
+        if (!have.empty() && want.compare(0, have.size(), have) == 0 && (want.size() == have.size() || want[have.size()] == L'/'))
+            return true;
+    }
+    return SetExtDir(iniPath, folder, true);
+}
+
+bool LaunchExtDir(const std::string& kind, const std::wstring& iniPath, const std::wstring& gameFile) {
+    if (!(kind == "eden" || kind == "lichii" || kind == "eglantine") || gameFile.empty()) return true;
+    auto parent = [](const std::wstring& p, std::wstring& leaf) {
+        const size_t slash = p.find_last_of(L"\\/");
+        leaf = slash == std::wstring::npos ? p : p.substr(slash + 1);
+        return slash == std::wstring::npos ? std::wstring() : p.substr(0, slash);
+    };
+    std::wstring leaf, exefs;
+    std::wstring folder = parent(gameFile, leaf);
+    // An unpacked game is its exefs\main: its folder is the game's own.
+    if (EqI(leaf, L"main")) {
+        const std::wstring up = parent(folder, exefs);
+        if (EqI(exefs, L"exefs") && !up.empty()) folder = up;
+    }
+    return folder.empty() || EnsureExtDir(iniPath, folder);
+}
+
 std::vector<std::wstring> ExtDirsMade(const std::wstring& iniPath) {
     std::vector<std::wstring> out;
     Made made(iniPath);

@@ -264,7 +264,8 @@ std::string AddStoreGame(const std::wstring& aumid, const std::wstring& name);
 // nothing of it shows before the game does.
 // `titleId`: the game about to start, when it is known (its controller
 // settings may be a file of its own; see PadsForGame).
-void PrepareEmulator(const std::string& emuId, int screenX, int screenY, const std::string& titleId = {});
+void PrepareEmulator(const std::string& emuId, int screenX, int screenY, const std::string& titleId = {},
+                     const std::wstring& gameFile = {});
 // The yuzu family opens its window where it last closed it, and a program that
 // is always ended never records that: this writes the place into its window
 // file (only that entry; backup kept), so the window opens under the launch

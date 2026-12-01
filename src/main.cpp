@@ -3165,7 +3165,7 @@ std::string GameCommand(const Game& game, bool dry, const EmuDef*& def, std::wst
         if (!def || (!dry && GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES)) return "EMULATOR_MISSING";
         if (!dry) {
             RECT screen = TargetMonitor();
-            PrepareEmulator(emuId, screen.left, screen.top, game.titleId);
+            PrepareEmulator(emuId, screen.left, screen.top, game.titleId, game.file);
             int number = 0, dpi = 96;
             QtScreen(screen, number, dpi);
             PlaceEmulatorWindow(emuId, screen.left, screen.top, MulDiv(screen.right - screen.left, 96, dpi), number);

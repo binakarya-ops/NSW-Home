@@ -2594,7 +2594,7 @@ std::wstring EmuFilesFor(const std::string& emuId) {
     return e ? EmuFiles(*e) : std::wstring();
 }
 
-void PrepareEmulator(const std::string& emuId, int screenX, int screenY, const std::string& titleId) {
+void PrepareEmulator(const std::string& emuId, int screenX, int screenY, const std::string& titleId, const std::wstring& gameFile) {
     const EmuDef* def = FindEmu(emuId);
     if (!def || NoFiles(*def)) return; // [android]
     // The user the game is about to be started as has to be in its list.
@@ -2623,6 +2623,20 @@ void PrepareEmulator(const std::string& emuId, int screenX, int screenY, const s
             yuzucfg::Seed(dir + L"\\qt-config.ini", wanted);
             return;
         }
+        // The game's own folder in external_content_dirs (issue #30), for the
+        // emulators whose source reads that list once at start-up and looks
+        // through every folder below each entry: Eden, Lichii and Eglantine
+        // (src/core/hle/service/filesystem/filesystem.cpp CreateFactories,
+        // called from services.cpp when the system starts; registered_cache.cpp
+        // ExternalContentProvider::ScanDirectory). A start with -g does not
+        // wait for their game-list scan, the only other thing that finds an
+        // update or DLC lying next to the game (Lichii's main_window.cpp boots
+        // the game right after starting the scan): without this the game ran
+        // without its update, and so without the mods made for that update.
+        // Only a folder that is not listed yet (nor one above it) is added.
+        // (content::yuzu::LaunchExtDir, tested by tools\extdirs_test.sh.)
+        // (Not done, the game starts as before: without what lies next to it.)
+        content::yuzu::LaunchExtDir(EmuKind(emuId), dir + L"\\qt-config.ini", gameFile);
         if (!yuzucfg::Open(dir + L"\\qt-config.ini")) return;
         // Its window is never on screen (the game's picture is shown inside
         // ours), so nothing may open that only that window could show. A

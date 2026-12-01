@@ -167,6 +167,22 @@ bool SetDisabled(const std::wstring& ini, uint64_t titleId, const std::string& n
 bool SetExtDir(const std::wstring& ini, const std::wstring& folder, bool present);
 // The folders external_content_dirs holds that NSW-Home put there.
 std::vector<std::wstring> ExtDirsMade(const std::wstring& ini);
+// Before a game starts (issue #30): makes sure `folder` is looked through by
+// external_content_dirs, which the emulator reads once at start-up, so that an
+// update or DLC lying next to the game is applied even though a start from the
+// command line does not wait for the emulator's game-list scan. Adds the folder
+// at the end of the list unless it, or a folder above it (the emulator looks
+// through every folder below one listed), is there already; never removes or
+// reorders. The file is written (with its one-time backup) only when it changes.
+bool EnsureExtDir(const std::wstring& ini, const std::wstring& folder);
+// What PrepareEmulator does with it: for an emulator of `kind` (EmuKind) whose
+// source reads external_content_dirs at start-up and looks through every
+// folder below each entry (Eden, Lichii, Eglantine: CreateFactories in
+// src/core/hle/service/filesystem/filesystem.cpp, called from services.cpp;
+// ExternalContentProvider::ScanDirectory in registered_cache.cpp), the folder
+// of `gameFile` (of an unpacked game's exefs\main: the game's own folder).
+// Any other kind is left alone. True when nothing was needed or it was done.
+bool LaunchExtDir(const std::string& kind, const std::wstring& ini, const std::wstring& gameFile);
 std::vector<Mod> Mods(const std::wstring& dir, uint64_t titleId, const std::vector<std::string>& disabled);
 std::vector<Cheat> Cheats(const std::wstring& dir, uint64_t titleId, const std::vector<std::string>& disabled, bool looseFiles);
 std::wstring ModsDir(const std::wstring& dir, uint64_t titleId);

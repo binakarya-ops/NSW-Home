@@ -301,7 +301,112 @@ static int List(char** argv) {
     return 0;
 }
 
+// content_test extdirs <work folder>: what PrepareEmulator writes before a game
+// starts (yuzu::LaunchExtDir, issue #30), on stand-in qt-config.ini files.
+static int ExtDirs(char** argv) {
+    const fs::path work = fs::path(argv[2]);
+    std::error_code ec;
+    fs::remove_all(work, ec);
+    fs::create_directories(work);
+    const std::string eol = "\r\n";
+    const std::string head = "[UI]" + eol + "Paths\\gamedirs\\size=1" + eol + "Paths\\gamedirs\\1\\path=C:/Games" + eol;
+    const std::string tail = "theme\\default=true" + eol + "theme=default" + eol + eol + "[Renderer]" + eol + "aspect_ratio=3" + eol;
+    const fs::path games = work / L"Juegos ñ 游戏" / L"CTR Nitro-Fueled";
+    const std::wstring game = Ws(games / L"CTR Nitro-Fueled [0100F9F00C696000][v0].nsp");
+    Put(games / L"CTR Nitro-Fueled [0100F9F00C696000][v0].nsp", "");
+    auto ini = [&](const char* name, const std::string& text) {
+        const fs::path p = work / name / "qt-config.ini";
+        Put(p, text);
+        return p;
+    };
+    auto backup = [](const fs::path& p) { return fs::path(p.wstring() + L".dockside-backup"); };
+    auto dirs = [](const fs::path& p) { return yuzu::Read(Ws(p), 0).extDirs; };
+    auto same = [](std::wstring a, std::wstring b) {
+        for (auto* s : {&a, &b}) {
+            for (wchar_t& c : *s) c = c == L'/' ? L'\\' : c;
+            while (!s->empty() && s->back() == L'\\') s->pop_back();
+        }
+        return a == b;
+    };
+
+    // 1. No list yet: one is made, the game's folder in it; the file's first change keeps a backup.
+    {
+        const std::string before = head + tail;
+        const fs::path p = ini("empty", before);
+        Check(yuzu::LaunchExtDir("lichii", Ws(p), game), "empty list: done");
+        const auto d = dirs(p);
+        Check(d.size() == 1 && same(d[0], Ws(games)), "empty list: the game's folder (spaces, accents, CJK) reads back");
+        const std::string after = Slurp(p);
+        Check(after.find("Paths\\external_content_dirs\\size=1" + eol) != std::string::npos &&
+                  after.find("Paths\\external_content_dirs\\1\\path=") != std::string::npos,
+              "empty list: written as the emulator writes it (size + 1\\path, in [UI])");
+        Check(after.find("[Renderer]" + eol + "aspect_ratio=3") != std::string::npos && after.find("Paths\\gamedirs\\1\\path=C:/Games") != std::string::npos,
+              "empty list: the rest of the file is kept");
+        Check(fs::exists(backup(p), ec) && Slurp(backup(p)) == before, "empty list: backup of the file as it was");
+        const std::string once = Slurp(p);
+        Check(yuzu::LaunchExtDir("lichii", Ws(p), game) && Slurp(p) == once, "empty list: a second start changes nothing");
+        printf("    written: %s\n", after.substr(after.find("Paths\\external"), after.find("theme") - after.find("Paths\\external")).c_str());
+    }
+    // 2. The user's own list: theirs stay first and as they were, ours goes after.
+    {
+        const std::string before = head + "Paths\\external_content_dirs\\1\\path=D:/Updates" + eol + "Paths\\external_content_dirs\\2\\path=E:/DLC" + eol +
+                                   "Paths\\external_content_dirs\\size=2" + eol + tail;
+        const fs::path p = ini("existing", before);
+        Check(yuzu::LaunchExtDir("eden", Ws(p), game), "existing list: done");
+        const auto d = dirs(p);
+        Check(d.size() == 3 && same(d[0], L"D:\\Updates") && same(d[1], L"E:\\DLC") && same(d[2], Ws(games)), "existing list: added third, order kept");
+        const std::string after = Slurp(p);
+        Check(after.find("Paths\\external_content_dirs\\1\\path=D:/Updates" + eol + "Paths\\external_content_dirs\\2\\path=E:/DLC" + eol) != std::string::npos,
+              "existing list: the user's lines untouched");
+        Check(Slurp(backup(p)) == before, "existing list: backup of the file as it was");
+    }
+    // 3. Already there (other case, other slashes, trailing slash) or a folder above it: no write, no backup.
+    {
+        std::string listed = Ws(games).empty() ? "" : std::string();
+        {
+            const std::wstring g = Ws(games);
+            std::string u8;
+            for (const auto& c : fs::path(g).u8string()) u8 += static_cast<char>(c);
+            for (char& c : u8) c = c == '\\' ? '/' : (c >= 'a' && c <= 'z' ? static_cast<char>(c - 32) : c);
+            listed = u8 + "/";
+        }
+        const std::string before = head + "Paths\\external_content_dirs\\1\\path=" + listed + eol + "Paths\\external_content_dirs\\size=1" + eol + tail;
+        const fs::path p = ini("present", before);
+        Check(yuzu::LaunchExtDir("eglantine", Ws(p), game), "already listed: done");
+        Check(Slurp(p) == before && !fs::exists(backup(p), ec), "already listed (case, slashes, trailing /): file untouched, no backup");
+        std::string parentU8;
+        for (const auto& c : (work / L"Juegos ñ 游戏").u8string()) parentU8 += static_cast<char>(c);
+        const std::string above = head + "Paths\\external_content_dirs\\1\\path=" + parentU8 + eol + "Paths\\external_content_dirs\\size=1" + eol + tail;
+        const fs::path q = ini("above", above);
+        Check(yuzu::LaunchExtDir("lichii", Ws(q), game) && Slurp(q) == above && !fs::exists(backup(q), ec),
+              "a folder above it listed: file untouched, no backup");
+    }
+    // 4. Emulators that do not read the list at start-up, or not known to: untouched.
+    for (const char* kind : {"ryujinx", "yuzu", "suyu", "citron", "sudachi", "torzu", ""}) {
+        const std::string before = head + tail;
+        const fs::path p = ini((std::string("other_") + (*kind ? kind : "none")).c_str(), before);
+        const bool ok = yuzu::LaunchExtDir(kind, Ws(p), game);
+        const std::string what = std::string("not for \"") + kind + "\": file untouched, no backup";
+        Check(ok && Slurp(p) == before && !fs::exists(backup(p), ec), what.c_str());
+    }
+    // 5. An unpacked game (exefs\main): the game's own folder, not exefs.
+    {
+        const fs::path p = ini("loose", head + tail);
+        const fs::path loose = work / "Loose Game";
+        Put(loose / "exefs" / "main", "");
+        Check(yuzu::LaunchExtDir("lichii", Ws(p), Ws(loose / "exefs" / "main")), "unpacked game: done");
+        const auto d = dirs(p);
+        Check(d.size() == 1 && same(d[0], Ws(loose)), "unpacked game: its own folder");
+    }
+    // 6. No file to read: nothing made.
+    Check(!yuzu::LaunchExtDir("lichii", Ws(work / "missing" / "qt-config.ini"), game) && !fs::exists(work / "missing", ec),
+          "no qt-config.ini: false, nothing made");
+    printf("%s (%d failed)\n", fails ? "SOME CHECKS FAILED" : "ALL CHECKS PASSED", fails);
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 3 && !strcmp(argv[1], "extdirs")) return ExtDirs(argv);
     if (argc >= 4 && !strcmp(argv[1], "list")) return List(argv);
     if (argc >= 4 && !strcmp(argv[1], "detect")) return Detect(argc, argv);
     if (argc >= 4 && !strcmp(argv[1], "write")) return Write(argc, argv);
