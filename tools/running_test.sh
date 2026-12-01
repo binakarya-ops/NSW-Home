@@ -143,6 +143,22 @@ a=$(state s${style}_home2 1); d=$(state s${style}_home2 2)
 expect "another tile: the wait dialog" "$(field "$a" dialog)" "1"
 expect "nothing else started" "$(launched_ids s${style}_home2)" "B.nsp"
 expect "no message after the wait" "$(field "$d" dialog)" "0"
+
+echo " 7. HOME in the game (issue #31): held, the quick settings over the game (second style); short, HOME"
+seed $style
+# (GHOME: the pad's HOME while the game has the screen, as the window's pad loop reads it.)
+run s${style}_qhold 520 "RIGHT@10,A@40,STATE@290,GHOME:1@300,GHOME:1@340,STATE@345,GHOME:1@370,STATE@380,GHOME:0@390,B@400,STATE@500"
+g=$(state s${style}_qhold 1); w=$(state s${style}_qhold 2); h=$(state s${style}_qhold 3); e=$(state s${style}_qhold 4)
+if [ $style = 2 ]; then
+    expect "held, before the hold time: nothing yet" "$(field "$w" screen)/$(awk '/state:/{n++} n<2 && /quick settings over the game$/{c++} END{print c+0}' "$T/s${style}_qhold.log")" "$(field "$g" screen)/0"
+    expect "held: the panel, HOME not shown" "$(field "$h" screen)/$(grep -ac "quick settings over the game$" "$T/s${style}_qhold.log")" "$(field "$g" screen)/1"
+    expect "B: back to the game" "$(field "$e" screen)/$(grep -ac "resume (quick settings closed)" "$T/s${style}_qhold.log")" "$(field "$g" screen)/1"
+else
+    expect "held: HOME at once (no panel in this style)" "$(field "$w" screen)/$(field "$w" depth)" "$(field "$s0" screen)/1"
+fi
+run s${style}_qshort 420 "RIGHT@10,A@40,GHOME:1@300,GHOME:0@310,STATE@400"
+q=$(state s${style}_qshort 1)
+expect "short press: HOME" "$(field "$q" screen)/$(field "$q" depth)/$(grep -ac "quick settings over the game$" "$T/s${style}_qshort.log")" "$(field "$s0" screen)/1/0"
 done
 echo "pictures in $T/shots"
 echo "$fails failure(s)"

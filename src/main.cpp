@@ -2794,12 +2794,14 @@ void ViewerShowMenu(bool userAsked) {
     else ShowWindow(hwnd, SW_SHOWNA);
 }
 
-void ViewerResume() {
-    Log(L"resume");
+// `quiet`: from the quick settings over the game (issue #31), which only ever showed a
+// still of the game: the picture fades straight in, the menu has no going of its own.
+void ViewerResume(bool quiet = false) {
+    Log(quiet ? L"resume (quick settings closed)" : L"resume");
     const bool take = OursHasFocus();
     windowVisible = false; // the menu stops drawing (once it has gone, ui::MenuLeaving); the picture fades in over it
     ViewShow(true);
-    ui::OnResumed();
+    if (!quiet) ui::OnResumed();
     if (emuDlg.wnd) { // a dialog of the emulator's is still waiting for its answer
         emuDlg.shown = false;
         emuDlg.since = GetTickCount64();
@@ -2921,6 +2923,8 @@ void ViewerTrack() {
 }
 
 // Messages of our window that the viewer answers. True: `out` is the result.
+static void GameHomeKey(); // HOME on the keyboard (with the input code below)
+
 bool ViewerMessage(UINT msg, WPARAM wp, LPARAM lp, LRESULT& out) {
     out = 0;
     if (msg == WM_EMU_DIALOG) {
@@ -2944,8 +2948,8 @@ bool ViewerMessage(UINT msg, WPARAM wp, LPARAM lp, LRESULT& out) {
             ApplyFullscreen(cfg.fullscreen);
             SaveConfig();
         } else if (does == 'h' && !LaunchCovering()) {
-            ShowMenu(true);
-            ui::OnHomePressed();
+            GameHomeKey();
+
         } else if (does == 'q') {
             Log(L"Alt+F4: ending NSW-Home");
             quit = true;
@@ -3411,6 +3415,85 @@ double NowMs() {
     return static_cast<double>(t.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
 }
 
+// ---- HOME while the game has the screen (issue #31) ----
+// On the console a short press of HOME goes to HOME and a hold brings the quick
+// settings up over the game, which stays behind them (HOME is never shown on the
+// way). So in a game, in the second style, HOME going down decides nothing yet:
+// let go before the hold time, it is HOME as before; held that long, the quick
+// settings come over a still of the game's picture. (The first style has no
+// panel: HOME acts at once there, as it always has.) The pad's HOME and the
+// keyboard's Home key both come here; the hold time is the pads' (TakeHomeHold).
+constexpr double kHomeHoldMs = 1000;
+struct GameHome {
+    double downAt = -1; // HOME went down in the game at this time (NowMs, or the script's clock)
+    bool key = false;   // ... on the keyboard (whose state is read here), not a pad
+} gameHome;
+
+// HOME as before: the menu comes, on HOME.
+static void GameHomeShort() {
+    if (!simulate) ShowMenu(true);
+    ui::OnHomePressed();
+}
+
+// The hold: a still of the game's picture, the menu's window up with it and the panel.
+static void GameHomeHold() {
+    pads::TakeHomeHold(); // this hold is spent: the menu must not take it for one of its own
+    std::wstring still;
+    if (simulate) {
+        // (--shotseq: quick_test.jpg in the data folder stands for the game's picture.)
+        const std::wstring f = DataDir() + L"\\quick_test.jpg";
+        if (GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES) still = f;
+    } else {
+        HWND top = nullptr;
+        RECT rc = {};
+        wincap::Picture p;
+        // (Blocking for a few tens of milliseconds, once: the game is about to be paused anyway.)
+        if (GamePicture(top, rc) && (wincap::Grab(top, rc, false, p) || wincap::Grab(top, rc, true, p))) {
+            wchar_t dir[MAX_PATH] = {};
+            GetTempPathW(MAX_PATH, dir);
+            const std::wstring f = std::wstring(dir) + L"nswhome_quick_still.jpg";
+            if (wincap::SaveJpeg(p, f)) still = f;
+        }
+        if (still.empty()) Log(L"quick settings over the game: no picture of the game, black behind");
+    }
+    Log(L"quick settings over the game");
+    ui::OpenQuickOverGame(still);
+    if (!simulate) ShowMenu(true);
+}
+
+// HOME went down (`down`) or is still down / up (`held`) while the game has the
+// screen, at time `t`. Also called with down = held = false once a pass to time
+// the hold; `key` says which input it is.
+static void GameHomeStep(bool down, bool held, double t, bool key) {
+    if (down && gameHome.downAt < 0) {
+        if (!ui::QuickOverGameWanted()) {
+            GameHomeShort();
+            return;
+        }
+        gameHome.downAt = t;
+        gameHome.key = key;
+        return;
+    }
+    if (gameHome.downAt < 0 || key != gameHome.key) return;
+    if (!held) {
+        gameHome.downAt = -1;
+        GameHomeShort();
+    } else if (t - gameHome.downAt >= kHomeHoldMs) {
+        gameHome.downAt = -1;
+        GameHomeHold();
+    }
+}
+
+// The keyboard's Home key as a hot key (pressed only): its hold is read off the key.
+static void GameHomeKey() {
+    if (windowVisible || simulate) {
+        ShowMenu(true);
+        ui::OnHomePressed();
+        return;
+    }
+    GameHomeStep(true, true, NowMs(), true);
+}
+
 // First press of a direction: act at once and arm the repeat.
 void DirectionDown(int i) {
     dirRepeat[i] = {true, NowMs() + kRepeatDelayMs};
@@ -3459,12 +3542,11 @@ void PollPads() {
     // While a game has the screen, the pad belongs to the game; only the
     // Guide button is ours.
     if (!windowVisible) {
-        if (pressed & kGuide) {
-            ShowMenu(true);
-            ui::OnHomePressed();
-        }
+        GameHomeStep((pressed & kGuide) != 0, (buttons & kGuide) != 0, NowMs(), false);
+        GameHomeStep(false, (GetAsyncKeyState(VK_HOME) & 0x8000) != 0, NowMs(), true);
         return;
     }
+    if (gameHome.downAt >= 0) gameHome.downAt = -1; // the menu came some other way meanwhile
     // The launch screen keeps taking input even though the emulator window
     // under it may hold the focus.
     bool focused = GetForegroundWindow() == hwnd;
@@ -3677,8 +3759,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_HOTKEY:
         if (wp == HOTKEY_HOME) {
-            ShowMenu(true);
-            ui::OnHomePressed();
+            GameHomeKey();
         } else if (wp == HOTKEY_CAPTURE) {
             RequestCapture();
         }
@@ -4023,6 +4104,18 @@ std::string LaunchGame(const std::string& id) {
 
     FollowGame(pi.hProcess, pi.dwProcessId, game, def, id);
     return {};
+}
+
+void ResumeGameQuiet() {
+    if (simulate) {
+        Log(L"resume (quick settings closed)"); // (--shotseq: no game to give the screen to)
+        return;
+    }
+    if (viewing && gameProc && GameWindow()) {
+        ViewerResume(true);
+        return;
+    }
+    ResumeGame();
 }
 
 void ResumeGame() {
@@ -4828,6 +4921,14 @@ static void RunStep(std::wstring what) {
         ui::OnWheel(d);
     } else if (what == L"HOME") {
         ui::OnHomePressed(); // the HOME button, e.g. to come back from a running game
+    } else if (what == L"QUICK") {
+        ui::DebugQuick(); // the quick settings, as a HOME hold on HOME opens them
+    } else if (what == L"GHOME:1" || what == L"GHOME:0") {
+        // The pad's HOME held down (1, again to time the hold) or let go (0) while the
+        // running game has the screen (issue #31), on the script's clock.
+        const bool held = what.back() == L'1';
+        GameHomeStep(held && gameHome.downAt < 0, held, static_cast<double>(SeqClock()), false);
+
     } else if (what == L"RESUME") {
         ui::OnResumed(); // the running game resumed from the menu (the menu's part of ViewerResume)
     } else if (what == L"RUN" && !games.empty()) {

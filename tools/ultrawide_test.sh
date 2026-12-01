@@ -93,6 +93,29 @@ for pair in 2560x1080:1920x1080 3440x1440:2560x1440 5120x1440:2560x1440 5120x216
   reg album-demo-2 880 16 1280 82 1 "the album's sort and count are not in the top right corner"
   reg album-demo-2 1248 88 1280 640 1 "the album's scroll mark is not at the right edge"
   reg capture-notice-2 0 0 330 72 -1 "the capture notice is not in the top left corner"
+  # The quick settings panel (HOME held; only the second style has it, issue #31), opened over
+  # a running game and over HOME: its clock, wifi and battery sit on the panel, in the top
+  # right corner, as on 16:9 (they were left at the 16:9 place, half off the panel).
+  qshot() { # <game|home>: the panel at this size and at the flat one
+    local q=$1 sz d steps out
+    for sz in $size $flat; do
+      d=$([ $sz = $size ] && echo "$T/shots/$size" || echo "$T/shots/flat_$flat")
+      steps=$([ $q = game ] && echo "RUN@1,GHOME:1@2,GHOME:1@70" || echo "QUICK@2")
+      out="$T/shots/seq_quick"; rm -rf "$out"; mkdir -p "$out"
+      run "$EXE" $sz --shotseq home-2 "$(W "$out")" 100 "$steps" || true
+      cp "$out/$(ls "$out" | sort -V | tail -1)" "$d/quick-$q-2.png"
+    done
+  }
+  qreg() { # <game|home> <region and side...> <what>: as reg, shot again once (the clock may have turned over)
+    local q=$1; shift
+    $CHECK region "$(W "$T/shots/$size/quick-$q-2.png")" $size "$(W "$T/shots/flat_$flat/quick-$q-2.png")" $1 $2 $3 $4 $5 >/dev/null && return
+    qshot $q
+    reg quick-$q-2 "$@"
+  }
+  qshot game; qshot home
+  qreg game 860 30 1280 110 1 "over the game: the quick settings' clock and battery are not in the top right corner"
+  qreg game 797 0 1280 720 1 "over the game: the quick settings panel is not at the right edge"
+  qreg home 860 30 1280 110 1 "over HOME: the quick settings' clock and battery are not in the top right corner"
   # Clicks: an extra column of the software grid (both styles); on HOME, with the third game
   # focused, the part of the first tile that lies beyond the 16:9 space's left edge.
   # (Style 2: a click puts the menu in pointer mode and opens the clicked game, as a

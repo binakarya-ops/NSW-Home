@@ -516,6 +516,9 @@ void PlaySfx(Sfx s);
 // Returns an error code ("" on success): NO_EMULATOR, EMULATOR_MISSING, SPAWN.
 std::string LaunchGame(const std::string& id);
 void ResumeGame();
+// The same after the quick settings over the game (issue #31): the menu was never
+// shown, so it has no going of its own to draw; the game's picture comes straight back.
+void ResumeGameQuiet();
 // The emulator is starting behind the launch screen and is not shown yet.
 bool LaunchCovering();
 // The running emulator's picture is drawn in our window (the game viewer).
@@ -629,6 +632,15 @@ void OnGameExit(const std::string& id, bool quick);
 // Tests (--shotseq STATE): the screen, the focused tile, the running game and the game order.
 std::string DebugState();
 void OnHomePressed();
+// The quick settings panel over the running game (issue #31; main.cpp, GameHomeStep):
+// whether a HOME hold in a game brings it (the second style), opening it over a still
+// of the game's picture (a file; empty: black), and whether it is up.
+bool QuickOverGameWanted();
+void OpenQuickOverGame(const std::wstring& still);
+bool QuickOverGameOn();
+// Tests (--shotseq QUICK): the panel as a HOME hold on HOME brings it.
+void DebugQuick();
+
 // The running game has started to draw: the loading mark fades out (12 frames)
 // before the game's window is shown.
 void OnGameReady();

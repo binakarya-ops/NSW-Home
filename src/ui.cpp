@@ -11674,6 +11674,45 @@ void OpenQuick() {
     PlaySfx(Sfx::Dialog);
 }
 
+// The quick settings over the running game (issue #31). On the console HOME
+// held in a game brings the panel up over the game's picture, which stays
+// behind it, and HOME is not shown on the way; a short press goes to HOME.
+// main.cpp tells the two apart while the game has the screen
+// (GameHomeStep) and, for a hold, shows the menu's window with nothing in it
+// but a still of the game's last picture and this panel. Closing the panel
+// (B, HOME, a click beside it) gives the game the screen back.
+struct QuickGame {
+    bool on = false;
+    Img still; // the game's picture as the hold came (empty: black)
+} quickGame;
+
+bool QuickGameWanted() {
+    // (Only the second style has the panel; with "configuración de acceso
+    // rápido" on, the hold is the remapping's, which belongs to the menu.)
+    return S2() && Cos("accessibility.remap_quick", "off") != "on";
+}
+
+void QuickGameOpen(const std::wstring& still) {
+    quickGame.still.reset();
+    quickGame.still = Img();
+    quickGame.still.path = still;
+    quickGame.on = true;
+    dlg.open = false;
+    entry.open = false;
+    OpenQuick();
+    Touch();
+}
+
+// The panel over the game has gone: the game is given the screen again.
+static void QuickGameDone(bool resume) {
+    if (!quickGame.on) return;
+    quickGame.on = false;
+    quickGame.still.reset();
+    quickGame.still = Img();
+    if (resume) ResumeGameQuiet();
+
+}
+
 void PadsFrame() {
     if (!pads::TakeHomeHold()) return;
     if (Cos("accessibility.remap_quick", "off") != "on") {
@@ -19724,6 +19763,7 @@ void DrawQuick() {
         float k = FramesSince(quickPanel.closeAt);
         if (k >= 8) {
             quickPanel.open = false;
+            QuickGameDone(true);
             return;
         }
         left = Lerp(fadeLeft, 9, (std::max)(0.0f, k + 1));
@@ -19739,6 +19779,7 @@ void DrawQuick() {
         const bool dark = cfg.dark;
         cfg.dark = true;
         statusLift = true;
+        Shifted corner(SideRoom()); // the clock keeps to the screen's right edge, as on HOME (#31)
         DrawStatus();
         statusLift = false;
         cfg.dark = dark;
@@ -19747,7 +19788,7 @@ void DrawQuick() {
     Rect(cx, cy, cw, ch, rgb(0x000000));
     if (quickPanel.closeAt < 0) {
         // Mouse / touch: the row goes to sleep, anywhere else closes the panel.
-        AddHit(0, 0, ScreenR(), H, [] { QuickButton(Btn::B); });
+        AddHit(ScreenL(), 0, ScreenR() - ScreenL(), H, [] { QuickButton(Btn::B); });
         AddHit(cx, cy, cw, ch, [] { QuickButton(Btn::A); });
     }
     SysIcon(6, X(1287), Px(237.5f), rgb(0xEBE9EA));
@@ -19772,6 +19813,12 @@ bool QuickButton(Btn b) {
     if (quickPanel.closeAt >= 0) return true;
     if (b == Btn::A) {
         quickPanel.open = false;
+        if (quickGame.on) {
+            // Asleep from over the game: the game stays suspended behind HOME,
+            // which is what waking shows (the menu's window is up already).
+            QuickGameDone(false);
+            OnHomePressed();
+        }
         PlaySfx(Sfx::Sleep);
         Push(Scr::Sleep);
     } else if (b == Btn::B || b == Btn::Home) {
@@ -22429,8 +22476,15 @@ void Draw(double t, float dt) {
     // The viewer's large picture goes as soon as the viewer is off the stack,
     // however it was left (HOME, sleep, a jump elsewhere).
     if (!viewFullFor.empty() && std::find(stack.begin(), stack.end(), Scr::Viewer) == stack.end()) ViewerRelease();
-    DrawScreen(stack.back(), dt);
+    if (quickGame.on) {
+        // Over the game: its picture alone under the panel, to the screen's edges.
+        FullRect(0, H, rgb(0x000000));
+        if (!quickGame.still.empty()) Image(quickGame.still, ScreenL(), 0, ScreenR() - ScreenL(), H);
+    } else {
+        DrawScreen(stack.back(), dt);
+    }
     suppressCursor = pointing;
+
     WebFrame();
     if (trans.on) {
         Touch();
@@ -22488,6 +22542,11 @@ void OnLibraryChanged() {
 }
 
 void OnGameExit(const std::string& id, bool quick) {
+    if (quickGame.on) { // the game ended under the quick settings: the panel stays, over HOME
+        QuickGameDone(false);
+        stack = {Scr::Home};
+    }
+
     // Closed so that another game could start (issue #17): that one starts
     // now, the way the ending of a game for a change of user restarts it.
     std::string next;
@@ -22592,6 +22651,19 @@ void SwitchFrame() {
     PlaySfx(Sfx::Error);
     Info(L"El programa abierto no se ha cerrado:\n" + (g ? g->name : L"") +
          L"\n\nNo se ha podido iniciar el otro. Vuelve a intentarlo.");
+}
+
+bool QuickOverGameWanted() {
+    return QuickGameWanted();
+}
+void OpenQuickOverGame(const std::wstring& still) {
+    QuickGameOpen(still);
+}
+bool QuickOverGameOn() {
+    return quickGame.on;
+}
+void DebugQuick() {
+    OpenQuick();
 }
 
 void OnHomePressed() {
